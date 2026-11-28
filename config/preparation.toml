@@ -1,7 +1,6 @@
 # Operational controls; these are not benchmark dependency semantics.
 [build]
 virtual_disk_gib = 512
-memory_reserve_mb = 4096
 memory_min_mb = 4096
 memory_cap_mb = 16384
 vcpu_cap = 4

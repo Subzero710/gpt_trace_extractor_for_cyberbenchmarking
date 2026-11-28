@@ -244,12 +244,8 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
             Path(temporary).chmod(0o750)
             # QEMU opens the immutable backing and private overlay as root, then
             # drops to the same unprivileged identity as the acquisition worker.
-            memory, vcpus = builder.guest_resources()
-            available, = [int(line.split()[1]) // 1024 for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')]
-            memory = min(memory, ((available - controls['build']['memory_reserve_mb']
-                                  - controls['acquisition']['pip_solver_worker_memory_mb']) // 256) * 256)
-            if memory < controls['build']['memory_min_mb']:
-                raise RuntimeError('insufficient available memory for the target guest and verified resolver')
+            memory, vcpus = builder.guest_resources(
+                metadata_worker_mb=controls['acquisition']['pip_solver_worker_memory_mb'])
             agent_path = control / 'agent.sock'
             link_path = control / 'links.sock'
             serial = Path(temporary) / 'serial.log'

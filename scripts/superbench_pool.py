@@ -5863,9 +5863,7 @@ def _pip_worker_controls():
     with policy_path.open('rb') as stream:
         policy=tomllib.load(stream)
     worker_mb=policy['acquisition'].get('pip_solver_worker_memory_mb')
-    reserve_mb=policy['build'].get('memory_reserve_mb')
-    if (type(worker_mb) is not int or worker_mb < 1
-            or type(reserve_mb) is not int or reserve_mb < 0):
+    if type(worker_mb) is not int or worker_mb < 1:
         raise RuntimeError('invalid versioned Rust solver memory policy')
     info=Path('/proc/meminfo').read_text().splitlines()
     available=[int(line.split()[1])*1024 for line in info if line.startswith('MemAvailable:')]
@@ -5897,10 +5895,10 @@ def _pip_worker_controls():
             if current==current.parent or not current.is_relative_to(root):
                 raise RuntimeError('invalid cgroup resource ancestry')
             current=current.parent
-    available_bytes=max(0,free_memory-reserve_mb*1048576)
-    if available_bytes < worker_mb*1048576:
-        raise RuntimeError('insufficient verified memory budget for one Rust Pip solver worker')
-    memory_capacity=available_bytes//(worker_mb*1048576)
+    if free_memory < worker_mb*1048576:
+        raise RuntimeError(f'insufficient verified memory budget for one Rust Pip solver worker: '
+                           f'available={free_memory / 1048576:.2f} MiB, required={worker_mb} MiB')
+    memory_capacity=free_memory//(worker_mb*1048576)
     return min(cpu_capacity,memory_capacity),io_workers
 
 

@@ -2965,9 +2965,8 @@ def run_setup():
         original_read_text=Path.read_text
         def controlled_resources(path,*args,**kwargs):
             if path==Path('/proc/meminfo'):
-                reserve=controls['build']['memory_reserve_mb']
                 per_worker=controls['acquisition']['pip_solver_worker_memory_mb']
-                return f'MemAvailable: {(reserve+2*per_worker)*1024} kB\n'
+                return f'MemAvailable: {2*per_worker*1024} kB\n'
             if path==Path('/proc/self/cgroup'):
                 return '0::/\n'
             if path==Path('/sys/fs/cgroup/cpu.max'):
@@ -2980,6 +2979,11 @@ def run_setup():
             cpu_workers,metadata_workers=pool._pip_worker_controls()
         self.assertEqual(cpu_workers,1)
         self.assertEqual(metadata_workers,configured)
+        with patch.object(pool.os,'sched_getaffinity',return_value=set(range(8))), \
+             patch.object(Path,'read_text',new=controlled_resources), \
+             patch.object(Path,'is_file',return_value=True):
+            self.assertEqual(pool._pip_worker_controls(), (2, configured))
+
         source=(ROOT/'scripts/superbench_pool.py').read_text()
         self.assertIn("config/preparation.toml",source)
         import inspect

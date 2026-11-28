@@ -66,7 +66,7 @@ def _preparation_controls():
     with path.open("rb") as stream:
         payload = tomllib.load(stream)
     build = payload.get("build")
-    required = {"virtual_disk_gib", "memory_reserve_mb", "memory_min_mb", "memory_cap_mb", "vcpu_cap", "golden_memory_mb", "golden_vcpus", "swap_gib", "free_space_gib", "root_min_gib", "golden_qcow2_copy_mib", "golden_compare_stall_timeout_seconds", "template_payload_batch_mib", "template_payload_batch_members"}
+    required = {"virtual_disk_gib", "memory_min_mb", "memory_cap_mb", "vcpu_cap", "golden_memory_mb", "golden_vcpus", "swap_gib", "free_space_gib", "root_min_gib", "golden_qcow2_copy_mib", "golden_compare_stall_timeout_seconds", "template_payload_batch_mib", "template_payload_batch_members"}
     if not isinstance(build, dict) or set(build) != required:
         raise RuntimeError("preparation controls have missing or unknown fields")
     if any(type(build[name]) is not int or build[name] <= 0 for name in required):
@@ -83,7 +83,6 @@ _CONTROLS,_BOOTSTRAP = _preparation_controls()
 MINICONDA=_BOOTSTRAP["miniconda_archive"]
 MINICONDA_SHA256=_BOOTSTRAP["miniconda_sha256"]
 VIRTUAL_GIB = int(_CONTROLS["virtual_disk_gib"])
-MEMORY_RESERVE_MB = int(_CONTROLS["memory_reserve_mb"])
 MEMORY_MIN_MB = int(_CONTROLS["memory_min_mb"])
 MEMORY_CAP_MB = int(_CONTROLS["memory_cap_mb"])
 VCPU_CAP = int(_CONTROLS["vcpu_cap"])
@@ -421,15 +420,22 @@ def prepared_setup_proof(item, cache_record):
             'network_isolated': True}
 
 
-def guest_resources():
-    total_mib = (os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) // (1024 * 1024)
-    available = total_mib - MEMORY_RESERVE_MB
-    memory_mib = (min(MEMORY_CAP_MB, available) // 256) * 256
-    if memory_mib < MEMORY_MIN_MB:
+def guest_resources(*, metadata_worker_mb=None):
+    available, = [int(line.split()[1]) // 1024
+                  for line in Path('/proc/meminfo').read_text().splitlines()
+                  if line.startswith('MemAvailable:')]
+    if metadata_worker_mb is not None:
+        if type(metadata_worker_mb) is not int or metadata_worker_mb < 1:
+            raise RuntimeError('invalid concurrent Rust solver memory budget')
+        memory_mib = MEMORY_MIN_MB
+        required = memory_mib + metadata_worker_mb
+    else:
+        memory_mib = (min(MEMORY_CAP_MB, available) // 256) * 256
+        required = MEMORY_MIN_MB
+    if memory_mib < MEMORY_MIN_MB or available < required:
         raise RuntimeError(
-            "execution host RAM is below configured SWE-Gym preparation minimum "
-            f"({MEMORY_MIN_MB} MiB guest + {MEMORY_RESERVE_MB} MiB host reserve)"
-        )
+            f'insufficient available memory for preparation: '
+            f'available={available} MiB, required={required} MiB')
     cpus = os.cpu_count() or 1
     vcpus = max(1, min(VCPU_CAP, cpus))
     return memory_mib, vcpus
