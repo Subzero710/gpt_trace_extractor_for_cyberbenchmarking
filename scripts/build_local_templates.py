@@ -977,7 +977,25 @@ def verify_sources(inputs, mirrors):
     print(f"source validation: tasks={task_count} repos={len(repos)} env_hashes={env_count} unmapped=0 missing_base_commits=0", flush=True)
 
 
-def firstboot(body, *, trim=True, shared_warm_cache=False):
+MEMORY_PROBE_PORT = "org.gpttrace.memory.0"
+MEMORY_PROBE_CHARDEV = "gpttrace-memory"
+
+
+def memory_probe_command():
+    controls = tomllib.loads((ROOT / 'config/preparation.toml').read_text())['acquisition']
+    return ['/usr/bin/python3', '-I', '-B', '-c',
+            (ROOT / 'scripts/guest_memory_probe.py').read_text(), MEMORY_PROBE_PORT,
+            str(controls['progress_interval_seconds']), str(controls['timeout_seconds'])]
+
+
+def memory_probe_arguments(path, *, controller):
+    result = ['-device', 'virtio-serial-pci'] if controller else []
+    result += ['-chardev', 'file,id=' + MEMORY_PROBE_CHARDEV + ',path=' + str(path).replace(',', ',,'),
+               '-device', 'virtserialport,chardev=' + MEMORY_PROBE_CHARDEV + ',name=' + MEMORY_PROBE_PORT]
+    return result
+
+
+def firstboot(body, *, trim=True, shared_warm_cache=False, memory_probe=False):
     # Task scratch overlays are truncated/recreated between tasks, so fstrim on
     # every warm task only burns HDD time; permanent common/repo images still trim.
     trim_step = r'''
@@ -1071,6 +1089,9 @@ if test -e "$legacy_swap"; then
     template_step remove-legacy-swap rm -- "$legacy_swap"
 fi
 """ + cache_setup + body + "\n"
+    if memory_probe:
+        script = script.replace('trap finish EXIT\n', 'trap finish EXIT\n' +
+                                shlex.join(memory_probe_command()) + ' &\n', 1)
     return script.replace("__TEMPLATE_SECONDS__", str(_versioned_host_subprocess_timeout()))
 
 def root_growth():
@@ -1423,7 +1444,7 @@ def build(args, *, progress=None):
             token = hashlib.sha256((publication["manifest_sha256"] + uuid.uuid4().hex).encode()).hexdigest()
             boot = ("export GPT_TRACE_NATIVE_ROUND=" + shlex.quote(token) + "\n"
                     "rm -f /opt/swe-gym-lite/native-requirements.json\n" + boot)
-            boot_file.write_text(firstboot(boot, trim=trim, shared_warm_cache=cache_disk is not None))
+            boot_file.write_text(firstboot(boot, trim=trim, shared_warm_cache=cache_disk is not None, memory_probe=True))
             argv = ["virt-customize", "--no-network", "-a", str(image)]
             if payload is not None:
                 _inject_payload(image, payload, scratch_root, cmd)
@@ -1457,8 +1478,10 @@ def build(args, *, progress=None):
                     return
                 raise NativeResolutionRequired(request["requirements"])
             try:
-                cmd(*argv, "-device", "virtio-rng-pci", "-display", "none", "-serial", "file:" + str(serial_log),
-                    "-monitor", "none", "-no-reboot", tail_file=serial_log, watch=watch)
+                with tempfile.TemporaryDirectory(prefix='gpttrace-memory-', dir='/run') as telemetry:
+                    cmd(*argv, *memory_probe_arguments(Path(telemetry) / 'guest.jsonl', controller=True),
+                        "-device", "virtio-rng-pci", "-display", "none", "-serial", "file:" + str(serial_log),
+                        "-monitor", "none", "-no-reboot", tail_file=serial_log, watch=watch)
             except (RuntimeError, TimeoutError, ValueError) as exc:
                 check_native_request()
                 raise RuntimeError(str(exc) + "\nfirstboot diagnostics:\n" + guest_failure_diagnostics(image)) from exc

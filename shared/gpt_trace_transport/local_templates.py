@@ -30,6 +30,7 @@ FETCH_SOURCE_FILES = (
     "scripts/native_requirements.py",
     "scripts/native_guest_execution.py",
     "scripts/native_guest_broker.py",
+    "scripts/guest_memory_probe.py",
     "scripts/verified_resolver_bridge.py",
     "infra/workstation/image/apt_downloads.py",
     "infra/workstation/image/conda_trace.py",

@@ -256,6 +256,7 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
                     '-serial', 'file:' + str(serial), '-device', 'virtio-serial-pci',
                     '-chardev', 'socket,id=agent,path=' + str(agent_path) + ',server=on,wait=off',
                     '-device', 'virtserialport,chardev=agent,name=org.qemu.guest_agent.0']
+            argv.extend(builder.memory_probe_arguments(Path(temporary) / 'guest-memory.jsonl', controller=False))
             for tag, path, readonly in (('native-stage', stage, False), ('native-source', source, True)):
                 argv.extend(['-fsdev', 'local,id=' + tag + ',path=' + _qemu_value(path) + ',security_model=none' + (',readonly=on' if readonly else ''),
                              '-device', 'virtio-9p-pci,fsdev=' + tag + ',mount_tag=' + tag])
@@ -285,6 +286,7 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
                         if process.poll() is not None or time.monotonic() >= deadline:
                             raise
                         time.sleep(min(cadence, max(0, deadline - time.monotonic())))
+                agent.start(builder.memory_probe_command())
                 for tag, path, readonly in (('native-stage', stage, False), ('native-source', source, True)):
                     agent.run(['/usr/bin/mkdir', '-p', str(path)])
                     agent.run(['/usr/bin/mount', '-t', '9p', '-o', 'trans=virtio,version=9p2000.L,cache=none,' + ('ro' if readonly else 'rw'), tag, str(path)])
