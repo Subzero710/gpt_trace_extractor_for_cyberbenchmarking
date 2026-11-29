@@ -367,9 +367,10 @@ def test_apt_native_fixed_point_with_real_compiler_and_archives(tmp_path, monkey
     monkeypatch.setattr(pool,'_run_apt_downloads',transfer)
     monkeypatch.setattr(pool,'_apt_archive_volume',lambda _pool,opts,roots,apt:
         {archives[name].name:hashlib.sha256(archives[name].read_bytes() + (b'corruption' if case=='corrupt' else b'')).hexdigest() for name in set(roots)&archives.keys()})
-    def providers(_pool,apt,ring,uri,suite,components,arch,evidence,roots):
-        return {header:{'package':'fixture-'+header.removesuffix('.h'),'paths':['usr/include/'+header]} for header in evidence['missing']}
-    monkeypatch.setattr(pool,'_signed_header_providers',providers)
+    def providers(_pool,apt,ring,uri,suite,components,arch,candidates,fingerprint):
+        return ({header:{('fixture-'+header.removesuffix('.h'),'usr/include/'+header)}
+                 for header in candidates}, {})
+    monkeypatch.setattr(pool,'_signed_contents_matches',providers)
     with pool._native_header_context(candidate, lock) as (evidence,probe):
         assert evidence['missing']==['first.h']
         if case != 'transitive':

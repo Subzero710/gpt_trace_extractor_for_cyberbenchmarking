@@ -251,7 +251,7 @@ def test_shared_capture_reuses_verified_wheel_and_no_source_fallback(tmp_path, m
     monkeypatch.setattr(runtime, '_activated_capture_environment', lambda prefix, env, **kwargs: env)
     monkeypatch.setattr(runtime, '_installed_wheel_evidence', lambda *args: {'distributions': {}, 'tags': []})
     monkeypatch.setattr(runtime, 'run', wheel)
-    item = {'instance_id': 'fixture'}
+    item = {'instance_id': 'fixture', 'env_hash': 'fixture'}
     env = {'pip_freeze': 'fixture==1', 'conda_explicit': 'fixture'}
     first = tmp_path/'first'; first.mkdir()
     second = tmp_path/'second'; second.mkdir()
@@ -312,7 +312,7 @@ def test_independent_capture_persists_exact_successes_before_reporting_failure(t
     monkeypatch.setattr(runtime, '_installed_wheel_evidence', lambda *args: {'distributions': {}, 'tags': []})
     monkeypatch.setattr(runtime, 'run', wheel)
     env = {'pip_freeze': 'alpha==1\nbeta==2', 'conda_explicit': 'fixture'}
-    item = {'instance_id': 'fixture'}
+    item = {'instance_id': 'fixture', 'env_hash': 'fixture'}
     first = tmp_path/'first'; first.mkdir()
     with pytest.raises(subprocess.CalledProcessError):
         runtime._capture_install_artifacts(item, tmp_path/'prefix', req, first, env)
@@ -509,7 +509,7 @@ def test_production_capture_never_rebuilds_unproved_installed_distribution(tmp_p
         write_fixture_wheel(folder/'fixture-1-py3-none-any.whl','fixture','1')
     monkeypatch.setattr(runtime,'run',command)
     req = tmp_path/'requirements.txt'; req.write_text('fixture==1\n')
-    item = {'instance_id':'fixture'}
+    item = {'instance_id':'fixture', 'env_hash':'fixture'}
     inventory = {'pip_freeze':'fixture==1','conda_explicit':'fixture'}
     first = tmp_path/'first'; first.mkdir()
     runtime._capture_install_artifacts(item,prefix,req,first,inventory)

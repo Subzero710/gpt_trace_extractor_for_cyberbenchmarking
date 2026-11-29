@@ -122,6 +122,9 @@ def native_requirement_paths(requirements):
             raise RuntimeError('invalid native requirement identity')
         kind, lookup = key.split(':', 1)
         name, separator, observation = lookup.partition('@')
+        observation, scoped, scope = observation.partition('#')
+        if scoped and (kind != 'soname' or not re.fullmatch(r'[0-9a-f]{64}', scope)):
+            raise RuntimeError('invalid private ELF observation scope: ' + key)
         if (kind not in {'header', 'library', 'soname', 'tool'} or not name
                 or not re.fullmatch(r'[A-Za-z0-9_.+/-]+', name)
                 or name.startswith('/') or any(part in {'', '.', '..'} for part in name.split('/'))
@@ -213,11 +216,303 @@ def require_native_headers(providers, *, root=Path('/')):
                 raise RuntimeError('installed native provider paths exceed their observed search paths')
         else:
             paths = native_requirement_paths({key: row.get('paths')})[key]
+        if row.get('placement') == 'isolated':
+            if not key.startswith('soname:'):
+                raise RuntimeError('non-ELF requirement cannot be isolated')
+            continue
         if not any((root / relative).is_file() and
                    (root / relative).resolve(strict=True).is_relative_to(root) and
                    (not key.startswith('tool:') or os.access(root / relative, os.X_OK)) for relative in paths):
             raise RuntimeError('installed native header unavailable: ' + identity + ' from ' + row['package']
                                + ' (' + ', '.join(paths) + ')')
+
+
+# A namespace deliberately outside all system loader paths. Only a benchmark
+# invocation with an observed scope receives its directory in LD_LIBRARY_PATH.
+PRIVATE_LIBRARY_ROOT = Path('/opt/swe-gym-native-libraries')
+
+
+def native_scope(kind, identity):
+    if kind not in {'environment', 'metadata'} or not isinstance(identity, str) or not identity:
+        raise RuntimeError('invalid private ELF scope identity')
+    return hashlib.sha256(json.dumps([kind, identity], separators=(',', ':')).encode()).hexdigest()
+
+
+def scoped_native_requirements(requirements, scope):
+    checked = native_requirement_paths(requirements)
+    if scope is None:
+        return checked
+    if not isinstance(scope, str) or not re.fullmatch(r'[0-9a-f]{64}', scope):
+        raise RuntimeError('invalid native observation scope')
+    return native_requirement_paths({key + '#' + scope if key.startswith('soname:') else key: paths
+                                     for key, paths in checked.items()})
+
+
+def _private_library_records(manifest):
+    providers = manifest.get('native_headers', {})
+    seen = set()
+    for filename, archive in sorted(manifest['artifacts'].items()):
+        libraries = archive.get('private_libraries')
+        if libraries is None:
+            continue
+        if not isinstance(libraries, dict) or not libraries:
+            raise RuntimeError('invalid private ELF archive plan')
+        for key, record in sorted(libraries.items()):
+            provider = providers.get(key)
+            if (key in seen or not key.startswith('soname:') or not isinstance(record, dict)
+                    or set(record) != {'member', 'soname', 'sha256'}
+                    or not isinstance(provider, dict) or provider.get('placement') != 'isolated'
+                    or provider.get('package') != archive['package']
+                    or provider.get('archive_sha256') != archive['sha256']):
+                raise RuntimeError('private ELF plan differs from signed provider: ' + key)
+            native_requirement_paths({key: provider['observed_paths']})
+            soname = key.split('@', 1)[0].split(':', 1)[1]
+            member = record['member']
+            if (record['soname'] != soname or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)*', soname)
+                    or not isinstance(member, str) or not re.fullmatch(r'[A-Za-z0-9_.+/-]+', member)
+                    or any(part in ('', '.', '..') for part in member.split('/'))
+                    or not member.startswith(('usr/lib/', 'lib/', 'usr/lib64/', 'lib64/'))
+                    or not re.fullmatch(r'[a-f0-9]{64}', str(record['sha256']))
+                    or not provider['paths'] or set(provider['paths']) != set(provider['archive_entries'])
+                    or {entry['archive_target'] for entry in provider['archive_entries'].values()} != {member}):
+                raise RuntimeError('invalid private ELF payload identity: ' + key)
+            seen.add(key)
+            scope = key.partition('#')[2]
+            yield filename, scope, record, provider
+
+
+def _private_directory(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError('unsafe private ELF directory: ' + str(path))
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('private ELF directory is writable by another principal: ' + str(path))
+    return path
+
+
+def _private_file(path, sha=None):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError('private ELF payload missing or unsafe: ' + str(path))
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o222:
+        raise RuntimeError('private ELF payload is not immutable: ' + str(path))
+    if sha is not None and digest(path) != sha:
+        raise RuntimeError('private ELF payload differs from signed archive: ' + str(path))
+    return path
+
+
+def _verify_private_elf(path, soname):
+    import sys
+    def headers(binary):
+        output = subprocess.check_output(['readelf', '-hW', str(binary)], text=True,
+                                         env={**os.environ, 'LC_ALL': 'C'})
+        return dict(line.strip().split(':', 1) for line in output.splitlines() if ':' in line)
+    actual, target = headers(path), headers(sys.executable)
+    if any(actual[key].strip() != target[key].strip() for key in ('Class', 'Data', 'Machine')):
+        raise RuntimeError('private ELF architecture differs: ' + soname)
+    if actual['Type'].strip().split()[0] != 'DYN':
+        raise RuntimeError('private ELF is not a shared object: ' + soname)
+    dynamic = subprocess.check_output(['readelf', '-dW', str(path)], text=True,
+                                      env={**os.environ, 'LC_ALL': 'C'})
+    if re.findall(r'\(SONAME\).*?\[([^\]]+)\]', dynamic) != [soname]:
+        raise RuntimeError('private ELF SONAME differs: ' + soname)
+    if any('/' in value for value in re.findall(r'\(NEEDED\).*?\[([^\]]+)\]', dynamic)):
+        raise RuntimeError('private ELF has a path-qualified dependency: ' + soname)
+    for search in re.findall(r'\((?:RPATH|RUNPATH)\).*?\[([^\]]*)\]', dynamic):
+        if any(part not in ('$ORIGIN', '${ORIGIN}') for part in search.split(':')):
+            raise RuntimeError('private ELF has a nonlocal embedded search path: ' + soname)
+
+def install_private_libraries(folder, manifest, *, root=None, verified_archives=False):
+    import tarfile
+    root = PRIVATE_LIBRARY_ROOT if root is None else Path(root)
+    grouped = {}
+    for filename, scope, record, provider in _private_library_records(manifest):
+        if not scope:
+            # Older observations had no consumer identity. Keep the signed
+            # receipt but never activate it outside an observed consumer scope.
+            continue
+        # Do not shadow any system provider, including after an APT upgrade.
+        if any(Path('/').joinpath(path).is_file() for path in provider['observed_paths']):
+            raise RuntimeError('private ELF would shadow a system library: ' + record['soname'])
+        grouped.setdefault(filename, []).append((scope, record))
+    if not grouped:
+        return
+    root.mkdir(mode=0o755, exist_ok=True)
+    _private_directory(root)
+    objects = root/'objects'
+    objects.mkdir(mode=0o755, exist_ok=True)
+    _private_directory(objects)
+    for filename, rows in sorted(grouped.items()):
+        archive = Path(folder)/filename
+        evidence = manifest['artifacts'][filename]
+        with _template_operation('verify-private-elf-archive'):
+            if archive.is_symlink() or not archive.is_file() or (not verified_archives and digest(archive) != evidence['sha256']):
+                raise RuntimeError('private ELF archive differs from signed identity')
+        members = {}
+        for scope, record in rows:
+            member, sha = record['member'], record['sha256']
+            if member in members and members[member] != record:
+                raise RuntimeError('ambiguous private ELF payload member')
+            members[member] = record
+        pending = {}
+        for member, record in members.items():
+            target = objects/record['sha256']
+            if target.exists() or target.is_symlink():
+                _private_file(target, record['sha256'])
+            else:
+                pending[member] = record
+        if pending:
+            with _template_operation('extract-private-elf-archive'):
+                with subprocess.Popen(['dpkg-deb', '--fsys-tarfile', str(archive)], stdout=subprocess.PIPE) as child:
+                    try:
+                        seen = set()
+                        with tarfile.open(fileobj=child.stdout, mode='r|') as stream:
+                            for item in stream:
+                                name = item.name.removeprefix('./').rstrip('/')
+                                if name not in pending:
+                                    continue
+                                if name in seen or not item.isfile():
+                                    raise RuntimeError('invalid private ELF archive member: ' + name)
+                                seen.add(name)
+                                record = pending[name]
+                                descriptor, raw = tempfile.mkstemp(prefix='.elf-', dir=objects)
+                                temporary = Path(raw)
+                                try:
+                                    with os.fdopen(descriptor, 'wb') as output, stream.extractfile(item) as source:
+                                        shutil.copyfileobj(source, output)
+                                        output.flush()
+                                        os.fchmod(output.fileno(), 0o444)
+                                        os.fsync(output.fileno())
+                                    if digest(temporary) != record['sha256']:
+                                        raise RuntimeError('private ELF member SHA-256 differs')
+                                    _verify_private_elf(temporary, record['soname'])
+                                    target = objects/record['sha256']
+                                    if target.exists():
+                                        _private_file(target, record['sha256'])
+                                    else:
+                                        os.link(temporary, target)
+                                finally:
+                                    temporary.unlink(missing_ok=True)
+                        while child.stdout.read(1048576):
+                            pass
+                        if child.wait() or seen != set(pending):
+                            raise RuntimeError('private ELF archive extraction incomplete')
+                    except BaseException:
+                        child.kill()
+                        raise
+        for scope, record in rows:
+            directory = root/scope
+            directory.mkdir(mode=0o755, exist_ok=True)
+            _private_directory(directory)
+            source = _private_file(objects/record['sha256'])
+            target = directory/record['soname']
+            if target.exists() or target.is_symlink():
+                if not _private_file(target).samefile(source):
+                    raise RuntimeError('conflicting private ELF provider in one environment: ' + record['soname'])
+            else:
+                os.link(source, target)
+
+
+def validate_private_libraries(manifest, *, root=None):
+    root = PRIVATE_LIBRARY_ROOT if root is None else Path(root)
+    planned = {}
+    isolated = set()
+    for filename, record in manifest['artifacts'].items():
+        isolated.update(record.get('private_libraries', {}))
+    if isolated != {key for key, row in manifest.get('native_headers', {}).items() if row.get('placement') == 'isolated'}:
+        raise RuntimeError('private ELF manifest coverage differs from provider plan')
+    for _filename, scope, record, _provider in _private_library_records(manifest):
+        if scope:
+            key = (scope, record['soname'])
+            if key in planned and planned[key] != record['sha256']:
+                raise RuntimeError('conflicting private ELF scope identity')
+            planned[key] = record['sha256']
+    if not planned:
+        if root.exists() or root.is_symlink():
+            raise RuntimeError('unplanned private ELF namespace')
+        return
+    _private_directory(root)
+    objects = _private_directory(root/'objects')
+    if {path.name for path in objects.iterdir()} != set(planned.values()):
+        raise RuntimeError('private ELF object inventory differs from manifest')
+    if {path.name for path in root.iterdir()} != {'objects'} | {scope for scope, _ in planned}:
+        raise RuntimeError('private ELF scope inventory differs from manifest')
+    verified = {sha: _private_file(objects/sha, sha) for sha in set(planned.values())}
+    for scope in {scope for scope, _ in planned}:
+        directory = _private_directory(root/scope)
+        expected = {name: sha for (owner, name), sha in planned.items() if owner == scope}
+        if {path.name for path in directory.iterdir()} != set(expected):
+            raise RuntimeError('private ELF scope contains unplanned libraries')
+        for name, sha in expected.items():
+            if not _private_file(directory/name).samefile(verified[sha]):
+                raise RuntimeError('private ELF scope inode differs from verified object')
+
+
+def private_library_environment(scope, env, *, prefix=None, root=None):
+    root = PRIVATE_LIBRARY_ROOT if root is None else Path(root)
+    if not re.fullmatch(r'[0-9a-f]{64}', scope):
+        raise RuntimeError('invalid private ELF activation scope')
+    result = dict(env)
+    previous = result.get('LD_LIBRARY_PATH', '').split(os.pathsep) if result.get('LD_LIBRARY_PATH') else []
+    directory = root/scope
+    for path in previous:
+        if Path(path).is_relative_to(root) and Path(path) != directory:
+            raise RuntimeError('another environment private ELF scope is active')
+    if not directory.exists() and not directory.is_symlink():
+        return result
+    _private_directory(root)
+    _private_directory(directory)
+    if any(not Path(path).is_absolute() for path in previous):
+        raise RuntimeError('relative library search path cannot be combined with a private ELF scope')
+    search = [Path(path) for path in previous if Path(path) != directory]
+    if prefix is not None:
+        search.extend(Path(prefix)/name for name in ('lib', 'lib64'))
+    for library in directory.iterdir():
+        _private_file(library)
+        if any((path/library.name).is_file() for path in search):
+            raise RuntimeError('private ELF would shadow an environment library: ' + library.name)
+    result['LD_LIBRARY_PATH'] = os.pathsep.join([*previous, str(directory)]) if str(directory) not in previous else os.pathsep.join(previous)
+    return result
+
+
+def install_private_activation(prefix, scope, *, root=None):
+    root = PRIVATE_LIBRARY_ROOT if root is None else Path(root)
+    prefix = Path(prefix)
+    if not re.fullmatch(r'[0-9a-f]{64}', scope):
+        raise RuntimeError('invalid Conda private ELF scope')
+    directory = root/scope
+    if not directory.exists() and not directory.is_symlink():
+        return
+    private_library_environment(scope, {}, prefix=prefix, root=root)
+    import shlex
+    quoted = shlex.quote(str(directory))
+    # Conda copies untracked activation scripts when cloning an environment.
+    # Restore the previous setting exactly on deactivation, not a global export.
+    marker = 'GPTTRACE_PRIVATE_ELF_' + scope
+    activation = (f'if [ "${{{marker}_ACTIVE-}}" != 1 ]; then\n'
+                  f'  export {marker}_ACTIVE=1\n'
+                  f'  export {marker}_SET="${{LD_LIBRARY_PATH+x}}"\n'
+                  f'  export {marker}_OLD="${{LD_LIBRARY_PATH-}}"\n'
+                  f'  case ":${{LD_LIBRARY_PATH-}}:" in *:{quoted}:*) ;;\n'
+                  f'    *) export LD_LIBRARY_PATH="${{LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}}"{quoted} ;;\n'
+                  '  esac\nfi\n')
+    deactivation = (f'if [ "${{{marker}_ACTIVE-}}" = 1 ]; then\n'
+                    f'  if [ "${{{marker}_SET-}}" = x ]; then export LD_LIBRARY_PATH="${{{marker}_OLD}}";\n'
+                    '  else unset LD_LIBRARY_PATH; fi\n'
+                    f'  unset {marker}_ACTIVE {marker}_SET {marker}_OLD\nfi\n')
+    for name, contents in (('activate.d', activation), ('deactivate.d', deactivation)):
+        target = prefix/'etc/conda'/name/'gpttrace-private-elf.sh'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if any(parent.is_symlink() for parent in (target, *target.parents)):
+            raise RuntimeError('unsafe Conda activation path')
+        if target.exists():
+            if target.read_text() != contents:
+                raise RuntimeError('Conda private ELF activation differs from scope')
+        else:
+            with target.open('x') as output:
+                output.write(contents)
+            target.chmod(0o444)
 
 
 def _install_verified(folder, manifest):
@@ -229,14 +524,18 @@ def _install_verified(folder, manifest):
     command = ["unshare", "--net", "apt-get", "-y", "--no-download", "--no-remove",
                "-o", "Acquire::Retries=0", "-o", "Dir::State::Lists=" + str(empty),
                "-o", "Dir::Cache::Archives=" + str(folder), "install"]
-    command += [str(folder / name) for name in sorted(manifest["artifacts"])]
-    with (folder / "install.log").open("wb") as log:
-        _install_archives(command, log)
+    command += [str(folder / name) for name, record in sorted(manifest["artifacts"].items())
+                if 'private_libraries' not in record]
+    if command[-1] != 'install':
+        with (folder / "install.log").open("wb") as log:
+            _install_archives(command, log)
 
 
 def _validate_installed_manifest(manifest, *, compare_final):
     actual = installed()
-    require_requested(manifest['requested'], actual)
+    private_packages = {record['package'] for record in manifest['artifacts'].values() if 'private_libraries' in record}
+    require_requested([name for name in manifest['requested'] if name not in private_packages], actual)
+    validate_private_libraries(manifest)
     providers = manifest.get('native_headers', {})
     if not isinstance(providers, dict):
         raise RuntimeError('invalid native header provider manifest')
@@ -257,7 +556,25 @@ def install(folder, manifest, *, compare_final=True):
     if installed() != manifest['installed_before']:
         raise RuntimeError('OS artifact replay does not start from the exact golden package inventory')
     _install_verified(folder, manifest)
+    install_private_libraries(folder, manifest, verified_archives=True)
     return _validate_installed_manifest(manifest, compare_final=compare_final)
+
+
+def additive_archive_delta(old, new):
+    delta = {}
+    for name, record in old.items():
+        updated = new.get(name)
+        if updated == record:
+            continue
+        if (not isinstance(updated, dict) or 'private_libraries' not in record
+                or 'private_libraries' not in updated
+                or {k:v for k,v in record.items() if k != 'private_libraries'} !=
+                   {k:v for k,v in updated.items() if k != 'private_libraries'}
+                or any(updated['private_libraries'].get(key) != value for key, value in record['private_libraries'].items())):
+            return None
+        delta[name] = updated
+    delta.update({name: record for name, record in new.items() if name not in old})
+    return delta
 
 
 def additive_os_delta(previous, current):
@@ -267,20 +584,19 @@ def additive_os_delta(previous, current):
         return None
     old, new = previous['artifacts'], current['artifacts']
     before, after = previous['installed_after'], current['installed_after']
-    if any(new.get(name) != record for name, record in old.items()):
+    delta = additive_archive_delta(old, new)
+    if delta is None or any(after.get(name) != record for name, record in before.items()):
         return None
-    if any(after.get(name) != record for name, record in before.items()):
-        return None
-    delta = {name: record for name, record in new.items() if name not in old}
     if not delta or not set(previous['requested']) <= set(current['requested']):
         return None
     prior_packages = {(name.split(':')[0], row['architecture']) for name, row in before.items()}
-    if any((row['package'], row['architecture']) in prior_packages for row in delta.values()):
+    system_delta = [row for row in delta.values() if 'private_libraries' not in row]
+    if any((row['package'], row['architecture']) in prior_packages for row in system_delta):
         return None
     added = {(name.split(':')[0], row['architecture'], row['version'])
              for name, row in after.items() if name not in before}
-    expected = {(row['package'], row['architecture'], row['version']) for row in delta.values()}
-    if added != expected or len(expected) != len(delta):
+    expected = {(row['package'], row['architecture'], row['version']) for row in system_delta}
+    if added != expected or len(expected) != len(system_delta):
         return None
     return delta
 
@@ -298,6 +614,7 @@ def extend(folder, previous, current):
         _install_verified(folder, delta_manifest)
     elif actual != current['installed_after']:
         raise RuntimeError('common APT migration has an uncommitted package transaction; preserved')
+    install_private_libraries(folder, delta_manifest, verified_archives=True)
     return _validate_installed_manifest(current, compare_final=True)
 
 

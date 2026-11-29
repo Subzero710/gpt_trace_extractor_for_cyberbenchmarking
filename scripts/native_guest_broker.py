@@ -74,7 +74,8 @@ class SealedCasLinks:
         relative = PurePosixPath(raw)
         parts = relative.parts
         if (not parts or relative.is_absolute() or '..' in parts or relative.as_posix() != raw
-                or not (parts[0].startswith('.native-pip-') or parts[0] == 'downloads' or parts[0] == 'objects')):
+                or not (parts[0].startswith('.native-pip-') or parts[0] == 'downloads' or parts[0] == 'objects'
+                        or (len(parts) == 3 and parts[:2] == ('apt', 'isolated') and parts[-1].endswith('.deb')))):
             raise ValueError('sealed CAS link destination is outside acquisition scratch')
         source = _open_dir(self.stage, ('objects', 'sha256', sha[:2]))
         try:

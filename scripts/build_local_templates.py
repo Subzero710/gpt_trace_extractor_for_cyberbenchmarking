@@ -585,7 +585,7 @@ def effective_pool_inputs(inventory, closure):
            'golden_package_inventory_sha256': closure['golden_package_inventory_sha256']}
     # APT filenames and identities are also consumed by the guest replay.
     apt['archives'] = {row['path']: row for row in inventory['files']
-                       if Path(row['path']).parent == Path('apt/archives') and Path(row['path']).suffix == '.deb'}
+                       if Path(row['path']).parent in (Path('apt/archives'), Path('apt/isolated')) and Path(row['path']).suffix == '.deb'}
     def identity(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     nonapt_sha, apt_sha = identity(inputs), identity(apt)
@@ -617,11 +617,13 @@ def common_additive_candidate(previous, closure, packages):
     current = {name: record for name, (_, record) in packages.items()}
     if not set(previous['requested']) <= set(closure['requested']):
         return False
-    if any(current.get(name) != record for name, record in old.items()):
+    native = load_module('swegym_additive_archive_contract', GUEST.with_name('os_packages.py'))
+    delta = native.additive_archive_delta(old, current)
+    if not delta:
         return False
     installed = {(name.split(':')[0], row['architecture']) for name, row in previous['installed_after'].items()}
-    delta = [record for name, record in current.items() if name not in old]
-    return bool(delta) and all((row['package'], row['architecture']) not in installed for row in delta)
+    return all((row['package'], row['architecture']) not in installed
+               for row in delta.values() if 'private_libraries' not in row)
 
 
 def select_native_common_stage(candidates, identity, closure, packages):
@@ -658,13 +660,19 @@ def published_apt_archives(archives, closure):
     result = {}
     for relative, row in archives.files.items():
         path = Path(relative)
-        if path.parent != Path("apt/archives") or path.suffix != ".deb":
+        if path.parent not in (Path("apt/archives"), Path("apt/isolated")) or path.suffix != ".deb":
             continue
         sha = row["sha256"]
         if sha not in identities:
             raise RuntimeError("unregistered APT archive in verified publication")
         entry = identities[sha]
         record = {key: entry[key] for key in ("package", "version", "architecture")}
+        if ('private_libraries' in entry) != (path.parent == Path('apt/isolated')):
+            raise RuntimeError('signed APT archive placement differs')
+        if 'private_libraries' in entry:
+            record['private_libraries'] = entry['private_libraries']
+        if path.name in result:
+            raise RuntimeError('duplicate signed APT archive filename')
         record.update(sha256=sha, size=row["size"])
         result[path.name] = (archives.file(relative, sha, row["size"]), record)
     if {record["sha256"] for _, record in result.values()} != set(identities):
@@ -2054,6 +2062,9 @@ module=runpy.run_path('/opt/swe-gym-lite/os_packages.py')
 manifest=json.load(open('/opt/swe-gym-lite/os-manifest.json'))
 if module['installed']() != manifest['installed_after']:
     module['install']('/opt/swe-gym-build/os-artifacts',manifest)
+else:
+    module['install_private_libraries']('/opt/swe-gym-build/os-artifacts', manifest)
+    module['_validate_installed_manifest'](manifest,compare_final=True)
 PY_GUEST
 ''' + root_growth() + r'''
 test ! -e /opt/miniconda3

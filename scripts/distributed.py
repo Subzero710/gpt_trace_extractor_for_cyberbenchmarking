@@ -1250,7 +1250,24 @@ def _fetch_failure_detail(status):
         errors = [line for line in lines if re.match(r'^qemu-system-[^: ]+:', line)]
         detail = '\n'.join(dict.fromkeys(errors[-12:]))
     else:
-        detail='\n'.join(dict.fromkeys(errors[-12:])) if 'APT' in str(phase) else ''
+        if 'APT' in str(phase) or 'APT simulation diagnostic:' in '\n'.join(lines):
+            removals = []
+            collecting = False
+            for line in lines:
+                if line == 'The following packages will be REMOVED:':
+                    collecting = True
+                    removals = [line]
+                elif collecting and line.startswith(' '):
+                    removals.append(line)
+                elif collecting:
+                    collecting = False
+            if errors:
+                cause = '\n'.join(dict.fromkeys([*removals, *errors[-12:]]))
+                detail = ''
+            else:
+                detail = '\n'.join(removals)
+        else:
+            detail = ''
     return str(phase)+': '+cause+('\n'+detail if detail else '')
 
 

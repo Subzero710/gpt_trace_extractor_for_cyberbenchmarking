@@ -321,6 +321,11 @@ def execute(job):
                     raw = subprocess.check_output(['/bin/bash', '-c', 'set -e; source "$1"; conda activate "$2"; env -0', 'activate', str(activate), str(prefix)],
                                                   env=runtime['env'], timeout=pool._operation_timeout())
                 runtime['env'] = dict(field.decode().split('=', 1) for field in raw.split(b'\0') if field)
+            if interpreter is not None:
+                os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
+                scope = os_tools.native_scope('metadata', str(interpreter))
+                runtime['env'] = os_tools.private_library_environment(scope, runtime['env'],
+                    prefix=Path(interpreter).parent.parent)
             if request['capture_build_requirements']:
                 scratch = local / 'metadata-scratch'
                 scratch.mkdir(exist_ok=True)
@@ -343,7 +348,9 @@ def execute(job):
                         profile = runtime_module._native_profile(prefix,
                             loader_needed=any(kind == 'soname' for kind, _ in observations),
                             interpreter=request['interpreter'], environment=runtime['env'])
-                        result['requirements'] = runtime_module._native_requests(prefix, observations, profile=profile)
+                        os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
+                        scope = os_tools.native_scope('metadata', str(request['interpreter']))
+                        result['requirements'] = runtime_module._native_requests(prefix, observations, profile=profile, scope=scope)
                 except BaseException as diagnostic:
                     result['error'] += '; native diagnostics: ' + str(diagnostic)
     finally:

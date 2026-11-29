@@ -580,6 +580,7 @@ def clone_env(item, *, offline):
     run(*args)
     if not (prefix / "bin/python").is_file():
         raise RuntimeError("Conda did not materialize testbed")
+    _private_os_tools()['install_private_activation'](prefix, _environment_native_scope(item['env_hash']))
     return prefix
 
 
@@ -761,8 +762,18 @@ for (const entry of entries) {
     if cleanup:
         shutil.rmtree(folder)
 
+def _private_os_tools():
+    return runpy.run_path(str(Path(__file__).with_name('os_packages.py')))
+
+
+def _environment_native_scope(env_hash):
+    return _private_os_tools()['native_scope']('environment', env_hash)
+
+
 def runtime_environment(item, *, offline):
-    env = build_limits()
+    env = _private_os_tools()['private_library_environment'](
+        _environment_native_scope(item['env_hash']), build_limits(),
+        prefix=CONDA.parent.parent/'envs'/'testbed')
     shared = None if offline else _shared_warm_cache()
     if shared is not None:
         prime_shared_pip_cache(item)
@@ -1883,7 +1894,7 @@ for dist in importlib.metadata.distributions():
 print(json.dumps(result))
 """).decode())
     reqs = []
-    native = _timed(item, 'warm_elf_closure', lambda: verify_native_elf(prefix))
+    native = _timed(item, 'warm_elf_closure', lambda: verify_native_elf(prefix, scope=_environment_native_scope(item['env_hash'])))
     if native:
         _native_report(native)
     for entry in packages:
@@ -2210,7 +2221,7 @@ def _native_diagnostics(text):
     return {(kind, name) for kind, expression in patterns.items() for name in re.findall(expression, text)}
 
 
-def _native_requests(prefix, observations, *, profile=None):
+def _native_requests(prefix, observations, *, profile=None, scope=None):
     if not observations:
         return {}
     if profile is None:
@@ -2222,7 +2233,7 @@ def _native_requests(prefix, observations, *, profile=None):
             raise RuntimeError('target did not expose a system search path for ' + kind + ':' + name)
         identity = hashlib.sha256(json.dumps(paths, separators=(',', ':')).encode()).hexdigest()
         result[kind + ':' + name + '@' + identity] = paths
-    return runpy.run_path(str(ROOT / 'os_packages.py'))['native_requirement_paths'](result)
+    return _private_os_tools()['scoped_native_requirements'](result, scope)
 
 
 def _native_report(requirements):
@@ -2244,7 +2255,7 @@ def _native_recipe(item, prefix, callback, log=None):
         if observations is None:
             observations = _native_diagnostics(text)
         if observations and os.environ.get('GPT_TRACE_NATIVE_ROUND'):
-            _native_report(_native_requests(prefix, observations))
+            _native_report(_native_requests(prefix, observations, scope=_environment_native_scope(item['env_hash'])))
         raise
 
 
@@ -2307,6 +2318,10 @@ def _elf_loader_missing(loader, program, env, *, extension=None, search_paths=Fa
     if env.get('LD_AUDIT'):
         raise RuntimeError('ELF trace cannot execute a loader audit module')
     environment = dict(env, LC_ALL='C', LD_TRACE_LOADED_OBJECTS='1')
+    private_root = _private_os_tools()['PRIVATE_LIBRARY_ROOT']
+    private = any(Path(value).is_relative_to(private_root) for value in env.get('LD_LIBRARY_PATH', '').split(os.pathsep))
+    if private:
+        environment.update(LD_WARN='yes', LD_BIND_NOW='yes')
     environment.pop('LD_DEBUG_OUTPUT', None)
     environment.pop('LD_DEBUG', None)
     if extension is not None:
@@ -2327,6 +2342,8 @@ def _elf_loader_missing(loader, program, env, *, extension=None, search_paths=Fa
     # become requests to install a same-named but incompatible library.
     if re.search(r"version [`'\"][^\n]+?not found|wrong ELF class|invalid ELF header", output):
         raise RuntimeError('incompatible target ELF closure for ' + str(extension or program) + ': ' + output[-2000:])
+    if private and not missing and re.search(r'undefined symbol:|symbol lookup error:', output):
+        raise RuntimeError('private ELF relocation ABI differs for ' + str(extension or program) + ': ' + output[-2000:])
     if result.returncode and not missing:
         raise RuntimeError('target ELF loader probe failed for ' + str(extension or program) + ': ' + output[-2000:])
     if not output.strip():
@@ -2364,7 +2381,7 @@ def _elf_loader_missing(loader, program, env, *, extension=None, search_paths=Fa
     return result
 
 
-def _target_elf_inventory(prefix, selected):
+def _target_elf_inventory(prefix, selected, *, scope=None):
     code = r'''import importlib.metadata, importlib.machinery, json, os, sys
 from pathlib import Path
 from pip._vendor.packaging.utils import canonicalize_name
@@ -2385,16 +2402,19 @@ print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
                   'env': dict(os.environ), 'distributions': roots,
                   'extension_suffixes': importlib.machinery.EXTENSION_SUFFIXES}))
 '''
+    env = build_limits()
+    if scope is not None:
+        env = _private_os_tools()['private_library_environment'](scope, env, prefix=prefix)
     output = run(str(CONDA), 'run', '--prefix', str(prefix), '--no-capture-output',
                  str(Path(prefix) / 'bin/python'), '-I', '-c', code,
-                 json.dumps(None if selected is None else sorted(selected)), env=build_limits())
+                 json.dumps(None if selected is None else sorted(selected)), env=env)
     result = json.loads(output.decode())
     if Path(result['prefix']).resolve(strict=True) != Path(prefix).resolve(strict=True):
         raise RuntimeError('target ELF inventory belongs to another interpreter')
     return result
 
 
-def verify_native_elf(prefix, *, selected=None):
+def verify_native_elf(prefix, *, selected=None, scope=None):
     """Trace executable and Python-extension roots in their actual target userland.
 
     DT_NEEDED closure is delegated to the loader, including RPATH/RUNPATH,
@@ -2402,12 +2422,14 @@ def verify_native_elf(prefix, *, selected=None):
     cannot be inferred from ELF metadata and remain covered by real recipes.
     """
     prefix = Path(prefix).resolve(strict=True)
-    evidence = _target_elf_inventory(prefix, selected)
+    evidence = _target_elf_inventory(prefix, selected, scope=scope)
     python = Path(evidence['python'])
     root = _elf_program(python)
     if not root or not root['dynamic'] or not root['interpreter']:
         raise RuntimeError('target Python has no dynamic ELF interpreter')
     environment = evidence['env']
+    if scope is not None:
+        environment = _private_os_tools()['private_library_environment'](scope, environment, prefix=prefix)
     observations = _elf_loader_missing(root['interpreter'], python, environment, search_paths=True)
     seen = {python.resolve()}
     # Only target executables on the activated PATH are independent entrypoints.
@@ -2443,7 +2465,7 @@ def verify_native_elf(prefix, *, selected=None):
                 observations.update(_elf_loader_missing(root['interpreter'], path, environment, search_paths=True))
             elif row['kind'] == 3 and not row['interpreter'] and _elf_exports_python_module(path):
                 observations.update(_elf_loader_missing(root['interpreter'], python, environment, extension=path, search_paths=True))
-    return runpy.run_path(str(ROOT / 'os_packages.py'))['native_requirement_paths'](observations)
+    return _private_os_tools()['scoped_native_requirements'](observations, scope)
 
 
 def verify_native_python_headers(prefix):
@@ -2478,6 +2500,8 @@ def build_common(inputs):
         ('artifacts', 'installed_before', 'installed_after')}, sort_keys=True,
         separators=(',', ':')).encode()).hexdigest()
     def check_native(prefix, env_hash, inventory):
+        scope = _environment_native_scope(env_hash)
+        _private_os_tools()['install_private_activation'](prefix, scope)
         requests = verify_native_python_headers(prefix)
         # The ELF proof is independent of transient acquisition observations.
         proof = {'schema': 1, 'os_identity': os_identity, 'inventory': inventory}
@@ -2485,7 +2509,7 @@ def build_common(inputs):
         if path.is_symlink():
             raise RuntimeError('unsafe ELF checkpoint')
         if not path.is_file() or json.loads(path.read_bytes()) != proof:
-            missing = verify_native_elf(prefix)
+            missing = verify_native_elf(prefix, scope=scope)
             requests.update(missing)
             if not missing:
                 _durable_json(path, proof)
@@ -2516,7 +2540,7 @@ def build_common(inputs):
                 if observed is None:
                     observed = _native_diagnostics(str(exc))
                 if observed and (prefix / 'bin/python').is_file():
-                    _native_report(_native_requests(prefix, observed))
+                    _native_report(_native_requests(prefix, observed, scope=_environment_native_scope(env_hash)))
                 # Retry only explicitly recognized transient transport failures;
                 # do not hide missing packages, bad hashes or solver conflicts.
                 transient = re.search(
@@ -2572,6 +2596,7 @@ def verify_os_packages():
     manifest = json.loads((ROOT / "os-manifest.json").read_text())
     if tools["installed"]() != manifest["installed_after"]:
         raise RuntimeError("build/task setup changed the exact frozen OS package inventory")
+    tools['validate_private_libraries'](manifest)
 
 
 def file_inventory(folder):

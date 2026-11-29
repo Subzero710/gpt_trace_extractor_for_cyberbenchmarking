@@ -4528,6 +4528,7 @@ def _apt_simulate(opts, packages):
     if result.returncode:
         error = subprocess.CalledProcessError(result.returncode, command, output=output)
         error.add_note(output)
+        print('[pool] APT simulation diagnostic:\n' + output, file=sys.stderr, flush=True)
         raise error
     if ('The following packages will be DOWNGRADED:' in output
             or any(line.startswith(('Remv ', 'Purg ')) for line in output.splitlines())):
@@ -4973,6 +4974,95 @@ def _native_requirement_paths(requirements):
     return runpy.run_path(str(adapter/'os_packages.py'))['native_requirement_paths'](requirements)
 
 
+def _private_native_providers(discovered, native_matches, declared):
+    """Historical SONAME-only demands are file imports, not system roots."""
+    system = {row['package'] for key, row in discovered.items()
+              if not key.startswith('soname:') or native_matches[key]} | set(declared)
+    return {key: row for key, row in discovered.items()
+            if key.startswith('soname:') and not native_matches[key]
+            and row['package'] not in system}
+
+
+def _acquire_private_native(pool, apt, opts, providers, deb_arch):
+    """Acquire only the signed binary archives, without solving their dpkg transaction."""
+    grouped = defaultdict(dict)
+    for key, row in providers.items():
+        grouped[row['package']][key] = row
+    directory = apt/'isolated'
+    directory.mkdir(exist_ok=True)
+    records = []
+    for package, needs in sorted(grouped.items()):
+        with _registered_operation('signed private ELF archive identity'):
+            result = subprocess.run(['apt-get', *opts, '-o', 'Acquire::ForceHash=SHA256',
+                '--print-uris', 'download', package], capture_output=True, text=True,
+                env={**os.environ, 'LC_ALL': 'C'}, timeout=_operation_timeout())
+        if result.returncode:
+            raise RuntimeError('private ELF archive selection failed: ' + package + '\n' + result.stdout + result.stderr)
+        lines = [shlex.split(line) for line in result.stdout.splitlines() if line.startswith("'")]
+        if len(lines) != 1 or len(lines[0]) != 4:
+            raise RuntimeError('no unique signed private ELF archive: ' + package)
+        url, filename, length, checksum = lines[0]
+        _validate_https_endpoint(url)
+        if (not re.fullmatch(r'[A-Za-z0-9+._:%~\-]+\.deb', filename) or not length.isdecimal()
+                or not re.fullmatch(r'SHA256:[0-9a-f]{64}', checksum)):
+            raise RuntimeError('invalid signed private ELF archive identity: ' + package)
+        sha, size = checksum.split(':', 1)[1], int(length)
+        _reuse_signed_apt_artifact(pool, sha, size, pool.objects/sha[:2]/sha)
+        if _POOL_PROGRESS is not None:
+            entries = {sha: (url, pool.stage/'downloads'/hashlib.sha256(url.encode()).hexdigest())}
+            volume = _sha_archive_plan(pool, entries, 'Signed private ELF archives', measured={sha: {'size':size}})
+            _begin_download_phase(pool, 'Signed private ELF archives', volume)
+        elif getattr(pool, 'download_budget', None) is not None:
+            pool.download_budget(0 if (pool.objects/sha[:2]/sha).is_file() else size)
+        pool.download(url, 'apt', 'signed-private-elf-archive', sha=sha)
+        if pool.verify_object(sha) != size:
+            raise RuntimeError('signed private ELF archive size differs: ' + package)
+        archive = pool.objects/sha[:2]/sha
+        with _registered_operation('private ELF package control identity'):
+            raw = subprocess.check_output(['dpkg-deb', '-f', str(archive)], text=True, timeout=_operation_timeout())
+        fields = {key: value for line in raw.splitlines() if not line.startswith((' ', '\t'))
+                  for key, sep, value in [line.partition(': ')] if sep}
+        if fields.get('Package') != package or fields.get('Architecture') != deb_arch or not fields.get('Version'):
+            raise RuntimeError('signed private ELF archive control identity differs: ' + package)
+        module = _native_requirements_module()
+        index = _native_deb_index(pool, sha, archive)
+        isolated = {}
+        payloads = {}
+        for identity, row in sorted(needs.items()):
+            entries = module.header_entries_from_index(index, row['paths'])
+            members = {entry['archive_target'] for entry in entries.values()}
+            if not entries or None in members or len(members) != 1:
+                raise RuntimeError('private ELF provider lacks one regular payload: ' + identity)
+            member, = members
+            soname = identity.split('@', 1)[0].split(':', 1)[1]
+            if member in payloads and payloads[member] != soname:
+                raise RuntimeError('private ELF member has conflicting SONAME observations: ' + member)
+            payloads[member] = soname
+            row.update(paths=sorted(entries), archive_entries=entries, archive_sha256=sha, placement='isolated')
+            isolated[identity] = {'member': member, 'soname': soname}
+        with tempfile.TemporaryDirectory(prefix='.private-elf-', dir=apt) as scratch:
+            query = Path(scratch)/'query.json'
+            query.write_text(json.dumps(sorted(payloads)))
+            target = Path(scratch)/'payload'
+            _native_discovery_command([sys.executable, '-I', '-B', module.__file__, 'deb-extract-files', archive, target, query])
+            hashes = {}
+            for member, soname in payloads.items():
+                binary = target/member
+                with _registered_operation('private ELF SONAME verification'), binary.open('rb') as stream:
+                    elf = module.elf_dynamic(stream, binary.stat().st_size)
+                if elf['soname'] != [soname]:
+                    raise RuntimeError('private ELF DT_SONAME differs: ' + member)
+                hashes[member] = digest(binary)
+            for record in isolated.values():
+                record['sha256'] = hashes[record['member']]
+        # The APT archive cache is separate and cannot mistake these for installable inputs.
+        destination = directory/filename
+        pool.link_verified_object(sha, destination)
+        records.append({'sha256':sha, 'package':package, 'version':fields['Version'],
+                        'architecture':deb_arch, 'private_libraries':isolated})
+    return records
+
+
 def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None):
     """One authenticated APT source policy and an iterative native header closure.
 
@@ -5015,6 +5105,8 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
     satisfied_base = set(base_roots) & _native_requirements_module().installed_packages(status_bytes) if base_roots else set()
     packages = requested - satisfied_base
     providers = {}
+    private = {}
+    declared = set(requested)
     preferences=apt/'preferences'
     write_new(preferences,'')
     opts=['-o','Dir::Etc::sourcelist='+str(sources),'-o','Dir::Etc::sourceparts=-',
@@ -5084,9 +5176,10 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
                 raise RuntimeError('native header provider closure did not advance')
             providers.update(discovered)
             native_headers.setdefault('contents_indexes', {}).update(indexes)
+            private.update(_private_native_providers(discovered, native_matches, declared))
             roots = {row['package'] for row in discovered.values()}
             requested.update(roots)
-            packages.update(roots)
+            packages.update(row['package'] for key, row in discovered.items() if key not in private)
         absent = _apt_missing_roots(opts, packages)
         if absent and not historical:
             missing.update(absent)
@@ -5094,7 +5187,14 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
             absent = _apt_missing_roots(opts, packages)
         if absent:
             raise RuntimeError('configured APT sources lack requested roots: ' + ', '.join(sorted(absent)))
-        meta = _download_apt_transaction(pool, apt, opts, packages, deb_arch, providers)
+        _pool_progress('Signed APT dependency simulation')
+        meta = _download_apt_transaction(pool, apt, opts, packages, deb_arch,
+                                         {key: row for key, row in providers.items() if key not in private},
+                                         private_packages={row['package'] for row in private.values()})
+        if private:
+            if not target_requests or native_probe is not None:
+                raise RuntimeError('private ELF provider requires an actual target observation')
+            meta.extend(_acquire_private_native(pool, apt, opts, private, deb_arch))
         if native_probe is None:
             break
         observed = native_probe(meta)
@@ -5127,8 +5227,11 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
         'golden_dpkg_status_sha256':hashlib.sha256(status_bytes).hexdigest()},sort_keys=True))
 
 
-def _download_apt_transaction(pool, apt, opts, packages, deb_arch, providers):
+def _download_apt_transaction(pool, apt, opts, packages, deb_arch, providers, *, private_packages=()):
     plan = _apt_simulate(opts, packages)
+    overlap = {name.split(':')[0] for name in plan} & set(private_packages)
+    if overlap:
+        raise RuntimeError('APT system transaction includes isolated ELF packages: ' + ', '.join(sorted(overlap)))
     installed = _native_requirements_module().installed_packages((apt/'status').read_bytes())
     selected_roots = {name.split(':')[0] for name in plan} | set(plan) | installed
     if not set(packages) <= selected_roots:
@@ -10064,6 +10167,14 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
                     set(providers) != set(discovery['missing']) or
                     {header for row in discovery['interpreters'].values() for header in row['missing']} != set(providers)):
                 raise ValueError('incomplete native header provider closure')
+            import runpy
+            adapter = Path(__file__).resolve().parents[1]/'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+            private_records = runpy.run_path(str(adapter/'os_packages.py'))['_private_library_records']
+            private_manifest = {'artifacts': {row['sha256']: row for row in apt['resolved']}, 'native_headers': providers}
+            list(private_records(private_manifest))
+            isolated = {key for row in apt['resolved'] for key in row.get('private_libraries', {})}
+            if isolated != {key for key, row in providers.items() if row.get('placement') == 'isolated'}:
+                raise ValueError('private ELF archive coverage differs from provider plan')
             resolved = {(item['package'], item['sha256']) for item in apt['resolved']}
             if any((row['package'], row['archive_sha256']) not in resolved or row['package'] not in apt['requested']
                    or not row['paths'] or set(row['paths']) != set(row['archive_entries'])
@@ -10665,9 +10776,11 @@ def main(argv=None):
     apt_input.mkdir()
     resolved = {row['sha256']: row for row in closure['resolved']}
     records = {}
-    for archive in sorted((stage/'apt/archives').glob('*.deb')):
+    for archive in sorted(path for folder in ('archives', 'isolated') for path in (stage/'apt'/folder).glob('*.deb')):
         sha = digest(archive)
         record = resolved[sha]
+        if archive.name in records:
+            raise RuntimeError('duplicate system/private APT archive filename')
         records[archive.name] = {**record, 'size': archive.stat().st_size}
         pool.link_verified_object(sha, apt_input/archive.name)
     if {row['sha256'] for row in records.values()} != set(resolved):
