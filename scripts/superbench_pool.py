@@ -3899,6 +3899,7 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
                 raise RuntimeError('unsafe retained dependency entry: ' + str(path))
     old_cas=old/'objects'/'sha256'
     good={}
+    verified_inodes = {}
     count=0
     if old_cas.is_dir():
         for obj in old_cas.glob('*/*'):
@@ -3906,19 +3907,28 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
             if (not SHA.fullmatch(sha) or obj.parent.name!=sha[:2]
                     or not obj.is_file()):
                 raise RuntimeError('invalid retained CAS object path')
+            signature = Pool._object_signature(obj.lstat())
             if digest(obj)!=sha:
                 print('[pool] skipping corrupt retained CAS object '+sha,flush=True)
                 continue
+            if Pool._object_signature(obj.lstat()) != signature:
+                raise RuntimeError('retained CAS changed during recovery')
             target=new/'objects'/'sha256'/sha[:2]/sha
             target.parent.mkdir(parents=True,exist_ok=True)
             if target.exists():
-                if target.is_symlink() or not target.is_file() or digest(target) != sha:
+                if target.is_symlink() or not target.is_file():
+                    raise RuntimeError('unsafe preseeded CAS')
+                if Pool._object_signature(target.lstat()) != signature and digest(target) != sha:
                     raise RuntimeError('preseeded CAS differs from retained identity')
             elif obj.stat().st_uid == os.geteuid():
                 os.link(obj,target)
             else:
                 raise RuntimeError('root-owned retained CAS must be admitted by the broker before recovery')
-            good[(obj.stat().st_dev,obj.stat().st_ino)]=(sha,target)
+            verified = Pool._object_signature(obj.lstat())
+            if verified[:4] != signature[:4]:
+                raise RuntimeError('retained CAS changed during linking')
+            good[verified[:2]]=(sha,target)
+            verified_inodes[verified[:2]] = verified
             count+=1
     # Old workers (before per-completion CAS registration) left SHA-verified
     # Conda downloads in downloads/ but never inserted them into objects/.
@@ -3933,6 +3943,10 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
             if match is None or not raw.is_file():continue
             sha=match.group(1)
             if sha not in conda_artifacts:continue
+            signature = Pool._object_signature(raw.lstat())
+            if (good.get(signature[:2], (None,))[0] == sha
+                    and verified_inodes.get(signature[:2]) == signature):
+                continue  # This exact inode was already authenticated above.
             if digest(raw)!=sha:
                 print('[pool] skipping incomplete retained Conda archive '+sha,flush=True)
                 continue
@@ -3959,10 +3973,14 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
                 raise RuntimeError('unsafe persisted native pip cache entry')
             destination = new_cache / candidate.relative_to(old_cache)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            before = digest(candidate)
-            shutil.copyfile(candidate, destination)
-            if digest(candidate) != before or digest(destination) != before:
-                raise RuntimeError('native pip cache changed during verified recovery')
+            # HTTP cache bytes are not trusted artifacts. Their consumers
+            # authenticate final package bytes independently. Copy once.
+            before = Pool._object_signature(candidate.lstat())
+            with _registered_operation('restore native HTTP cache entry'):
+                shutil.copyfile(candidate, destination)
+                if (Pool._object_signature(candidate.lstat()) != before
+                        or destination.stat().st_size != before[2]):
+                    raise RuntimeError('native pip cache changed during recovery')
         print('[pool] restored native pip HTTP response cache', flush=True)
     # Copy only interrupted transfers whose URLs are bound to the CURRENT
     # pinned Conda lock. They are explicitly untrusted until a completed HTTP
@@ -4568,7 +4586,7 @@ def _apt_missing_roots(opts, packages):
     return {name for base, name in names.items() if candidates.get(base) in (None, '(none)')}
 
 
-def _apt_historical_sources(pool, apt, architecture):
+def _apt_historical_policy():
     path = Path(__file__).resolve().parents[1] / 'config/preparation.toml'
     if path.is_symlink() or not path.is_file():
         raise RuntimeError('missing versioned APT source policy')
@@ -4576,8 +4594,12 @@ def _apt_historical_sources(pool, apt, architecture):
         rows = tomllib.load(stream)['apt_historical']['sources']
     if not isinstance(rows, list) or not rows:
         raise RuntimeError('no configured historical APT repositories')
+    return rows
+
+
+def _apt_historical_sources(pool, apt, architecture):
     sources, pins, identities = [], [], []
-    for row in rows:
+    for row in _apt_historical_policy():
         if not isinstance(row, dict) or set(row) != {'uri', 'suite', 'components', 'key_url', 'fingerprint'}:
             raise RuntimeError('invalid historical APT source policy')
         uri, suite, components, key_url, fingerprint = (row[key] for key in
@@ -4892,26 +4914,18 @@ def _native_header_context(pool, lock, *, donor=None):
         yield evidence, probe
 
 
-def _signed_header_providers(pool, apt, ring, uri, suite, components, deb_arch, native_headers, roots):
+def _signed_contents_matches(pool, apt, ring, uri, suite, components, deb_arch, candidates, fingerprint):
     module = _native_requirements_module()
-    if 'candidate_paths' in native_headers:
-        candidates = {name: set(paths) for name, paths in native_headers['candidate_paths'].items()}
-        if set(candidates) != set(native_headers['missing']):
-            raise RuntimeError('native observation paths differ from requested identities')
-    else:
-        candidates = module.candidate_paths(native_headers['missing'], native_headers['compiler_profile']['multiarch'])
-    if not candidates:
-        return {}
     endpoint = urllib.parse.urlsplit(uri)
     release_path = apt/'lists'/(endpoint.netloc + endpoint.path.rstrip('/').replace('/', '_') + '_dists_' + suite + '_InRelease')
     if release_path.is_symlink() or not release_path.is_file():
-        raise RuntimeError('missing authenticated Kali InRelease: ' + str(release_path))
-    release = _native_discovery_command(['gpgv', '--keyring', ring, '--output', '-', release_path]).decode('utf-8')
+        raise RuntimeError('missing authenticated InRelease: ' + str(release_path))
+    release = _native_discovery_command([sys.executable, '-I', '-B', module.__file__,
+                                         'signed-release', ring, release_path, fingerprint]).decode('utf-8')
     indexes = module.signed_contents(release, suite, components, deb_arch)
     matches = {header: set() for header in candidates}
     query = apt/'native-contents-query.json'
     query.write_text(json.dumps({header: sorted(paths) for header, paths in candidates.items()}))
-    native_headers['contents_indexes'] = indexes
     entries = {row['sha256']: (uri+'/dists/'+suite+'/'+relative,
                pool.stage/'downloads'/hashlib.sha256((uri+'/dists/'+suite+'/'+relative).encode()).hexdigest())
                for relative, row in indexes.items()}
@@ -4924,18 +4938,33 @@ def _signed_header_providers(pool, apt, ring, uri, suite, components, deb_arch, 
         _begin_download_phase(pool, 'Signed native Contents indexes', volume)
     for relative, row in sorted(indexes.items()):
         url = uri+'/dists/'+suite+'/'+relative
-        sha = pool.download(url, 'apt', 'contents:'+relative, sha=row['sha256'])
+        sha = pool.download(url, 'apt', 'contents:'+suite+':'+relative, sha=row['sha256'])
         if pool.verify_object(sha)!=row['size']:
             raise RuntimeError('signed Contents size differs: '+relative)
         path = pool.objects/sha[:2]/sha
         rows = json.loads(_native_discovery_command([sys.executable, '-I', '-B', module.__file__, 'contents-file', path, query, relative]))
         for header, providers in rows.items():
             matches[header].update(tuple(row) for row in providers)
-    providers = module.unique_providers(matches, roots)
+    return matches, {uri+'/dists/'+suite+'/'+relative: row for relative, row in indexes.items()}
+
+
+def _native_contents_candidates(native_headers):
+    module = _native_requirements_module()
     if 'candidate_paths' in native_headers:
-        for identity, row in providers.items():
-            row['observed_paths'] = sorted(candidates[identity])
-    return providers
+        candidates = {name: set(paths) for name, paths in native_headers['candidate_paths'].items()}
+        if set(candidates) != set(native_headers['missing']):
+            raise RuntimeError('native observation paths differ from requested identities')
+        return candidates
+    return module.candidate_paths(native_headers['missing'], native_headers['compiler_profile']['multiarch'])
+
+
+def _select_signed_native_providers(native_matches, historical_matches, roots):
+    module = _native_requirements_module()
+    # Native packages have the same precedence here as in the APT policy.
+    # Historical indexes are evidence for names not supplied by the native suite.
+    matches = {name: rows if rows else historical_matches.get(name, set())
+               for name, rows in native_matches.items()}
+    return module.unique_providers(matches, roots)
 
 
 def _native_requirement_paths(requirements):
@@ -5011,34 +5040,60 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
     rounds = []
     historical = []
     missing = set()
+
+    def enable_historical():
+        nonlocal opts, historical
+        if historical:
+            return
+        extra_sources, extra_pins, historical = _apt_historical_sources(pool, apt, deb_arch)
+        combined = apt/'sources-historical.list'
+        combined_preferences = apt/'preferences-historical'
+        write_new(combined, sources.read_text()+extra_sources)
+        write_new(combined_preferences, extra_pins)
+        opts = [('Dir::Etc::sourcelist='+str(combined) if value.startswith('Dir::Etc::sourcelist=')
+                 else 'Dir::Etc::preferences='+str(combined_preferences) if value.startswith('Dir::Etc::preferences=')
+                 else value) for value in opts]
+        _run_apt_downloads(['apt-get',*opts,'-o','APT::Update::Error-Mode=any','update'])
+
     while True:
-        if native_headers is not None:
+        if native_headers is not None and pending:
             query = {**native_headers, 'missing': sorted(pending)}
-            discovered = _signed_header_providers(pool, apt, ring, uri, suite, components, deb_arch,
-                                                   query, requested)
+            candidates = _native_contents_candidates(query)
+            native_matches, indexes = _signed_contents_matches(
+                pool, apt, ring, uri, suite, components, deb_arch, candidates, KALI_SIGNING_FPR)
+            historical_matches = {}
+            absent_paths = {name: paths for name, paths in candidates.items() if not native_matches[name]}
+            if absent_paths:
+                enable_historical()
+                for source in _apt_historical_policy():
+                    other_suite = source['suite']
+                    if other_suite not in historical:
+                        raise RuntimeError('historical Contents source was not admitted to APT')
+                    matches, evidence = _signed_contents_matches(
+                        pool, apt, apt/('historical-'+other_suite+'.gpg'),
+                        source['uri'], other_suite, source['components'], deb_arch,
+                        absent_paths, source['fingerprint'])
+                    indexes.update(evidence)
+                    for name, rows in matches.items():
+                        historical_matches.setdefault(name, set()).update(rows)
+            discovered = _select_signed_native_providers(native_matches, historical_matches, requested)
+            if target_requests:
+                for identity, row in discovered.items():
+                    row['observed_paths'] = sorted(candidates[identity])
             if set(discovered) != pending or set(discovered) & set(providers):
                 raise RuntimeError('native header provider closure did not advance')
             providers.update(discovered)
-            if 'contents_indexes' in query:
-                native_headers['contents_indexes'] = query['contents_indexes']
+            native_headers.setdefault('contents_indexes', {}).update(indexes)
             roots = {row['package'] for row in discovered.values()}
             requested.update(roots)
             packages.update(roots)
-        if not rounds:
-            missing = _apt_missing_roots(opts, packages)
-            if missing:
-                extra_sources, extra_pins, historical = _apt_historical_sources(pool, apt, deb_arch)
-                combined = apt/'sources-historical.list'
-                combined_preferences = apt/'preferences-historical'
-                write_new(combined, sources.read_text()+extra_sources)
-                write_new(combined_preferences, extra_pins)
-                opts = [('Dir::Etc::sourcelist='+str(combined) if value.startswith('Dir::Etc::sourcelist=')
-                         else 'Dir::Etc::preferences='+str(combined_preferences) if value.startswith('Dir::Etc::preferences=')
-                         else value) for value in opts]
-                _run_apt_downloads(['apt-get',*opts,'-o','APT::Update::Error-Mode=any','update'])
-                absent = _apt_missing_roots(opts, packages)
-                if absent:
-                    raise RuntimeError('configured APT sources lack requested roots: ' + ', '.join(sorted(absent)))
+        absent = _apt_missing_roots(opts, packages)
+        if absent and not historical:
+            missing.update(absent)
+            enable_historical()
+            absent = _apt_missing_roots(opts, packages)
+        if absent:
+            raise RuntimeError('configured APT sources lack requested roots: ' + ', '.join(sorted(absent)))
         meta = _download_apt_transaction(pool, apt, opts, packages, deb_arch, providers)
         if native_probe is None:
             break

@@ -655,6 +655,25 @@ def installed_packages(status):
     return result
 
 
+def authenticated_release(ring, path, fingerprint):
+    # A Release can have several signatures. The configured primary key must
+    # authenticate the cleartext; unknown co-signers do not confer trust.
+    result = subprocess.run(['gpgv', '--status-fd', '2', '--keyring', str(ring),
+                             '--output', '-', str(path)], capture_output=True)
+    status = [line.split()[1:] for line in result.stderr.decode('utf-8', errors='replace').splitlines()
+              if line.startswith('[GNUPG:] ')]
+    valid = [row for row in status if row[0] == 'VALIDSIG' and len(row) >= 11
+             and (row[1] == fingerprint or row[-1] == fingerprint)]
+    unknown = {row[1] for row in status if row[0] == 'NO_PUBKEY' and len(row) == 2}
+    invalid = [row for row in status if row[0] in {'BADSIG', 'EXPSIG', 'EXPKEYSIG', 'REVKEYSIG',
+                                                   'NODATA', 'FAILURE', 'ERROR', 'BADARMOR'}
+               or (row[0] == 'ERRSIG' and (len(row) < 2 or row[1] not in unknown))]
+    if not valid or invalid or (result.returncode != 0 and (result.returncode != 2 or not unknown)):
+        raise RuntimeError('Release authentication failed: ' + str(path) + ': '
+                           + result.stderr.decode('utf-8', errors='replace'))
+    return result.stdout
+
+
 def signed_contents(release, suite, components, architecture):
     # gpgv has already authenticated the exact Release bytes. Select an actual
     # signed compressed index for every enabled component and architecture.
@@ -995,6 +1014,8 @@ if __name__ == '__main__':
         print(json.dumps(query_index(args[0], {name: set(paths) for name, paths in json.loads(args[1]).items()}, args[2])))
     elif command == 'conda-inventory' and len(args) == 2:
         print(json.dumps(conda_inventory(args[0], args[1])))
+    elif command == 'signed-release' and len(args) == 3:
+        sys.stdout.buffer.write(authenticated_release(*args))
     elif command == 'contents-file' and len(args) == 3:
         print(json.dumps(query_index(args[0], {name: set(paths) for name, paths in json.loads(Path(args[1]).read_bytes()).items()}, args[2])))
     elif command == 'inspect-pip' and len(args) == 3:

@@ -424,15 +424,15 @@ def guest_resources(*, metadata_worker_mb=None):
     available, = [int(line.split()[1]) // 1024
                   for line in Path('/proc/meminfo').read_text().splitlines()
                   if line.startswith('MemAvailable:')]
+    memory_mib = MEMORY_MIN_MB
+    if memory_mib > MEMORY_CAP_MB:
+        raise RuntimeError('preparation memory minimum exceeds its configured cap')
+    required = memory_mib
     if metadata_worker_mb is not None:
         if type(metadata_worker_mb) is not int or metadata_worker_mb < 1:
             raise RuntimeError('invalid concurrent Rust solver memory budget')
-        memory_mib = MEMORY_MIN_MB
-        required = memory_mib + metadata_worker_mb
-    else:
-        memory_mib = (min(MEMORY_CAP_MB, available) // 256) * 256
-        required = MEMORY_MIN_MB
-    if memory_mib < MEMORY_MIN_MB or available < required:
+        required += metadata_worker_mb
+    if available < required:
         raise RuntimeError(
             f'insufficient available memory for preparation: '
             f'available={available} MiB, required={required} MiB')
@@ -990,7 +990,7 @@ def memory_probe_command():
 
 def memory_probe_arguments(path, *, controller):
     result = ['-device', 'virtio-serial-pci'] if controller else []
-    result += ['-chardev', 'file,id=' + MEMORY_PROBE_CHARDEV + ',path=' + str(path).replace(',', ',,'),
+    result += ['-chardev', 'socket,id=' + MEMORY_PROBE_CHARDEV + ',path=' + str(path).replace(',', ',,') + ',server=on,wait=off',
                '-device', 'virtserialport,chardev=' + MEMORY_PROBE_CHARDEV + ',name=' + MEMORY_PROBE_PORT]
     return result
 
@@ -1456,9 +1456,10 @@ def build(args, *, progress=None):
             print(f"Execution host preparation VM: RAM={memory_mb} MiB, vCPUs={vcpus}, image={image.name}", flush=True)
             argv = [qemu_system_binary(), "-machine", "accel=kvm", "-cpu", "host",
                     "-m", str(memory_mb), "-smp", str(vcpus),
-                    "-drive", f"file={image},format=qcow2,if=virtio,cache=writeback,discard=unmap"]
+                    "-device", "virtio-balloon-pci,free-page-reporting=on",
+                    "-drive", f"file={image},format=qcow2,if=virtio,cache=none,discard=unmap"]
             if cache_disk is not None:
-                argv += ["-drive", f"file={cache_disk},format=qcow2,if=virtio,cache=writeback,discard=unmap"]
+                argv += ["-drive", f"file={cache_disk},format=qcow2,if=virtio,cache=none,discard=unmap"]
             argv += ["-netdev", "user,id=net0,ipv6=off", "-device", "virtio-net-pci,netdev=net0"] if network else ["-nic", "none"]
             if serial_log is None:
                 serial_log = image.with_name(image.name + ".serial.log")
@@ -1479,7 +1480,7 @@ def build(args, *, progress=None):
                 raise NativeResolutionRequired(request["requirements"])
             try:
                 with tempfile.TemporaryDirectory(prefix='gpttrace-memory-', dir='/run') as telemetry:
-                    cmd(*argv, *memory_probe_arguments(Path(telemetry) / 'guest.jsonl', controller=True),
+                    cmd(*argv, *memory_probe_arguments(Path(telemetry) / 'guest.sock', controller=True),
                         "-device", "virtio-rng-pci", "-display", "none", "-serial", "file:" + str(serial_log),
                         "-monitor", "none", "-no-reboot", tail_file=serial_log, watch=watch)
             except (RuntimeError, TimeoutError, ValueError) as exc:

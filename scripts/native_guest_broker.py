@@ -250,13 +250,14 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
             link_path = control / 'links.sock'
             serial = Path(temporary) / 'serial.log'
             argv = [builder.qemu_system_binary(), '-machine', 'accel=kvm', '-cpu', 'host',
-                    '-m', str(memory), '-smp', str(vcpus), '-run-with', 'user=' + account.pw_name,
-                    '-drive', 'file=' + _qemu_value(image) + ',format=qcow2,if=virtio,cache=writeback,discard=unmap',
+                    '-m', str(memory), '-smp', str(vcpus),
+                    '-device', 'virtio-balloon-pci,free-page-reporting=on', '-run-with', 'user=' + account.pw_name,
+                    '-drive', 'file=' + _qemu_value(image) + ',format=qcow2,if=virtio,cache=none,discard=unmap',
                     '-nic', 'none', '-display', 'none', '-monitor', 'none', '-no-reboot',
                     '-serial', 'file:' + str(serial), '-device', 'virtio-serial-pci',
                     '-chardev', 'socket,id=agent,path=' + str(agent_path) + ',server=on,wait=off',
                     '-device', 'virtserialport,chardev=agent,name=org.qemu.guest_agent.0']
-            argv.extend(builder.memory_probe_arguments(Path(temporary) / 'guest-memory.jsonl', controller=False))
+            argv.extend(builder.memory_probe_arguments(control / 'guest-memory.sock', controller=False))
             for tag, path, readonly in (('native-stage', stage, False), ('native-source', source, True)):
                 argv.extend(['-fsdev', 'local,id=' + tag + ',path=' + _qemu_value(path) + ',security_model=none' + (',readonly=on' if readonly else ''),
                              '-device', 'virtio-9p-pci,fsdev=' + tag + ',mount_tag=' + tag])

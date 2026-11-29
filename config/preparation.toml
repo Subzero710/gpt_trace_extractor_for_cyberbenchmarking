@@ -53,7 +53,7 @@ broker_read_timeout_seconds = 15
 broker_outage_report_seconds = 30
 broker_outage_timeout_seconds = 180
 
-# Consulted only when the native Kali solve reports missing requested packages.
+# Consulted for missing native file providers and missing package roots.
 # These repositories never become sources of the host or guest operating system.
 [[apt_historical.sources]]
 uri = "https://deb.debian.org/debian"
@@ -68,6 +68,13 @@ suite = "bookworm-security"
 components = ["main"]
 key_url = "https://ftp-master.debian.org/keys/archive-key-12-security.asc"
 fingerprint = "05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0"
+
+[[apt_historical.sources]]
+uri = "https://deb.debian.org/debian"
+suite = "bullseye"
+components = ["main"]
+key_url = "https://ftp-master.debian.org/keys/archive-key-11.asc"
+fingerprint = "1F89983E0081FDE018F3CC9673A4F27B8DD47936"
 
 [bootstrap]
 miniconda_archive = "Miniconda3-py311_24.7.1-0-Linux-x86_64.sh"

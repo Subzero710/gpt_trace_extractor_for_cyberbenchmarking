@@ -789,6 +789,104 @@ class TestAcquisitionFallbacks(unittest.TestCase):
                 self.assertEqual({row['package']: row['version'] for row in manifest['resolved']}, combined)
 
 
+class TestNativeHistoricalProviders(unittest.TestCase):
+    def test_native_precedence_and_historical_unique_selection(self):
+        native = {'header:demo.h': {('native-dev', 'usr/include/demo.h')}, 'soname:libexample.so.2': set()}
+        historical = {'header:demo.h': {('other-dev', 'usr/include/demo.h')},
+                      'soname:libexample.so.2': {('legacy-runtime', 'usr/lib/libexample.so.2')}}
+        selected = pool._select_signed_native_providers(native, historical, set())
+        self.assertEqual(selected['header:demo.h']['package'], 'native-dev')
+        self.assertEqual(selected['soname:libexample.so.2']['package'], 'legacy-runtime')
+        with self.assertRaisesRegex(RuntimeError, 'no unique'):
+            pool._select_signed_native_providers(native, {}, set())
+        historical['soname:libexample.so.2'].add(('ambiguous-runtime', 'usr/lib/libexample.so.2'))
+        with self.assertRaisesRegex(RuntimeError, 'no unique'):
+            pool._select_signed_native_providers(native, historical, set())
+
+    def test_target_native_observation_enables_historical_indexes_before_transaction(self):
+        module = pool._native_requirements_module()
+        policy = ROOT / 'config/preparation.toml'
+        historical = tomllib.loads(policy.read_text())['apt_historical']['sources']
+        paths = ['usr/lib/libexample.so.2']
+        identity = 'soname:libexample.so.2@' + hashlib.sha256(json.dumps(paths, separators=(',', ':')).encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            candidate = pool.Pool(stage)
+            golden = b'native 2\n'
+            (stage/'golden-packages.txt').write_bytes(golden)
+            (stage/'golden-dpkg-status').write_bytes(b'Package: native\nVersion: 2\nArchitecture: all\nStatus: install ok installed\n\n')
+            (stage/'config').mkdir()
+            (stage/'config/preparation.toml').write_bytes(policy.read_bytes())
+            keys = {row['key_url']: row['fingerprint'] for row in historical}
+            keys['https://archive.kali.org/archive-key.asc'] = pool.KALI_SIGNING_FPR
+            key_paths = {}
+            calls = []
+            def download(url, *args, **kwargs):
+                sha = hashlib.sha256(url.encode()).hexdigest()
+                path = candidate.objects/sha[:2]/sha
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(url.encode())
+                key_paths[path] = keys[url]
+                return sha
+            def scan(_pool, _apt, _ring, uri, suite, components, arch, wanted, fingerprint):
+                self.assertEqual(wanted, {identity: set(paths)})
+                calls.append(('scan', suite))
+                match = {('legacy-runtime', paths[0])} if suite == historical[-1]['suite'] else set()
+                return {identity: match}, {uri+'/dists/'+suite+'/Contents.gz': {'sha256': 'a'*64, 'size': 1}}
+            def transaction(_pool, _apt, opts, packages, deb_arch, providers):
+                calls.append(('transaction', None))
+                self.assertIn('legacy-runtime', packages)
+                self.assertTrue(any('sources-historical.list' in value for value in opts))
+                self.assertEqual(providers[identity]['observed_paths'], paths)
+                self.assertEqual(providers[identity]['package'], 'legacy-runtime')
+                return [{'package': 'legacy-runtime', 'version': '1', 'architecture': 'all', 'sha256': 'b'*64}]
+            with patch.object(candidate, 'download', side_effect=download), \
+                 patch.object(pool, 'invoke', side_effect=lambda args, **kw: 'pub:::::::::\nfpr:::::::::' + key_paths[args[-1]] + ':\n'), \
+                 patch.object(pool, '_native_requirements_module', return_value=module), \
+                 patch.object(pool, '_native_requirement_paths', return_value={identity: paths}), \
+                 patch.object(pool, '_run_apt_downloads', side_effect=lambda args: calls.append(('update', any('sources-historical.list' in v for v in args)))), \
+                 patch.object(pool, '_verify_golden_dpkg_inventory'), \
+                 patch.object(pool, '_signed_contents_matches', side_effect=scan), \
+                 patch.object(pool, '_apt_missing_roots', return_value=set()), \
+                 patch.object(pool, '_download_apt_transaction', side_effect=transaction), \
+                 patch.object(pool.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+                 patch.object(pool, '_target_debian_architecture', return_value='amd64'), \
+                 patch.object(pool, '_golden_dependency', return_value={'apt_package_manifest_sha256': hashlib.sha256(golden).hexdigest()}), \
+                 patch.object(pool, '__file__', str(stage/'scripts/superbench_pool.py')):
+                (stage/'metadata').mkdir()
+                pool.apt_closure(candidate, {'native'}, native_requests={identity: paths})
+            self.assertEqual(calls, [('update', False), ('scan', 'kali-last-snapshot'), ('update', True)]
+                             + [('scan', row['suite']) for row in historical] + [('transaction', None)])
+            result = json.loads((stage/'metadata/apt-closure.json').read_text())
+            self.assertEqual(result['native_discovery']['providers'][identity]['package'], 'legacy-runtime')
+            self.assertEqual(len(result['native_discovery']['contents_indexes']), 1+len(historical))
+            candidate._pip_cache_context.cleanup()
+
+    def test_recovery_hashes_same_inode_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = root/'old', root/'new'
+            old.mkdir(); new.mkdir()
+            (old/'STAGING').touch()
+            raw = b'verified archive bytes'
+            sha = hashlib.sha256(raw).hexdigest()
+            original = old/'objects/sha256'/sha[:2]/sha
+            original.parent.mkdir(parents=True)
+            original.write_bytes(raw)
+            dest = new/'objects/sha256'/sha[:2]/sha
+            dest.parent.mkdir(parents=True)
+            os.link(original, dest)
+            (old/'downloads').mkdir()
+            os.link(original, old/'downloads'/('conda-'+sha))
+            (old/'pip-http-cache').mkdir()
+            (old/'pip-http-cache'/'body').write_bytes(b'untrusted hint')
+            with patch.object(pool, 'digest', wraps=pool.digest) as digest:
+                self.assertEqual(pool.salvage_verified_stage(old, new, conda_artifacts={sha: {}}, reuse_plans=False), {sha})
+                self.assertEqual([call.args[0] for call in digest.call_args_list], [original])
+            self.assertEqual((new/'pip-http-cache'/'body').read_bytes(), b'untrusted hint')
+            self.assertTrue(dest.samefile(original))
+
+
 # GPT_TRACE_SWEGYM_GLOBAL_ARTIFACT_POOL_V1
 def verified_registry_fixture(name, version):
     """Deterministic immutable registry evidence for offline resolver fixtures."""
