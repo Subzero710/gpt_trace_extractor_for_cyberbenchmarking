@@ -82,6 +82,31 @@ def test_signed_contents_provider_is_derived_and_ambiguity_is_fatal(tmp_path):
         native.signed_contents(release, 'fixture', ['main', 'other'], 'amd64')
 
 
+@pytest.mark.parametrize('prefix', ['', 'updates/', 'archive/security/'])
+def test_signed_release_component_names_follow_apt(prefix, tmp_path):
+    archive = tmp_path / 'index'
+    with gzip.open(archive, 'wt') as output:
+        output.write('usr/lib/x86_64-linux-gnu/libexample.so.1 libs/example-runtime\n')
+    record = {'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+              'size': archive.stat().st_size}
+    path = 'main/Contents-amd64.gz'
+    release = ('Suite: oldstable-security\nCodename: fixture-security\nArchitectures: amd64\n'
+               f'Components: {prefix}main {prefix}contrib\nSHA256:\n'
+               f" {record['sha256']} {record['size']} {path}\n"
+               f" {record['sha256']} {record['size']} contrib/Contents-amd64.gz\n")
+    assert native.signed_contents(release, 'fixture-security', ['main'], 'amd64') == {path: record}
+    candidates = {'soname:libexample.so.1': {'usr/lib/x86_64-linux-gnu/libexample.so.1'}}
+    assert native.unique_providers(native.query_index(archive, candidates, path), set()) == {
+        'soname:libexample.so.1': {'package': 'example-runtime', 'paths': sorted(candidates['soname:libexample.so.1'])}}
+    with pytest.raises(RuntimeError, match='components differ.*fixture-security.*non-free'):
+        native.signed_contents(release, 'fixture-security', ['non-free'], 'amd64')
+    with pytest.raises(RuntimeError, match='signed Contents index missing'):
+        native.signed_contents(release.replace(path, 'other/' + path), 'fixture-security', ['main'], 'amd64')
+    for suite, arch in [('other', 'amd64'), ('fixture-security', 'arm64')]:
+        with pytest.raises(RuntimeError, match='target differs'):
+            native.signed_contents(release, suite, ['main'], arch)
+
+
 def test_conda_archive_extracts_only_header_tree(tmp_path):
     archive = tmp_path/'archive.tar.bz2'
     with tarfile.open(archive, 'w:bz2') as output:

@@ -696,9 +696,18 @@ def signed_contents(release, suite, components, architecture):
                 raise RuntimeError('duplicate signed Release path')
             hashes[path] = {'sha256': sha, 'size': int(size)}
     if suite not in (fields.get('Suite'), fields.get('Codename')) or architecture not in fields.get('Architectures','').split():
-        raise RuntimeError('signed Kali Release target differs from Golden architecture/suite')
-    if not set(components) <= set(fields.get('Components','').split()):
-        raise RuntimeError('signed Kali Release components differ from requested sources')
+        raise RuntimeError('signed Release target differs from requested architecture/suite: '
+                           + suite + '/' + architecture)
+    # APT identifies components by the final segment of the signed declaration.
+    # Security archives may declare a prefix while their index paths remain
+    # relative to the suite's component directory.
+    declared = fields.get('Components', '').split()
+    supported = {component.rsplit('/', 1)[-1] for component in declared}
+    missing = set(components) - supported
+    if missing:
+        raise RuntimeError('signed Release components differ from requested sources: '
+                           + suite + '; missing=' + repr(sorted(missing))
+                           + '; declared=' + repr(declared))
     selected = {}
     for component in components:
         for arch in (architecture, 'all'):
