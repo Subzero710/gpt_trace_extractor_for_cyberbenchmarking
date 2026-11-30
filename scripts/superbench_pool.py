@@ -6665,10 +6665,11 @@ def _conda_elementary_entry():
     fd = int(fd_raw)
     if fd < 3:
         raise RuntimeError('untrusted Conda action event descriptor')
+    os.set_inheritable(fd, False)
     writer_lock = threading.Lock()
 
     def emit(event, ident, label):
-        payload = (json.dumps({'event': event, 'id': ident, 'label': label,
+        payload = (json.dumps({'event': event, 'id': ident, 'label': label[:200],
                                'at': time.monotonic()},
                               separators=(',', ':'), ensure_ascii=True) + '\n').encode('ascii')
         if len(payload) > 4096:
@@ -6677,9 +6678,18 @@ def _conda_elementary_entry():
             if os.write(fd, payload) != len(payload):
                 raise RuntimeError('short Conda action event write')
 
-    source = Path(__file__).resolve().parents[1] / "infra/workstation/image/conda_trace.py"
-    run = __import__("runpy").run_path(str(source))["run_conda_actions"]
-    run(sys.argv[2:], emit)
+    root = Path(__file__).resolve().parents[1]
+    policy = tomllib.loads((root / 'config/preparation.toml').read_text())['acquisition']
+    limit, cadence, cleanup = (_operation_timeout(), _conda_progress_interval(),
+                               policy['broker_read_timeout_seconds'])
+    if not (type(cleanup) is int and 1 <= cadence <= limit <= 180 and 1 <= cleanup <= limit):
+        raise RuntimeError('invalid native Conda compile supervision controls')
+    directory = Path(os.environ.pop('GPT_TRACE_CONDA_BYTECODE_DIRECTORY'))
+    if not directory.is_absolute():
+        raise RuntimeError('native Conda bytecode receipts require an absolute guest path')
+    source = root / 'infra/workstation/image/template_conda_trace.py'
+    run = __import__('runpy').run_path(str(source))['run_native_conda_actions']
+    run(sys.argv[2:], emit, controls=(limit, cadence, cleanup), directory=directory)
 
 
 def _native_run_conda_elementary(command, runtime, environment):
@@ -6692,8 +6702,12 @@ def _native_run_conda_elementary(command, runtime, environment):
         raise RuntimeError('only a pinned offline Conda creation can use the action supervisor')
     limit = _operation_timeout()
     cadence = _conda_progress_interval()
+    directory = Path(runtime['guest_local']) / 'bytecode-receipts'
+    if not directory.is_absolute():
+        raise RuntimeError('native Conda bytecode receipts require an absolute guest path')
     read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
-    child_environment = {**environment, 'GPT_TRACE_CONDA_EVENT_FD': str(write_fd)}
+    child_environment = {**environment, 'GPT_TRACE_CONDA_EVENT_FD': str(write_fd),
+                         'GPT_TRACE_CONDA_BYTECODE_DIRECTORY': str(directory)}
     wrapper = [command[0], '-I', '-B', str(Path(__file__).resolve()),
                '--conda-elementary-run', *command[3:]]
     with tempfile.TemporaryFile(mode='w+b') as output:

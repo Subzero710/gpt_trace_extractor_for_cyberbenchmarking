@@ -33,7 +33,7 @@ FETCH_SOURCE_FILES = (
     "scripts/guest_memory_probe.py",
     "scripts/verified_resolver_bridge.py",
     "infra/workstation/image/apt_downloads.py",
-    "infra/workstation/image/conda_trace.py",
+    "infra/workstation/image/template_conda_trace.py",
     "shared/gpt_trace_transport/local_templates.py",
     "rust/verified-resolver/Cargo.toml",
     "rust/verified-resolver/Cargo.lock",

@@ -232,7 +232,8 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
             subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(safe(manager.base, immutable=True)), str(image)], check=True, timeout=limit)
             subprocess.run(['virt-customize', '--no-network', '-a', str(image),
                             *builder.template_golden_isolation_arguments(),
-                            *builder.offline_service_mask_arguments('gpt-trace-workstation-agent.service')],
+                            *builder.offline_service_mask_arguments('gpt-trace-workstation-agent.service'),
+                            '--run-command', 'systemctl --root=/ mask plocate-updatedb.timer plocate-updatedb.service'],
                            check=True, timeout=limit)
             # Resize only the disposable overlay; the actual Golden stays read-only.
             virtual_gib = controls['build']['virtual_disk_gib']
@@ -307,6 +308,11 @@ except KeyError:
                 agent.run(['/usr/bin/python3', '-I', '-c', account_setup, str(account.pw_uid), str(account.pw_gid), account.pw_name])
                 agent.run(['/usr/bin/mkdir', '-p', local])
                 agent.run(['/usr/bin/chown', str(account.pw_uid) + ':' + str(account.pw_gid), local])
+                receipts = str(Path(local) / 'bytecode-receipts')
+                agent.run(['/usr/bin/mkdir', '-m', '0700', receipts])
+                agent.run(['/usr/bin/mount', '-t', 'tmpfs', '-o',
+                           f'mode=0700,uid={account.pw_uid},gid={account.pw_gid},nodev,nosuid,noexec',
+                           'tmpfs', receipts])
                 # Grow the guest filesystem using the existing builder's exact
                 # root-device logic, not assumptions about partition numbers.
                 links = SealedCasLinks(link_path, stage, account, cleanup)

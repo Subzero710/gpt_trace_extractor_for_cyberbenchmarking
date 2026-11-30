@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import hashlib
+import inspect
 import itertools
 import json
 import os
@@ -298,6 +299,59 @@ def _compile_pool(python, prefix, jobs, emit, events, *, controls=None, director
     return counts
 
 
+def instrument_bytecode_actions(link, path_actions, emit, events, observe, **pool_options):
+    def package_label(stage, package):
+        return stage + ':' + package.name
+
+    aggregate = link.AggregateCompileMultiPycAction
+    initialize = aggregate.__init__
+    compile_type = path_actions.CompileMultiPycAction
+
+    @functools.wraps(initialize)
+    def initialize_compile(self, *individuals, **kwargs):
+        initialize(self, *individuals, **kwargs)
+        sources, targets, jobs, owners = {}, {}, [], {}
+        for action in individuals:
+            if (type(action) is not compile_type or action.target_prefix != self.target_prefix
+                    or action.transaction_context['target_python_version'] != self.transaction_context['target_python_version']):
+                raise RuntimeError('incompatible Conda compile action in aggregate')
+            for source, target in zip(action.source_short_paths, action.target_short_paths, strict=True):
+                if source in sources or target in targets:
+                    if sources.get(source) != target or targets.get(target) != source:
+                        raise RuntimeError('ambiguous Conda bytecode path ownership')
+                    continue
+                sources[source], targets[target] = target, source
+                jobs.append((action.package_info.name, source, target))
+                owners[source] = action
+        if set(sources) != set(self.source_short_paths) or set(targets) != set(self.target_short_paths):
+            raise RuntimeError('Conda compile partition differs from native aggregate')
+        self._gpttrace_jobs = tuple(jobs)
+        self._gpttrace_individuals = individuals
+        self._gpttrace_owners = owners
+
+    def execute_aggregate(self):
+        python = Path(self.target_prefix) / path_actions.get_python_short_path(self.transaction_context['target_python_version'])
+        def admit(job):
+            self._gpttrace_owners[job[1]]._execute_successful = True
+        counts = _compile_pool(python, self.target_prefix, self._gpttrace_jobs, emit, events, on_submit=admit, **pool_options)
+        print('Conda bytecode pool: ' + json.dumps(counts, sort_keys=True), file=sys.stderr)
+        self._execute_successful = True
+
+    reverse_package = observe(compile_type.reverse,
+                              lambda action: package_label('reverse:compile', action.package_info))
+
+    def reverse_aggregate(self):
+        for action in reversed(self._gpttrace_individuals):
+            if action._execute_successful:
+                reverse_package(action)
+                action._execute_successful = False
+        self._execute_successful = False
+
+    aggregate.__init__ = initialize_compile
+    aggregate.execute = execute_aggregate
+    aggregate.reverse = reverse_aggregate
+
+
 def instrument_package_actions(link, cache, path_actions, emit):
     transaction = link.UnlinkLinkTransaction
     events = itertools.count(1)
@@ -356,53 +410,7 @@ def instrument_package_actions(link, cache, path_actions, emit):
 
     transaction._verify_individual_level = staticmethod(verify_packages)
 
-    aggregate = link.AggregateCompileMultiPycAction
-    initialize = aggregate.__init__
-    compile_type = path_actions.CompileMultiPycAction
-
-    @functools.wraps(initialize)
-    def initialize_compile(self, *individuals, **kwargs):
-        initialize(self, *individuals, **kwargs)
-        sources, targets, jobs, owners = {}, {}, [], {}
-        for action in individuals:
-            if (type(action) is not compile_type or action.target_prefix != self.target_prefix
-                    or action.transaction_context['target_python_version'] != self.transaction_context['target_python_version']):
-                raise RuntimeError('incompatible Conda compile action in aggregate')
-            for source, target in zip(action.source_short_paths, action.target_short_paths, strict=True):
-                if source in sources or target in targets:
-                    if sources.get(source) != target or targets.get(target) != source:
-                        raise RuntimeError('ambiguous Conda bytecode path ownership')
-                    continue
-                sources[source], targets[target] = target, source
-                jobs.append((action.package_info.name, source, target))
-                owners[source] = action
-        if set(sources) != set(self.source_short_paths) or set(targets) != set(self.target_short_paths):
-            raise RuntimeError('Conda compile partition differs from native aggregate')
-        self._gpttrace_jobs = tuple(jobs)
-        self._gpttrace_individuals = individuals
-        self._gpttrace_owners = owners
-
-    def execute_aggregate(self):
-        python = Path(self.target_prefix) / path_actions.get_python_short_path(self.transaction_context['target_python_version'])
-        def admit(job):
-            self._gpttrace_owners[job[1]]._execute_successful = True
-        counts = _compile_pool(python, self.target_prefix, self._gpttrace_jobs, emit, events, on_submit=admit)
-        print('Conda bytecode pool: ' + json.dumps(counts, sort_keys=True), file=sys.stderr)
-        self._execute_successful = True
-
-    reverse_package = observe(compile_type.reverse,
-                              lambda action: package_label('reverse:compile', action.package_info))
-
-    def reverse_aggregate(self):
-        for action in reversed(self._gpttrace_individuals):
-            if action._execute_successful:
-                reverse_package(action)
-                action._execute_successful = False
-        self._execute_successful = False
-
-    aggregate.__init__ = initialize_compile
-    aggregate.execute = execute_aggregate
-    aggregate.reverse = reverse_aggregate
+    instrument_bytecode_actions(link, path_actions, emit, events, observe)
 
     # Link/unlink/entry-point/menu and rollback groups keep their original
     # action order, exception handling and rollback semantics. Record creation
@@ -440,6 +448,85 @@ def instrument_package_actions(link, cache, path_actions, emit):
         module_function(cache, name, lambda prec, *args, name=name, **kwargs: package_label(name, prec))
     for name in ('do_cleanup', 'do_reverse'):
         module_function(cache, name, lambda actions, name=name: name + ':package-cache')
+
+
+def run_native_conda_actions(arguments, emit, *, controls, directory):
+    events = itertools.count(1)
+    thread_scope = threading.local()
+    from conda.core import link, package_cache_data, path_actions
+
+    def observe(function, describe):
+        @functools.wraps(function)
+        def observed(*args, **kwargs):
+            ident = next(events)
+            description = 'conda:' + describe(*args, **kwargs)
+            if args:
+                subject = args[0]
+                attributes = vars(subject) if hasattr(subject, '__dict__') else {}
+                detail = attributes.get('target_short_path')
+                if detail is None:
+                    detail = attributes.get('source_short_path')
+                if detail is not None:
+                    description += ':' + str(detail)[:200]
+            stack = getattr(thread_scope, 'stack', None)
+            if stack is None:
+                stack = []
+                thread_scope.stack = stack
+            if stack:
+                emit('pause', stack[-1][0], stack[-1][1])
+            emit('begin', ident, description)
+            stack.append((ident, description))
+            try:
+                return function(*args, **kwargs)
+            finally:
+                stack.pop()
+                emit('end', ident, description)
+                if stack:
+                    emit('resume', stack[-1][0], stack[-1][1])
+        return observed
+
+    def wrap(function, label):
+        return observe(function, lambda *_args, **_kwargs: label)
+
+    def descendants(parent):
+        for subtype in parent.__subclasses__():
+            yield subtype
+            yield from descendants(subtype)
+
+    classes = list(dict.fromkeys((path_actions._Action, *descendants(path_actions._Action))))
+    instrumented = 0
+    for cls in classes:
+        for name in ('execute', 'verify'):
+            function = cls.__dict__.get(name)
+            if inspect.isfunction(function) and not getattr(function, '__isabstractmethod__', False):
+                setattr(cls, name, wrap(function, cls.__name__ + '.' + name))
+                instrumented += 1
+    if instrumented < 2:
+        raise RuntimeError('Conda elementary action instrumentation is unavailable')
+
+    instrument_bytecode_actions(link, path_actions, emit, events, observe,
+                                controls=controls, directory=directory)
+
+    # Each explicit archive gets its own preparation budget. This is not the
+    # deadline for ProgressiveFetchExtract.execute, which handles many archives.
+    original_record = package_cache_data.ProgressiveFetchExtract.make_actions_for_record
+    package_cache_data.ProgressiveFetchExtract.make_actions_for_record = staticmethod(
+        wrap(original_record, 'prepare_package'))
+    link.run_script = wrap(link.run_script, 'package_script')
+    package_cache_data.do_extract_action = wrap(
+        package_cache_data.do_extract_action, 'extract_package')
+    package_cache_data.do_cache_action = wrap(
+        package_cache_data.do_cache_action, 'cache_package')
+    emit('ready', 0, 'conda:instrumented')
+    sys.argv = ['conda', *arguments]
+    try:
+        runpy.run_module('conda', run_name='__main__', alter_sys=True)
+    except SystemExit as exc:
+        if exc.code is None or exc.code == 0:
+            emit('complete', 0, 'conda:complete')
+        raise
+    else:
+        emit('complete', 0, 'conda:complete')
 
 
 def main():
