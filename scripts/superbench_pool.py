@@ -7302,6 +7302,179 @@ def _native_run(argv, runtime, *, timeout=None, interpreter=None, metadata_build
         timeout = _operation_timeout()
     if type(timeout) is not int or not 1 <= timeout <= _operation_timeout():
         raise RuntimeError('invalid native elementary command timeout')
+    if Path(command[0]).name == 'git':
+        return _native_git_run_evidence(command, runtime, environment, timeout=timeout, input=input)
+    return _native_elementary_subprocess(command, runtime, environment, timeout=timeout, input=input)
+
+
+_NATIVE_GIT_EVIDENCE_BYTES = 65536
+
+
+def _native_git_trace_file(path):
+    """Keep the beginning and end of a diagnostic stream, including its size."""
+    try:
+        with Path(path).open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            limit = _NATIVE_GIT_EVIDENCE_BYTES
+            if size <= limit:
+                return {'bytes': size, 'text': stream.read(limit).decode(errors='replace')}
+            head = stream.read(limit // 2).decode(errors='replace')
+            stream.seek(-limit // 2, os.SEEK_END)
+            return {'bytes': size, 'head': head, 'tail': stream.read(limit // 2).decode(errors='replace'),
+                    'truncated': True}
+    except FileNotFoundError:
+        return {'present': False}
+    except OSError as exc:
+        return {'read_error': str(exc)}
+
+
+def _native_git_stat(path):
+    try:
+        info = path.lstat()
+        return {'mode': oct(info.st_mode), 'uid': info.st_uid, 'gid': info.st_gid,
+                'device': info.st_dev, 'inode': info.st_ino, 'size': info.st_size,
+                'mtime_ns': info.st_mtime_ns, 'ctime_ns': info.st_ctime_ns}
+    except OSError as exc:
+        return {'stat_error': str(exc)}
+
+
+def _native_git_repository_state(runtime, environment, record, publish):
+    """Read the failing guest's object databases without repairing or fetching."""
+    context = runtime.get('_native_source_context') or {}
+    limit = _operation_timeout()
+    deadline = time.monotonic() + limit - _conda_progress_interval()
+    env = {**environment, 'GIT_TRACE2_EVENT': '0', 'GIT_TRACE_PACKET': '0',
+           'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''}
+    executable = record['executable']
+    if executable is None:
+        raise RuntimeError('failed Git command has no resolved executable for read-only probes')
+    local = runtime.get('guest_local', runtime['root'])
+    record['probes'] = []
+    record['repositories'] = {}
+
+    def probe(label, args, *, discard_stdout=False):
+        row = {'label': label, 'argv': [executable, *args]}
+        record['probes'].append(row)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            row['error'] = 'diagnostic budget exhausted'
+            return None
+        try:
+            with tempfile.TemporaryFile(dir=local) as output:
+                result = subprocess.run(row['argv'], cwd=runtime['root'], env=env,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL if discard_stdout else output,
+                    stderr=output, timeout=remaining)
+                row['exit'] = result.returncode
+                output.seek(0)
+                row['output'] = output.read(_NATIVE_GIT_EVIDENCE_BYTES).decode(errors='replace')
+                row['truncated'] = bool(output.read(1))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            row['error'] = str(exc)
+        return row.get('output') if row.get('exit') == 0 else None
+
+    with _registered_operation('native Git failure evidence', limit=limit, supervised=True):
+        probe('git version', ['version', '--build-options'])
+        probe('git exec path', ['--exec-path'])
+        for name, commit_field in (('checkout', 'commit'), ('mirror', 'commit'),
+                                   ('parent_checkout', 'parent_commit')):
+            raw = context.get(name)
+            if not isinstance(raw, str) or not Path(raw).is_absolute():
+                continue
+            path = Path(raw)
+            args = ['--git-dir', raw] if name == 'mirror' else ['-C', raw]
+            state = {'path': raw, 'directory': _native_git_stat(path)}
+            record['repositories'][name] = state
+            value = probe(name + ' git directory', [*args, 'rev-parse', '--absolute-git-dir'])
+            if value is not None:
+                gitdir = Path(value.strip())
+                if gitdir.is_absolute():
+                    state['gitdir'] = str(gitdir)
+                    state['files'] = {item: _native_git_stat(gitdir / item) for item in
+                                      ('HEAD', 'shallow', 'packed-refs', 'objects', 'objects/info/alternates', 'objects/pack')}
+                    for item in ('HEAD', 'shallow', 'objects/info/alternates'):
+                        if (gitdir / item).is_file() and not (gitdir / item).is_symlink():
+                            state['files'][item]['content'] = _native_git_trace_file(gitdir / item)
+                    try:
+                        pack_limit = _NATIVE_GIT_EVIDENCE_BYTES // 512
+                        entries = list(itertools.islice((gitdir / 'objects/pack').iterdir(), pack_limit + 1))
+                        state['packs'] = {entry.name: _native_git_stat(entry) for entry in entries[:pack_limit]}
+                        state['packs_truncated'] = len(entries) > pack_limit
+                    except OSError as exc:
+                        state['pack_error'] = str(exc)
+            sha = context.get(commit_field)
+            if isinstance(sha, str) and COMMIT.fullmatch(sha):
+                probe(name + ' commit', [*args, 'cat-file', '-t', sha])
+                probe(name + ' tree identity', [*args, 'rev-parse', '--verify', sha + '^{tree}'])
+                probe(name + ' root tree', [*args, 'cat-file', '-t', sha + '^{tree}'])
+                probe(name + ' refs pointing at commit', [*args, 'for-each-ref', '--format=%(objectname) %(refname)', '--points-at', sha])
+                probe(name + ' recursive tree read', [*args, 'ls-tree', '-r', '--full-tree', sha], discard_stdout=True)
+            publish()
+
+
+def _native_git_run_evidence(command, runtime, environment, *, timeout, input):
+    """Instrument the real command; never change its arguments or retry it."""
+    local = runtime.get('guest_local', runtime['root'])
+    with tempfile.TemporaryDirectory(prefix='native-git-evidence-', dir=local) as directory:
+        trace = Path(directory) / 'trace2.jsonl'
+        packets = Path(directory) / 'packets.log'
+        env = {**environment, 'GIT_TRACE2_EVENT': str(trace), 'GIT_TRACE_PACKET': str(packets)}
+        started = time.monotonic()
+        record = {
+            'schema': 1, 'argv': command, 'cwd': str(runtime['root']),
+            'source': runtime.get('_native_source_context'), 'started_unix_ns': time.time_ns(),
+            'uid': os.geteuid(), 'gid': os.getegid(), 'groups': os.getgroups(),
+            'executable': shutil.which(command[0], path=environment.get('PATH')),
+            'environment': {key: environment[key] for key in (
+                'PATH', 'HOME', 'LANG', 'LC_ALL', 'CONDA_PREFIX', 'LD_LIBRARY_PATH',
+                'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
+                'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL',
+                'GIT_CONFIG_SYSTEM', 'GIT_ALLOW_PROTOCOL', 'GIT_EXEC_PATH', 'GIT_NO_LAZY_FETCH',
+                'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'GIT_SHALLOW_FILE',
+                'GIT_INDEX_FILE', 'GIT_NAMESPACE', 'GIT_CONFIG_COUNT') if key in environment},
+        }
+        def finish():
+            record['elapsed_seconds'] = time.monotonic() - started
+            record['trace2'] = _native_git_trace_file(trace)
+            record['packet_trace'] = _native_git_trace_file(packets)
+        sink = runtime.get('_native_git_failure_sink')
+        def publish():
+            if sink is not None:
+                sink(record)
+        try:
+            output = _native_elementary_subprocess(command, runtime, env, timeout=timeout, input=input)
+        except Exception as error:
+            finish()
+            record['error'] = str(error)
+            record['returncode'] = getattr(error, 'native_returncode', None)
+            try:
+                record['mountinfo'] = [line for line in Path('/proc/self/mountinfo').read_text().splitlines()
+                                       if ' - 9p ' in line or line.split()[4] == '/']
+            except OSError as diagnostic:
+                record['mountinfo_error'] = str(diagnostic)
+            record['command_output_tail'] = getattr(error, 'native_output_tail', None)
+            if runtime.get('_native_git_clone_evidence') is not None:
+                record['preceding_clone'] = runtime['_native_git_clone_evidence']
+            try:
+                publish()
+                _native_git_repository_state(runtime, environment, record, publish)
+            except Exception as diagnostic:
+                record['capture_error'] = type(diagnostic).__name__ + ': ' + str(diagnostic)
+            try:
+                publish()
+            except Exception as diagnostic:
+                error.add_note('Git evidence publication failed: ' + str(diagnostic))
+            if sink is None:
+                print('[pool] native Git failure evidence: ' + json.dumps(record, sort_keys=True),
+                      file=sys.stderr, flush=True)
+            raise
+        if command[1:2] == ['clone']:
+            finish()
+            record['returncode'] = 0
+            runtime['_native_git_clone_evidence'] = record
+        return output
+
+
+def _native_elementary_subprocess(command, runtime, environment, *, timeout, input):
     started = time.monotonic()
     with _registered_operation('native package subprocess', limit=timeout, started=started, supervised=True):
         process = subprocess.Popen(command, cwd=runtime['root'], env=environment,
@@ -7319,8 +7492,12 @@ def _native_run(argv, runtime, *, timeout=None, interpreter=None, metadata_build
         finally:
             process.stdout.close()
     if process.returncode:
-        raise RuntimeError('native package command failed (exit '
-            + str(process.returncode) + '): ' + output[-5000:].decode(errors='replace'))
+        error = RuntimeError('native package command failed (exit '
+            + str(process.returncode) + '): ' + output[-5000:].decode(errors='replace')
+            + '; command: ' + shlex.join(command) + '; cwd: ' + str(runtime['root']))
+        error.native_returncode = process.returncode
+        error.native_output_tail = output[-_NATIVE_GIT_EVIDENCE_BYTES:].decode(errors='replace')
+        raise error
     return output
 
 
@@ -7931,6 +8108,10 @@ def _native_populate_submodules(pool, runtime, mirror, commit, checkout, ancestr
         if node not in verified_mirrors:
             verified_mirrors[node] = mirror_commits(pool.stage, repo, {sha}, label='git-extra')
         source = verified_mirrors[node]
+        git_runtime['_native_source_context'] = {
+            'kind': 'pinned-git-submodule', 'mirror': str(source), 'commit': sha,
+            'checkout': str(destination), 'parent_checkout': str(checkout),
+            'parent_commit': commit, 'submodule': path, 'repository': repo}
         # Initialize private worktree configuration so `git submodule status`
         # recognizes the checkout as initialized, not merely present on disk.
         # The override never modifies the authenticated upstream .gitmodules.
@@ -7986,8 +8167,12 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
             raise RuntimeError('local project metadata requires a locked target interpreter')
         checkout = runtime['root'] / 'local-sources' / identity
         checkout.parent.mkdir(exist_ok=True)
-        _native_run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(mirror), str(checkout)], runtime)
-        _native_run(['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', commit], runtime)
+        source_context = {
+            'kind': 'pinned-git-checkout', 'mirror': str(mirror), 'commit': commit,
+            'checkout': str(checkout), 'source_identity': identity, 'initiating_task': task_id}
+        git_runtime = {**runtime, '_native_source_context': source_context}
+        _native_run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(mirror), str(checkout)], git_runtime)
+        _native_run(['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', commit], git_runtime)
         # Submodule discovery mutates shared mirror and per-runtime indices.
         # Serialize only that mutation, never unrelated pip metadata builds.
         with runtime['submodule_lock']:
@@ -8009,9 +8194,6 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
         argv = [python, '-m', 'pip', 'install', '--use-pep517', '--dry-run',
                 '--ignore-installed', '--no-deps', '--report', report,
                 str(checkout) + ('[' + ','.join(sorted(extras)) + ']' if extras else '')]
-        source_context = {
-            'kind': 'pinned-git-checkout', 'mirror': str(mirror), 'commit': commit,
-            'source_identity': identity, 'initiating_task': task_id}
         backend_file = checkout / 'pyproject.toml'
         if backend_file.is_symlink():
             source_context['pyproject_status'] = 'symlink'

@@ -8,6 +8,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,8 @@ class NativeGuestClient:
                        'timeout': timeout, 'metadata_build': metadata_build, 'install_apt': install_apt,
                        'capture_build_requirements': capture_build_requirements,
                        'has_input': input is not None, 'build_resolver': callable(runtime.get('_native_build_resolver')),
-                       'context': runtime.get('_native_source_context'), 'local': str(self.local)}
+                       'context': runtime.get('_native_source_context'), 'local': str(self.local),
+                       'git_clone_evidence': runtime.get('_native_git_clone_evidence')}
             if input is not None:
                 (job / 'input').write_bytes(input)
             atomic_json(job / 'request.json', request)
@@ -214,6 +216,8 @@ class NativeGuestClient:
                                 raise RuntimeError('target metadata command has incomplete operation evidence: ' + repr(status))
                             result = json.loads(result_path.read_bytes())
                             if result.get('ok') is True:
+                                if 'git_clone_evidence' in result:
+                                    runtime['_native_git_clone_evidence'] = result['git_clone_evidence']
                                 if capture_build_requirements:
                                     return result['build_requirements']
                                 return (job / 'stdout').read_bytes()
@@ -236,9 +240,33 @@ class NativeGuestClient:
                                         raise TimeoutError('target metadata command remained active after cancellation')
                                     time.sleep(self.cadence)
                 finally:
+                    _log_git_failure(job / 'git-failure.json')
                     for scope in active.values():
                         error = RuntimeError('target metadata command aborted')
                         scope.__exit__(type(error), error, None)
+
+
+def _log_git_failure(path):
+    """Retain guest evidence in the broker's durable attempt log before cleanup."""
+    try:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return
+        with os.fdopen(descriptor, 'rb') as stream:
+            # Bound data crossing the unprivileged guest's exchange directory.
+            limit = 8 * 1024 * 1024
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ValueError('invalid Git failure evidence file type/size')
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError('Git failure evidence exceeds transfer bound')
+            value = json.loads(raw)
+        sys.stderr.write('[pool] native Git failure evidence: ' + json.dumps(value, sort_keys=True) + '\n')
+        sys.stderr.flush()
+    except (OSError, ValueError) as exc:
+        print('[pool] native Git failure evidence unreadable: ' + str(exc), file=sys.stderr, flush=True)
 
 
 def _load(path, name):
@@ -259,7 +287,9 @@ def execute(job):
     events = os.open(job / 'events.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     pool._OPERATION_EVENT_FD = events
     runtime = {'root': Path(request['root']), 'env': request['env'], 'guest_local': local,
-               '_native_source_context': request['context'], '_guest_execution': True}
+               '_native_source_context': request['context'], '_guest_execution': True,
+               '_native_git_clone_evidence': request.get('git_clone_evidence'),
+               '_native_git_failure_sink': lambda value: atomic_json(job / 'git-failure.json', value)}
     sequence = 0
     def resolve(requirements):
         nonlocal sequence
@@ -337,6 +367,8 @@ def execute(job):
                                           metadata_build=request['metadata_build'], input=(job / 'input').read_bytes() if request['has_input'] else None)
         (job / 'stdout').write_bytes(output)
         result['ok'] = True
+        if request['argv'][:2] == ['git', 'clone'] and runtime.get('_native_git_clone_evidence') is not None:
+            result['git_clone_evidence'] = runtime['_native_git_clone_evidence']
     except BaseException as exc:
         result['error'] = type(exc).__name__ + ': ' + str(exc)
         if request['metadata_build'] and request['interpreter'] is not None:
