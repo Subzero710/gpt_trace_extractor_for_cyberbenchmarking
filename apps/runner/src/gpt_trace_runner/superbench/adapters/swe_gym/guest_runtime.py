@@ -2309,6 +2309,12 @@ def _elf_exports_python_module(path):
     return False
 
 
+class NativeELFRelocationError(RuntimeError):
+    def __init__(self, message, requirements):
+        super().__init__(message)
+        self.requirements = requirements
+
+
 def _elf_loader_missing(loader, program, env, *, extension=None, search_paths=False):
     # Use the actual target loader. LD_TRACE_LOADED_OBJECTS maps dependencies
     # and reports missing transitive DSOs without executing constructors/main.
@@ -2338,23 +2344,30 @@ def _elf_loader_missing(loader, program, env, *, extension=None, search_paths=Fa
         raise RuntimeError('ELF loader reported a non-system library lookup: ' + repr(unresolved))
     missing = set(unresolved)
     missing.update(name for kind, name in _native_diagnostics(output) if kind == 'soname')
-    # Missing ABI versions, invalid ELF files, and loader failures must not
-    # become requests to install a same-named but incompatible library.
-    if re.search(r"version [`'\"][^\n]+?not found|wrong ELF class|invalid ELF header", output):
+    # Keep ABI incompatibilities distinct from missing SONAMEs. An observation
+    # round may collect both, but a normal loader verification remains strict.
+    if re.search(r"wrong ELF class|invalid ELF header", output):
         raise RuntimeError('incompatible target ELF closure for ' + str(extension or program) + ': ' + output[-2000:])
-    if private and not missing and re.search(r'undefined symbol:|symbol lookup error:', output):
-        raise RuntimeError('private ELF relocation ABI differs for ' + str(extension or program) + ': ' + output[-2000:])
-    if result.returncode and not missing:
+    relocation = None
+    if re.search(r"version [`'\"][^\n]+?not found", output):
+        relocation = 'incompatible target ELF closure for ' + str(extension or program)
+    elif private and not missing and re.search(r'undefined symbol:|symbol lookup error:', output):
+        relocation = 'private ELF relocation ABI differs for ' + str(extension or program)
+    if result.returncode and not missing and relocation is None:
         raise RuntimeError('target ELF loader probe failed for ' + str(extension or program) + ': ' + output[-2000:])
     if not output.strip():
         raise RuntimeError('target ELF loader returned no closure for ' + str(extension or program))
-    if extension is not None and not missing:
+    if extension is not None and not missing and relocation is None:
         if not any(line.strip().startswith(str(extension) + ' (') for line in output.splitlines()):
             raise RuntimeError('target ELF loader did not map the requested extension: ' + str(extension))
+    def checked(requirements):
+        if relocation is not None:
+            raise NativeELFRelocationError(relocation + ': ' + output, requirements)
+        return requirements
     if not search_paths:
-        return {('soname', name) for name in missing}
+        return checked({('soname', name) for name in missing})
     if not missing:
-        return {}
+        return checked({})
     environment['LD_DEBUG'] = 'libs'
     with _template_operation('elf-loader-search-paths'):
         traced = subprocess.run(argv, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -2378,7 +2391,7 @@ def _elf_loader_missing(loader, program, env, *, extension=None, search_paths=Fa
         candidates = sorted(candidates)
         identity = hashlib.sha256(json.dumps(candidates, separators=(',', ':')).encode()).hexdigest()
         result['soname:' + name + '@' + identity] = candidates
-    return result
+    return checked(result)
 
 
 def _target_elf_inventory(prefix, selected, *, scope=None):
@@ -2414,12 +2427,14 @@ print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
     return result
 
 
-def verify_native_elf(prefix, *, selected=None, scope=None):
+def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None):
     """Trace executable and Python-extension roots in their actual target userland.
 
     DT_NEEDED closure is delegated to the loader, including RPATH/RUNPATH,
     ld.so.cache and already loaded libraries. Arbitrary later dlopen calls
     cannot be inferred from ELF metadata and remain covered by real recipes.
+    Only the common-build observation pass collects relocation errors while
+    traversing further roots; every other caller fails on the first error.
     """
     prefix = Path(prefix).resolve(strict=True)
     evidence = _target_elf_inventory(prefix, selected, scope=scope)
@@ -2430,7 +2445,16 @@ def verify_native_elf(prefix, *, selected=None, scope=None):
     environment = evidence['env']
     if scope is not None:
         environment = _private_os_tools()['private_library_environment'](scope, environment, prefix=prefix)
-    observations = _elf_loader_missing(root['interpreter'], python, environment, search_paths=True)
+    def probe(program, *, extension=None):
+        try:
+            return _elf_loader_missing(root['interpreter'], program, environment,
+                                       extension=extension, search_paths=True)
+        except NativeELFRelocationError as exc:
+            if relocation_errors is None:
+                raise
+            relocation_errors.append(str(exc))
+            return exc.requirements
+    observations = probe(python)
     seen = {python.resolve()}
     # Only target executables on the activated PATH are independent entrypoints.
     # A Conda sysroot may also contain foreign/toolchain-only executable data.
@@ -2462,9 +2486,9 @@ def verify_native_elf(prefix, *, selected=None, scope=None):
             if row['interpreter'] and path.parent in paths:
                 if Path(row['interpreter']).resolve() != Path(root['interpreter']).resolve():
                     raise RuntimeError('installed executable selects a different ELF interpreter: ' + str(path))
-                observations.update(_elf_loader_missing(root['interpreter'], path, environment, search_paths=True))
+                observations.update(probe(path))
             elif row['kind'] == 3 and not row['interpreter'] and _elf_exports_python_module(path):
-                observations.update(_elf_loader_missing(root['interpreter'], python, environment, extension=path, search_paths=True))
+                observations.update(probe(python, extension=path))
     return _private_os_tools()['scoped_native_requirements'](observations, scope)
 
 
@@ -2495,6 +2519,7 @@ def build_common(inputs):
         raise RuntimeError("invalid common archive provenance")
     runpy.run_path(str(ROOT / 'os_packages.py'))['require_build_tools'](ROOT)
     native_requests = {}
+    relocation_errors = []
     manifest = json.loads((ROOT / 'os-manifest.json').read_bytes())
     os_identity = hashlib.sha256(json.dumps({key: manifest[key] for key in
         ('artifacts', 'installed_before', 'installed_after')}, sort_keys=True,
@@ -2508,15 +2533,20 @@ def build_common(inputs):
         path = ROOT / 'environments' / (env_hash + '.elf.json')
         if path.is_symlink():
             raise RuntimeError('unsafe ELF checkpoint')
+        errors = []
         if not path.is_file() or json.loads(path.read_bytes()) != proof:
-            missing = verify_native_elf(prefix, scope=scope)
+            missing = verify_native_elf(prefix, scope=scope, relocation_errors=errors)
             requests.update(missing)
-            if not missing:
+            if not missing and not errors:
                 _durable_json(path, proof)
+        for error in errors:
+            relocation_errors.append(error)
+            print('SWE-Gym ELF ABI conflict: ' + error, flush=True)
         for key, paths in requests.items():
             if key in native_requests and native_requests[key] != paths:
                 raise RuntimeError('conflicting native observation identity')
             native_requests[key] = paths
+        return not requests and not errors
     for env_hash, record in sorted(inputs["environments"].items()):
         commands = locked_environment_script(env_hash, record, lock)
         recipe_proof = {"lock_sha256": lock_sha256, "transactions": len(lock["environments"][env_hash]["transactions"])}
@@ -2525,8 +2555,9 @@ def build_common(inputs):
         recipe_file = ROOT / "environments" / (env_hash + ".recipe.json")
         expected_proof = json.dumps(recipe_proof, sort_keys=True)
         if common_environment_ready(prefix, inventory_file, recipe_file, expected_proof):
-            check_native(prefix, env_hash, json.loads(inventory_file.read_bytes()))
-            print("SWE-Gym verified environment checkpoint: " + env_hash, flush=True)
+            complete = check_native(prefix, env_hash, json.loads(inventory_file.read_bytes()))
+            print(("SWE-Gym verified environment checkpoint: " if complete else
+                   "SWE-Gym Conda checkpoint retained; native validation incomplete: ") + env_hash, flush=True)
             continue
         print("SWE-Gym environment " + env_hash + ": exact Conda lock transaction replay", flush=True)
         env = build_limits({**os.environ, "PATH": str(ROOT / "offline-bin") + ":" + os.environ["PATH"]})
@@ -2566,8 +2597,13 @@ def build_common(inputs):
         run("sync", "-f", str(prefix))
         _durable_json(inventory_file, inventory)
         _durable_json(recipe_file, recipe_proof)
+    # Missing libraries take precedence over the ABI decision, not over its
+    # evidence. The broker acquires the signed closure and reruns the probes.
+    # No complete template or ELF checkpoint is written for a rejected ABI.
     if native_requests:
         _native_report(native_requests)
+    if relocation_errors:
+        raise RuntimeError('unresolved ELF ABI conflicts (' + str(len(relocation_errors)) + '): ' + relocation_errors[0])
     # Task setup is performed only in disposable builder overlays. The common
     # image has never contained benchmark checkouts or source archives.
     validate_isolation()

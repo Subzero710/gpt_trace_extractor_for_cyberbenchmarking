@@ -40,7 +40,8 @@ def test_provenance_uses_only_verified_archive_identities():
         builder.common_archive_provenance(lock, pip, npm, sizes, c)
 
 
-def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize('defects', ['none', 'missing-and-abi', 'abi-only'])
+def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monkeypatch, capsys, defects):
     monkeypatch.setattr(guest, 'ROOT', tmp_path / 'runtime')
     guest.ROOT.mkdir()
     conda = tmp_path / 'miniconda' / 'bin' / 'conda'
@@ -71,7 +72,24 @@ def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monke
     })
     monkeypatch.setattr(guest, 'verify_native_python_headers', lambda prefix: {})
     elf_checks = []
-    monkeypatch.setattr(guest, 'verify_native_elf', lambda prefix, *, scope: elf_checks.append((prefix, scope)) or {})
+    missing = {'soname:libfixture.so.1': ['usr/lib/libfixture.so.1']}
+    later_missing = {'soname:libfixture_later.so.1': ['usr/lib/libfixture_later.so.1']}
+    reports = []
+    def verify(prefix, *, scope, relocation_errors):
+        elf_checks.append((prefix, scope))
+        if defects != 'none' and scope == scopes['1']:
+            relocation_errors.append('fixture undefined symbol: required_symbol')
+        if defects == 'missing-and-abi':
+            if scope == scopes['0']:
+                return missing
+            if scope == scopes['2']:
+                return later_missing
+        return {}
+    def report(requirements):
+        reports.append(dict(requirements))
+        raise RuntimeError('signed native acquisition required')
+    monkeypatch.setattr(guest, 'verify_native_elf', verify)
+    monkeypatch.setattr(guest, '_native_report', report)
     real_sha = hashlib.sha256
     calls = []
     monkeypatch.setattr(guest.hashlib, 'sha256', lambda value: calls.append(value) or real_sha(value))
@@ -93,6 +111,35 @@ def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monke
     def sync(*args):
         assert args[:2] == ('sync', '-f') and Path(args[2]).is_dir()
     monkeypatch.setattr(guest, 'run', sync)
+    if defects != 'none':
+        message = 'signed native acquisition required' if defects == 'missing-and-abi' else 'unresolved ELF ABI conflicts'
+        with pytest.raises(RuntimeError, match=message):
+            guest.build_common({'environments': rows})
+        assert executions == list(rows)
+        assert [scope for _, scope in elf_checks] == list(scopes.values())
+        assert not (guest.ROOT/'environments'/'1.elf.json').exists()
+        assert 'fixture undefined symbol: required_symbol' in capsys.readouterr().out
+        if defects == 'missing-and-abi':
+            assert reports == [{**missing, **later_missing}]
+            assert not list((guest.ROOT/'environments').glob('*.elf.json'))
+        else:
+            assert not reports
+            assert (guest.ROOT/'environments'/'0.elf.json').is_file()
+            assert (guest.ROOT/'environments'/'2.elf.json').is_file()
+        # The Conda checkpoints survive both errors, but an ABI error must
+        # never be mistaken for a validated environment on resume.
+        executions.clear()
+        with pytest.raises(RuntimeError, match=message):
+            guest.build_common({'environments': rows})
+        assert not executions
+        assert 'native validation incomplete: 1' in capsys.readouterr().out
+        assert not (guest.ROOT/'environments'/'1.elf.json').exists()
+        # A subsequent clean signed round may prove the same installed bytes.
+        defects = 'none'
+        guest.build_common({'environments': rows})
+        assert not executions
+        assert len(list((guest.ROOT/'environments').glob('*.elf.json'))) == len(rows)
+        return
     guest.build_common({'environments': rows})
     assert calls == [raw, os_payload]
     assert executions == list(rows)
