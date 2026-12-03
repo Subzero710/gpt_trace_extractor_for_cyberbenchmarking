@@ -3,9 +3,10 @@
 """Maintenance-only compiler for the SWE-Gym Lite Conda archive lock.
 
 It does not execute benchmark task recipes. It pulls one published evaluation
-image per environment hash and reads only Conda provenance (`conda-meta/history`,
+image per environment hash and reads Conda provenance (`conda-meta/history`,
 final `conda-meta/*.json`, and cached `repodata_record.json`). The resulting
-lock contains exact package URLs and SHA-256 digests and is consumed by the
+lock is checked against the target userland before publication. It contains exact
+package URLs and SHA-256 digests and is consumed by the
 host-only dependency fetcher without running a Conda solver.
 """
 from __future__ import annotations
@@ -34,6 +35,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
+import tomllib
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -350,16 +353,201 @@ def canonical_lock_bytes(lock):
     return (json.dumps(lock,sort_keys=True,indent=2,ensure_ascii=False)+"\n").encode()
 
 
+def validate_abi(root, lock, environments, args):
+    """Use a disposable overlay of the stopped target, retaining all evidence."""
+    from conda_abi_lock import archive_path
+    catalogue = historical_artifacts(lock)
+    image = args.validation_image.resolve(strict=True)
+    if not image.is_file():
+        raise RuntimeError("validation image must be a stopped QCOW2 target")
+    config = tomllib.loads((root / 'config/preparation.toml').read_text())
+    controls = config['build']
+    base = Path(tomllib.loads((root / 'config/distributed.toml').read_text())['paths']['base_image'])
+    cas = base.parent / 'dependency-pool' / 'ready' / 'objects' / 'sha256'
+    info = json.loads(subprocess.check_output(['qemu-img', 'info', '--output=json', str(image)]))
+    if info.get('format') != 'qcow2':
+        raise RuntimeError('validation image is not QCOW2')
+    work = Path(tempfile.mkdtemp(prefix='.conda-abi-validation-', dir=image.parent))
+    overlay = work / 'validation.qcow2'
+    print('[conda-lock] retained ABI validation workspace:', work, flush=True)
+    subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(image), str(overlay)], check=True)
+    guest_work = '/opt/' + work.name
+    archive_root = Path('/opt/swe-gym-lock')
+    def customize(*options):
+        subprocess.run(['virt-customize', '--no-network', '--memsize', str(controls['memory_min_mb']),
+                        '--smp', str(min(controls['vcpu_cap'], len(os.sched_getaffinity(0)))),
+                        '-a', str(overlay), *map(str, options)], check=True)
+    customize('--mkdir', guest_work, '--mkdir', archive_root)
+    # The input image must already contain the target OS closure and the pinned
+    # Miniconda installation. Missing archive bytes can be supplied from CAS or
+    # acquired by their original URL; the offline worker verifies every digest.
+    existing = set(subprocess.check_output(['virt-ls', '-a', str(overlay), str(archive_root)], text=True).splitlines())
+    limit = controls['template_payload_batch_mib'] * 1024**2
+    members = controls['template_payload_batch_members']
+    if min(limit, members) < 1:
+        raise RuntimeError('invalid configured payload batch limit')
+    batch, size = [], 0
+    def upload():
+        nonlocal size
+        if not batch:
+            return
+        with tempfile.TemporaryDirectory(dir=work, prefix='payload-') as folder:
+            bundle = Path(folder) / 'archives.tar'
+            with tarfile.open(bundle, 'w', dereference=True) as tar:
+                for path, target in batch:
+                    tar.add(path, arcname=str(target.relative_to('/opt')), recursive=False)
+            subprocess.run(['virt-tar-in', '-a', str(overlay), str(bundle), '/opt'], check=True)
+        batch.clear()
+        size = 0
+    with tempfile.TemporaryDirectory(dir=work, prefix='acquisition-') as directory:
+        for sha, record in sorted(catalogue.items()):
+            target = archive_path(archive_root, record)
+            validate_url(record['url'])
+            if sha in existing:
+                continue
+            path = cas / sha[:2] / sha
+            if not path.exists():
+                path = Path(directory) / sha
+                with urllib.request.urlopen(record['url'], timeout=config['acquisition']['timeout_seconds']) as response, path.open('xb') as stream:
+                    if urllib.parse.urlsplit(response.url).scheme != 'https':
+                        raise RuntimeError('untrusted archive redirect')
+                    shutil.copyfileobj(response, stream)
+            if path.is_symlink() or not path.is_file() or digest(path) != sha:
+                raise RuntimeError('archive bytes differ from historical lock: ' + sha)
+            length = path.stat().st_size
+            if batch and (size + length > limit or len(batch) >= members):
+                upload()
+            batch.append((path, target))
+            size += length
+        upload()
+    runtime = root / ADAPTER / 'guest_runtime.py'
+    os_packages = runtime.with_name('os_packages.py')
+    worker = root / 'scripts/conda_abi_lock.py'
+    request = {'lock': {**lock, 'artifacts': catalogue}, 'archives': str(archive_root), 'runtime': guest_work + '/runtime.py',
+               'recipes': {key: row['original_script'] for key, row in environments.items()},
+               'post_specs': {key: post_install_specs(row['original_script']) for key, row in environments.items()},
+               'budget': args.max_abi_attempts,
+               'bootstrap': config['bootstrap']['miniconda_archive']}
+    request_path = work / 'request.json'
+    request_path.write_bytes(canonical_lock_bytes(request))
+    command_line = shlex.join(['/opt/miniconda3/bin/python', '-I', '-B', guest_work + '/worker.py',
+                               guest_work + '/request.json', guest_work + '/result.json'])
+    validation_command = 'set -o pipefail; env -u GPTTRACE_TEMPLATE_TRACE CONDA_OFFLINE=true ' + command_line + ' 2>&1 | tee ' + shlex.quote(guest_work + '/validation.log')
+    customize('--upload', str(worker) + ':' + guest_work + '/worker.py',
+              '--upload', str(runtime) + ':' + guest_work + '/runtime.py',
+              '--upload', str(os_packages) + ':' + guest_work + '/os_packages.py',
+              '--upload', str(request_path) + ':' + guest_work + '/request.json',
+              '--run-command', shlex.join(['bash', '-c', validation_command]))
+    result = json.loads(subprocess.check_output(['virt-cat', '-a', str(overlay), guest_work + '/result.json']))
+    (work / 'result.json').write_bytes(canonical_lock_bytes(result))
+    expected_target = {'os_manifest_sha256': hashlib.sha256(subprocess.check_output(
+        ['virt-cat', '-a', str(image), '/opt/swe-gym-lite/os-manifest.json'])).hexdigest(),
+        'runtime_sha256': digest(runtime), 'os_packages_sha256': digest(os_packages), 'validator_sha256': digest(worker)}
+    if result.get('target') != expected_target:
+        raise RuntimeError('ABI validation target/source identity differs')
+    return integrate_abi_result(lock, result)
+
+
+def historical_artifacts(lock):
+    artifacts = dict(lock['artifacts'])
+    for sha, record in lock.get('abi_provenance', {}).get('unused_artifacts', {}).items():
+        if sha in artifacts and artifacts[sha] != record:
+            raise RuntimeError('conflicting historical archive metadata')
+        artifacts[sha] = record
+    return artifacts
+
+
+def integrate_abi_result(lock, result):
+    """Publish only a complete receipt for every original transaction."""
+    if (result.get('schema') != 1 or not isinstance(result.get('conda_version'), str)
+            or set(result.get('target', {})) != {'os_manifest_sha256', 'runtime_sha256', 'os_packages_sha256', 'validator_sha256'}
+            or any(not SHA.fullmatch(str(value)) for value in result['target'].values())):
+        raise RuntimeError('invalid Conda ABI validation receipt')
+    receipts = result['transactions']
+    expected = {tx['key'] for env in lock['environments'].values() for tx in env['transactions']}
+    if set(receipts) != expected:
+        raise RuntimeError('incomplete ABI validation coverage')
+    import copy
+    updated = copy.deepcopy(lock)
+    original_artifacts = historical_artifacts(lock)
+    source_transactions = lock.get('abi_provenance', {}).get('source_transactions',
+        {key: row['transactions'] for key, row in lock['environments'].items()})
+    validation = {}
+    for key, environment in updated['environments'].items():
+        previous = lock['environments'][key]['transactions']
+        validated = []
+        for tx in previous:
+            proof = receipts[tx['key']]
+            row = proof['validated']
+            if proof['original'] != tx or set(row) != set(tx) or row['key'] != tx['key'] or row['python'] != tx['python']:
+                raise RuntimeError('ABI validation transaction differs from original identity')
+            packages = row['packages']
+            if not packages or len(packages) != len(set(packages)) or any(sha not in original_artifacts for sha in packages):
+                raise RuntimeError('ABI validation escaped historical archive universe')
+            names = [original_artifacts[sha]['name'] for sha in packages]
+            if len(names) != len(set(names)):
+                raise RuntimeError('duplicate package in validated transaction')
+            python, = [original_artifacts[sha]['version'] for sha in packages if original_artifacts[sha]['name'] == 'python']
+            if '.'.join(python.split('.')[:2]) != row['python']:
+                raise RuntimeError('validated Python minor differs')
+            changed = set(packages) != set(tx['packages'])
+            if changed and not proof['conflicts']:
+                raise RuntimeError('unmotivated ABI change')
+            if any(set(conflict['packages']) == set(packages) for conflict in proof['conflicts']):
+                raise RuntimeError('ABI validation published a rejected combination')
+            validated.append(row)
+        environment['transactions'] = validated
+        validation[key] = [{'key': tx['key'], 'original': tx['packages'],
+            'validated': receipts[tx['key']]['validated']['packages'],
+            'rejected': [{'packages': conflict['packages'], 'owners': conflict['owners']}
+                         for conflict in receipts[tx['key']]['conflicts']]} for tx in previous]
+    referenced = {sha for env in updated['environments'].values() for tx in env['transactions'] for sha in tx['packages']}
+    updated['artifacts'] = {sha: original_artifacts[sha] for sha in sorted(referenced)}
+    updated['abi_provenance'] = {'schema': 1, 'source_transactions': source_transactions,
+        'unused_artifacts': {sha: record for sha, record in original_artifacts.items() if sha not in referenced},
+        'conda_version': result['conda_version'], 'target': result['target'], 'validation': validation}
+    return updated
+
+
+def write_lock(lock_path, lock, previous_bytes):
+    data = canonical_lock_bytes(lock)
+    if (lock_path.read_bytes() if lock_path.exists() else None) != previous_bytes:
+        raise RuntimeError('Conda lock changed during validation')
+    fd, temporary = tempfile.mkstemp(prefix='.conda-lock.', dir=lock_path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data); stream.flush(); os.fsync(stream.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, lock_path)
+        directory = os.open(lock_path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    print('[conda-lock] wrote', lock_path, flush=True)
+    print('[conda-lock] sha256', hashlib.sha256(data).hexdigest(), flush=True)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser()
     parser.add_argument("--repo-root",type=Path,default=Path(__file__).resolve().parents[1])
     parser.add_argument("--keep-images",action="store_true")
+    parser.add_argument("--repair-existing", action="store_true")
+    parser.add_argument("--validation-image", type=Path, required=True,
+                        help="Stopped prepared target QCOW2 with pinned Miniconda and native OS closure")
+    parser.add_argument("--max-abi-attempts", type=int, required=True,
+                        help="Maximum solver branches per transaction")
     args=parser.parse_args(argv)
     root=args.repo_root.resolve()
     adapter=root/ADAPTER
     contract_path=adapter/"contract.json"
     pins_path=adapter/"pins.json"
     lock_path=adapter/"conda-lock.json"
+    if args.max_abi_attempts < 1:
+        parser.error('--max-abi-attempts must be positive')
+    previous_bytes = lock_path.read_bytes() if lock_path.exists() else None
     contract=json.loads(contract_path.read_bytes())
     pins=json.loads(pins_path.read_bytes())
     contract_sha=digest(contract_path)
@@ -384,6 +572,28 @@ def main(argv=None):
         task_ids[env].append(logical)
     if any(not rows for rows in task_ids.values()):
         raise RuntimeError("environment has no task image candidate")
+
+    if args.repair_existing:
+        if previous_bytes is None:
+            raise RuntimeError('existing Conda lock is required')
+        lock = json.loads(previous_bytes)
+        if (lock.get('schema') != 1 or lock.get('kind') != 'swe-gym-lite-conda-image-lock'
+                or lock.get('contract_sha256') != contract_sha
+                or lock.get('platform') != pins['conda_platform']
+                or lock.get('image_prefix') != pins['evaluation_image_prefix']
+                or set(lock['environments']) != set(environments)):
+            raise RuntimeError('existing Conda lock differs from contract')
+        for key, row in lock['environments'].items():
+            if (row['instance_id'] not in task_ids[key] or row['image'] != image_name(row['instance_id'])
+                    or not re.fullmatch(r'sha256:[0-9a-f]{64}', row['image_digest'])
+                    or row['recipe_sha256'] != fingerprint(environments[key]['original_script'])
+                    or [tx['key'] for tx in row['transactions']] != transaction_keys(key, environments[key]['original_script'])):
+                raise RuntimeError('existing lock image/recipe provenance differs: ' + key)
+        referenced = {sha for row in lock['environments'].values() for tx in row['transactions'] for sha in tx['packages']}
+        if referenced != set(lock['artifacts']):
+            raise RuntimeError('existing lock archive coverage differs')
+        write_lock(lock_path, validate_abi(root, lock, environments, args), previous_bytes)
+        return
 
     docker=docker_command()
     artifacts={}
@@ -468,18 +678,8 @@ def main(argv=None):
         "artifacts":{key:artifacts[key] for key in sorted(artifacts)},
         "environments":{key:locked_envs[key] for key in sorted(locked_envs)},
     }
-    data=canonical_lock_bytes(lock)
-    fd,temporary=tempfile.mkstemp(prefix=".conda-lock.",dir=adapter)
-    try:
-        with os.fdopen(fd,"wb") as stream:
-            stream.write(data);stream.flush();os.fsync(stream.fileno())
-        os.chmod(temporary,0o644)
-        os.replace(temporary,lock_path)
-    finally:
-        try:os.unlink(temporary)
-        except FileNotFoundError:pass
-    print("[conda-lock] wrote",lock_path,flush=True)
-    print("[conda-lock] sha256",hashlib.sha256(data).hexdigest(),flush=True)
+    lock = validate_abi(root, lock, environments, args)
+    write_lock(lock_path, lock, previous_bytes)
     print("[conda-lock] environments",len(locked_envs),"transactions",
           sum(len(x["transactions"]) for x in locked_envs.values()),
           "unique archives",len(artifacts),flush=True)
