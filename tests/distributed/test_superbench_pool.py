@@ -833,13 +833,21 @@ class TestNativeHistoricalProviders(unittest.TestCase):
                 calls.append(('scan', suite))
                 match = {('legacy-runtime', paths[0])} if suite == historical[-1]['suite'] else set()
                 return {identity: match}, {uri+'/dists/'+suite+'/Contents.gz': {'sha256': 'a'*64, 'size': 1}}
-            def transaction(_pool, _apt, opts, packages, deb_arch, providers):
+            def transaction(_pool, _apt, opts, packages, deb_arch, providers, *, private_packages):
                 calls.append(('transaction', None))
-                self.assertIn('legacy-runtime', packages)
+                self.assertNotIn('legacy-runtime', packages)
+                self.assertEqual(private_packages, {'legacy-runtime'})
+                self.assertTrue(any('sources-historical.list' in value for value in opts))
+                self.assertNotIn(identity, providers)
+                return []
+            def acquire_private(_pool, _apt, opts, providers, deb_arch):
+                calls.append(('private', None))
                 self.assertTrue(any('sources-historical.list' in value for value in opts))
                 self.assertEqual(providers[identity]['observed_paths'], paths)
                 self.assertEqual(providers[identity]['package'], 'legacy-runtime')
-                return [{'package': 'legacy-runtime', 'version': '1', 'architecture': 'all', 'sha256': 'b'*64}]
+                providers[identity].update(placement='isolated', archive_sha256='b'*64)
+                return [{'package': 'legacy-runtime', 'version': '1', 'architecture': deb_arch, 'sha256': 'b'*64,
+                         'private_libraries': {identity: {'member': paths[0], 'soname': 'libexample.so.2', 'sha256': 'c'*64}}}]
             with patch.object(candidate, 'download', side_effect=download), \
                  patch.object(pool, 'invoke', side_effect=lambda args, **kw: 'pub:::::::::\nfpr:::::::::' + key_paths[args[-1]] + ':\n'), \
                  patch.object(pool, '_native_requirements_module', return_value=module), \
@@ -849,6 +857,7 @@ class TestNativeHistoricalProviders(unittest.TestCase):
                  patch.object(pool, '_signed_contents_matches', side_effect=scan), \
                  patch.object(pool, '_apt_missing_roots', return_value=set()), \
                  patch.object(pool, '_download_apt_transaction', side_effect=transaction), \
+                 patch.object(pool, '_acquire_private_native', side_effect=acquire_private), \
                  patch.object(pool.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
                  patch.object(pool, '_target_debian_architecture', return_value='amd64'), \
                  patch.object(pool, '_golden_dependency', return_value={'apt_package_manifest_sha256': hashlib.sha256(golden).hexdigest()}), \
@@ -856,9 +865,11 @@ class TestNativeHistoricalProviders(unittest.TestCase):
                 (stage/'metadata').mkdir()
                 pool.apt_closure(candidate, {'native'}, native_requests={identity: paths})
             self.assertEqual(calls, [('update', False), ('scan', 'kali-last-snapshot'), ('update', True)]
-                             + [('scan', row['suite']) for row in historical] + [('transaction', None)])
+                             + [('scan', row['suite']) for row in historical] + [('transaction', None), ('private', None)])
             result = json.loads((stage/'metadata/apt-closure.json').read_text())
             self.assertEqual(result['native_discovery']['providers'][identity]['package'], 'legacy-runtime')
+            self.assertEqual(result['native_discovery']['providers'][identity]['placement'], 'isolated')
+            self.assertIn(identity, result['resolved'][0]['private_libraries'])
             self.assertEqual(len(result['native_discovery']['contents_indexes']), 1+len(historical))
             candidate._pip_cache_context.cleanup()
 

@@ -1261,11 +1261,8 @@ def _fetch_failure_detail(status):
                     removals.append(line)
                 elif collecting:
                     collecting = False
-            if errors:
-                cause = '\n'.join(dict.fromkeys([*removals, *errors[-12:]]))
-                detail = ''
-            else:
-                detail = '\n'.join(removals)
+            detail = '\n'.join(line for line in dict.fromkeys([*removals, *errors[-12:]])
+                               if line not in cause.splitlines())
         else:
             detail = ''
     return str(phase)+': '+cause+('\n'+detail if detail else '')

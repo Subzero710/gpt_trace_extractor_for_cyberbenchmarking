@@ -362,26 +362,30 @@ def validate_abi(root, lock, environments, args):
         raise RuntimeError("validation image must be a stopped QCOW2 target")
     config = tomllib.loads((root / 'config/preparation.toml').read_text())
     controls = config['build']
+    deadline = _versioned_host_subprocess_timeout()
+    validation_deadline = args.validation_timeout_seconds
+    if type(validation_deadline) is not int or validation_deadline < 1:
+        raise ValueError('ABI validation deadline must be positive')
     base = Path(tomllib.loads((root / 'config/distributed.toml').read_text())['paths']['base_image'])
     cas = base.parent / 'dependency-pool' / 'ready' / 'objects' / 'sha256'
-    info = json.loads(subprocess.check_output(['qemu-img', 'info', '--output=json', str(image)]))
+    info = json.loads(subprocess.check_output(['qemu-img', 'info', '--output=json', str(image)], timeout=deadline))
     if info.get('format') != 'qcow2':
         raise RuntimeError('validation image is not QCOW2')
     work = Path(tempfile.mkdtemp(prefix='.conda-abi-validation-', dir=image.parent))
     overlay = work / 'validation.qcow2'
     print('[conda-lock] retained ABI validation workspace:', work, flush=True)
-    subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(image), str(overlay)], check=True)
+    subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(image), str(overlay)], check=True, timeout=deadline)
     guest_work = '/opt/' + work.name
     archive_root = Path('/opt/swe-gym-lock')
-    def customize(*options):
+    def customize(*options, timeout=deadline):
         subprocess.run(['virt-customize', '--no-network', '--memsize', str(controls['memory_min_mb']),
                         '--smp', str(min(controls['vcpu_cap'], len(os.sched_getaffinity(0)))),
-                        '-a', str(overlay), *map(str, options)], check=True)
+                        '-a', str(overlay), *map(str, options)], check=True, timeout=timeout)
     customize('--mkdir', guest_work, '--mkdir', archive_root)
     # The input image must already contain the target OS closure and the pinned
     # Miniconda installation. Missing archive bytes can be supplied from CAS or
     # acquired by their original URL; the offline worker verifies every digest.
-    existing = set(subprocess.check_output(['virt-ls', '-a', str(overlay), str(archive_root)], text=True).splitlines())
+    existing = set(subprocess.check_output(['virt-ls', '-a', str(overlay), str(archive_root)], text=True, timeout=deadline).splitlines())
     limit = controls['template_payload_batch_mib'] * 1024**2
     members = controls['template_payload_batch_members']
     if min(limit, members) < 1:
@@ -396,7 +400,7 @@ def validate_abi(root, lock, environments, args):
             with tarfile.open(bundle, 'w', dereference=True) as tar:
                 for path, target in batch:
                     tar.add(path, arcname=str(target.relative_to('/opt')), recursive=False)
-            subprocess.run(['virt-tar-in', '-a', str(overlay), str(bundle), '/opt'], check=True)
+            subprocess.run(['virt-tar-in', '-a', str(overlay), str(bundle), '/opt'], check=True, timeout=deadline)
         batch.clear()
         size = 0
     with tempfile.TemporaryDirectory(dir=work, prefix='acquisition-') as directory:
@@ -437,11 +441,12 @@ def validate_abi(root, lock, environments, args):
               '--upload', str(runtime) + ':' + guest_work + '/runtime.py',
               '--upload', str(os_packages) + ':' + guest_work + '/os_packages.py',
               '--upload', str(request_path) + ':' + guest_work + '/request.json',
-              '--run-command', shlex.join(['bash', '-c', validation_command]))
-    result = json.loads(subprocess.check_output(['virt-cat', '-a', str(overlay), guest_work + '/result.json']))
+              '--run-command', shlex.join(['bash', '-c', validation_command]),
+              timeout=validation_deadline)
+    result = json.loads(subprocess.check_output(['virt-cat', '-a', str(overlay), guest_work + '/result.json'], timeout=deadline))
     (work / 'result.json').write_bytes(canonical_lock_bytes(result))
     expected_target = {'os_manifest_sha256': hashlib.sha256(subprocess.check_output(
-        ['virt-cat', '-a', str(image), '/opt/swe-gym-lite/os-manifest.json'])).hexdigest(),
+        ['virt-cat', '-a', str(image), '/opt/swe-gym-lite/os-manifest.json'], timeout=deadline)).hexdigest(),
         'runtime_sha256': digest(runtime), 'os_packages_sha256': digest(os_packages), 'validator_sha256': digest(worker)}
     if result.get('target') != expected_target:
         raise RuntimeError('ABI validation target/source identity differs')
@@ -539,7 +544,11 @@ def main(argv=None):
                         help="Stopped prepared target QCOW2 with pinned Miniconda and native OS closure")
     parser.add_argument("--max-abi-attempts", type=int, required=True,
                         help="Maximum solver branches per transaction")
+    parser.add_argument("--validation-timeout-seconds", type=int, required=True,
+                        help="Wall-clock limit for the explicit maintenance ABI validation operation")
     args=parser.parse_args(argv)
+    if args.validation_timeout_seconds < 1:
+        parser.error('--validation-timeout-seconds must be positive')
     root=args.repo_root.resolve()
     adapter=root/ADAPTER
     contract_path=adapter/"contract.json"

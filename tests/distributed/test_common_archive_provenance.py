@@ -63,9 +63,15 @@ def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monke
         assert Path(path) == guest.ROOT / 'os_packages.py'
         return {'require_build_tools': lambda root: tools_checks.append(root)}
     monkeypatch.setattr(guest.runpy, 'run_path', load_tools)
+    scopes = {key: key for key in rows}
+    activations = []
+    monkeypatch.setattr(guest, '_private_os_tools', lambda: {
+        'native_scope': lambda kind, key: scopes[key] if kind == 'environment' else pytest.fail(kind),
+        'install_private_activation': lambda prefix, scope: activations.append((prefix, scope)),
+    })
     monkeypatch.setattr(guest, 'verify_native_python_headers', lambda prefix: {})
     elf_checks = []
-    monkeypatch.setattr(guest, 'verify_native_elf', lambda prefix: elf_checks.append(prefix) or {})
+    monkeypatch.setattr(guest, 'verify_native_elf', lambda prefix, *, scope: elf_checks.append((prefix, scope)) or {})
     real_sha = hashlib.sha256
     calls = []
     monkeypatch.setattr(guest.hashlib, 'sha256', lambda value: calls.append(value) or real_sha(value))
@@ -90,7 +96,9 @@ def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monke
     guest.build_common({'environments': rows})
     assert calls == [raw, os_payload]
     assert executions == list(rows)
-    assert len(elf_checks) == len(rows)
+    expected_checks = [(conda.parent.parent / 'envs' / rows[key]['stored_name'], scopes[key]) for key in rows]
+    assert elf_checks == expected_checks
+    assert activations == expected_checks
     assert tools_checks == [guest.ROOT]
     assert json.loads(manifest.read_text()) == proof
     for key in rows:
@@ -101,7 +109,8 @@ def test_common_build_hashes_lock_once_and_preserves_checkpoints(tmp_path, monke
     guest.build_common({'environments': rows})
     assert calls == [raw, os_payload]
     assert not executions
-    assert len(elf_checks) == len(rows)
+    assert elf_checks == expected_checks
+    assert activations == expected_checks * 2
     assert tools_checks == [guest.ROOT, guest.ROOT]
     manifest.unlink()
     with pytest.raises(RuntimeError, match='provenance is missing'):

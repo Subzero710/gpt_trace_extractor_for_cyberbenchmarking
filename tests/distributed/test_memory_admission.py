@@ -31,12 +31,12 @@ class MemoryAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'insufficient available memory'):
                 self.builder.guest_resources(metadata_worker_mb=worker)
 
-    def test_template_guest_uses_live_memory_without_fixed_reserve(self):
+    def test_template_guest_uses_minimum_without_fixed_reserve(self):
         minimum = self.policy['build']['memory_min_mb']
         cap = self.policy['build']['memory_cap_mb']
         for available in (minimum, cap, cap + minimum):
             with patch.object(Path, 'read_text', return_value=f'MemAvailable: {available*1024} kB\n'):
-                self.assertEqual(self.builder.guest_resources()[0], min(available, cap)//256*256)
+                self.assertEqual(self.builder.guest_resources()[0], minimum)
         with patch.object(Path, 'read_text', return_value=f'MemAvailable: {(minimum-1)*1024} kB\n'):
             with self.assertRaisesRegex(RuntimeError, 'insufficient available memory'):
                 self.builder.guest_resources()

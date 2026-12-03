@@ -76,7 +76,11 @@ def test_warming_freezes_repo_and_eval_install_inventories_separately(history, t
     site.mkdir(parents=True)
     monkeypatch.setattr(guest, "TASK_INPUT_ROOT", tmp_path)
     monkeypatch.setattr(guest, "prepare", lambda *args, **kwargs: prefix)
-    monkeypatch.setattr(guest, "verify_native_elf", lambda target: {})
+    def verify_elf(target, *, scope):
+        assert target == prefix
+        assert scope == guest._environment_native_scope(item["env_hash"])
+        return {}
+    monkeypatch.setattr(guest, "verify_native_elf", verify_elf)
     monkeypatch.setattr(guest, "env_inventory", lambda prefix: phase["inventory"])
     def eval_install(commands, **kwargs):
         assert commands == item["eval_setup_commands"]

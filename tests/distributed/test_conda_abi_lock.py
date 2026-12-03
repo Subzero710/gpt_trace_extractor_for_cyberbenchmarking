@@ -142,3 +142,44 @@ def test_lock_atomic_publication_checks_source(tmp_path):
     assert path.read_bytes() == b'old'
     generator.write_lock(path, {'new':True}, b'old')
     assert json.loads(path.read_bytes()) == {'new':True}
+
+
+def test_validation_host_calls_have_finite_deadlines(tmp_path, monkeypatch):
+    import ast
+    import tomllib
+    from types import SimpleNamespace
+
+    image = tmp_path / 'common.qcow2'
+    image.touch()
+    timeout = tomllib.loads((ROOT / 'config/preparation.toml').read_text())['acquisition']['timeout_seconds']
+    validation_timeout = timeout * 2
+    calls = []
+    def run(argv, *, check, timeout):
+        assert check
+        calls.append((argv, timeout))
+        if '--run-command' in argv:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0)
+    def output(argv, *, timeout, text=False):
+        calls.append((argv, timeout))
+        if argv[0] == 'qemu-img':
+            return b'{"format":"qcow2"}'
+        assert argv[0] == 'virt-ls'
+        return ''
+    monkeypatch.setattr(generator.subprocess, 'run', run)
+    monkeypatch.setattr(generator.subprocess, 'check_output', output)
+    lock = {'artifacts': {}, 'environments': {}}
+    args = SimpleNamespace(validation_image=image, max_abi_attempts=1,
+                           validation_timeout_seconds=validation_timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        generator.validate_abi(ROOT, lock, {}, args)
+    assert [argv[0] for argv, _ in calls] == ['qemu-img', 'qemu-img', 'virt-customize', 'virt-ls', 'virt-customize']
+    assert [limit for _, limit in calls] == [timeout] * (len(calls) - 1) + [validation_timeout]
+    assert image.is_file()
+    assert not list(tmp_path.rglob('result.json'))
+    tree = ast.parse(Path(generator.__file__).read_text())
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == 'subprocess'
+                and node.func.attr in {'run', 'check_output', 'check_call'}):
+            assert any(keyword.arg == 'timeout' for keyword in node.keywords), node.lineno
