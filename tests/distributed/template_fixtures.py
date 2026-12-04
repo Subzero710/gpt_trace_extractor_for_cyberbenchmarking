@@ -114,11 +114,14 @@ def fixture(parent, *, activate=True, label="repo"):
     base = parent / "kali-base.qcow2"
     if not base.exists():
         base.write_bytes(b"synthetic-test-independent-kali")
-        (parent / "kali-packages.txt").write_bytes(b"synthetic-os-inventory\n")
-        (parent / "kali-python-packages.txt").write_bytes(b"synthetic-python-inventory\n")
         golden = local.golden_builder(ROOT)
+        kernel = golden.configured_kernel()
+        (parent / "kali-packages.txt").write_text(
+            f"{golden.guest_build.kernel_package(kernel)} {kernel['version']}\n"
+            "synthetic-os-inventory\n")
+        (parent / "kali-python-packages.txt").write_bytes(b"synthetic-python-inventory\n")
         markers={"implementation_name":"cpython","implementation_version":"3.13.7",
-            "os_name":"posix","platform_machine":"x86_64","platform_release":"fixture-kernel",
+            "os_name":"posix","platform_machine":"x86_64","platform_release":kernel["release"],
             "platform_system":"Linux","platform_version":"fixture-platform",
             "python_full_version":"3.13.7","python_version":"3.13",
             "platform_python_implementation":"CPython","sys_platform":"linux"}
