@@ -187,11 +187,16 @@ def input_files():
     return files
 
 
+def configured_kernel():
+    policy = tomllib.loads(versioned_file(ROOT / "config/preparation.toml").read_text())["golden_kernel"]
+    return guest_build.kernel_policy(policy)
+
+
 def guest_installation_contract():
     return {"schema": 2, "source": SOURCE + ARCHIVE, "source_sha256": ARCHIVE_SHA256,
             "source_architecture": SOURCE_ARCHITECTURE,
             "virtual_disk_gib": VIRTUAL_DISK_GIB, "root_min_gib": ROOT_MIN_GIB,
-            "apt_suite": APT_SUITE, "packages": list(GUEST_PACKAGES)}
+            "apt_suite": APT_SUITE, "packages": list(GUEST_PACKAGES), "kernel": configured_kernel()}
 
 
 def guest_contract():
@@ -215,7 +220,8 @@ def _golden_download_policy():
 def firstboot_script(template=None):
     text = (HERE / "firstboot.sh.in").read_text() if template is None else template
     values = {"@CACHE_MOUNT@": str(CACHE_MOUNT), "@CACHE_TAG@": CACHE_TAG,
-              "@OPERATION_TIMEOUT@": str(operation_timeout(_acquisition_controls()))}
+              "@OPERATION_TIMEOUT@": str(operation_timeout(_acquisition_controls())),
+              "@KERNEL_REBOOT_REQUIRED@": str(guest_build.KERNEL_REBOOT_REQUIRED)}
     for token, value in values.items():
         if token not in text or not re.fullmatch(r"[A-Za-z0-9_./-]+", value):
             raise ValueError("invalid firstboot template token/value")
@@ -478,6 +484,9 @@ def guest_complete(image, state):
         raw = guest_read(image, path)
         if not raw or proof["manifests"][key] != {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}:
             raise ValueError("required guest manifest differs from completion proof: " + path)
+    target = json.loads(guest_read(image, guest_build.MANIFESTS["target_environment"]))
+    guest_build.validate_kernel_evidence(configured_kernel(), target["markers"]["platform_release"],
+                                         guest_read(image, guest_build.MANIFESTS["packages"]))
     return True
 
 
@@ -547,7 +556,7 @@ def provision_in_real_guest(image):
             "-netdev", "user,id=net0,ipv6=off", "-device", "virtio-net-pci,netdev=net0",
             "-device", "virtio-rng-pci", "-fsdev", f"local,id=goldencache,path={CACHE_DIR},security_model=none",
             "-device", f"virtio-9p-pci,fsdev=goldencache,mount_tag={CACHE_TAG}",
-            "-display", "none", "-serial", "file:" + serial_path, "-monitor", "none", "-no-reboot")
+            "-display", "none", "-serial", "file:" + serial_path, "-monitor", "none")
         print("+ " + " ".join(command), flush=True)
         controls = _acquisition_controls()
         limit = operation_timeout(controls)
@@ -707,6 +716,8 @@ def validate_provenance_fields(metadata):
             or target.get("abi") != target["tags"][0].split("-")[1]
             or markers["platform_machine"] != metadata["architecture"]):
         raise ValueError("target markers/ABI/platform tags disagree")
+    if markers["platform_release"] != configured_kernel()["release"]:
+        raise ValueError("Golden provenance does not identify the contracted running kernel")
     system = metadata["system_python"]
     if (not isinstance(system, dict) or not re.fullmatch(r"\d+\.\d+\.\d+", str(system.get("full_version")))
             or system["full_version"] != target["markers"].get("python_full_version")
@@ -828,6 +839,10 @@ def verify(base=None):
                       (base.parent / "kali-python-packages.txt", "python_package_manifest_sha256")):
         if observed_verification_digest(path) != metadata[key]:
             raise ValueError("golden artifact/provenance hash mismatch: " + str(path))
+    with host_operation("golden-verify-kernel"):
+        guest_build.validate_kernel_evidence(configured_kernel(),
+            metadata["target_environment"]["markers"]["platform_release"],
+            (base.parent / "kali-packages.txt").read_bytes())
     image_info(base)
     print("Verified immutable golden: " + str(base), flush=True)
 

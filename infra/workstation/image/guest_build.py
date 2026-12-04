@@ -35,6 +35,9 @@ INPUT = Path("/etc/gpt-trace-build-input.json")
 PROOF = Path("/etc/gpt-trace-guest-proof.json")
 COMPLETE = Path("/etc/gpt-trace-image-build-complete")
 FAILED = Path("/etc/gpt-trace-image-build-failed")
+KERNEL_CHECKPOINT = Path("/opt/gpt-trace/kernel-checkpoint.json")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+KERNEL_REBOOT_REQUIRED = 75
 MANIFESTS = {
     "packages": "/etc/gpt-trace-packages.txt",
     "python_packages": "/etc/gpt-trace-python-packages.txt",
@@ -96,9 +99,9 @@ def _apt_acquire(*args):
     )
 
 
-def _apt_install(*packages, env):
+def _apt_install(*packages, env, options=()):
     contract = _provision_contract()
-    run_install(("--no-download", "-y", "install", *packages),
+    run_install((*options, "--no-download", "-y", "install", *packages),
         limit=operation_timeout(contract["download"]), cadence=contract["progress_interval_seconds"],
         observe=_operation, terminate=_terminate_apt, env=env)
 
@@ -111,6 +114,101 @@ def input_identity():
             or not re.fullmatch(r"[0-9a-f]{40}", str(value["repo_commit"]))):
         raise ValueError("invalid golden input identity")
     return value
+
+
+def kernel_policy(value):
+    if (not isinstance(value, dict) or set(value) != {"suite", "release", "version"}
+            or not all(isinstance(item, str) for item in value.values())
+            or re.fullmatch(r"kali-[a-z0-9-]+", value["suite"]) is None
+            or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\+kali-amd64", value["release"]) is None
+            or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+(?:\+?kali[0-9]+)", value["version"]) is None
+            or value["release"].split("+", 1)[0] != value["version"].split("-", 1)[0]):
+        raise ValueError("invalid Golden kernel contract")
+    return dict(value)
+
+
+def kernel_package(policy):
+    return "linux-image-" + policy["release"]
+
+
+def validate_kernel_evidence(policy, release, packages):
+    if release != policy["release"]:
+        raise ValueError("Golden did not boot the contracted kernel: " + str(release))
+    expected = (kernel_package(policy) + " " + policy["version"]).encode()
+    if packages.splitlines().count(expected) != 1:
+        raise ValueError("Golden package inventory lacks the contracted kernel version")
+
+
+def _verify_installed_kernel(policy):
+    status = output("dpkg-query", "-W", "-f=${Status}\t${Version}", kernel_package(policy))
+    if status != "install ok installed\t" + policy["version"]:
+        raise ValueError("installed Golden kernel differs from its contract")
+
+
+def require_running_kernel():
+    policy = kernel_policy(_provision_contract()["kernel"])
+    _verify_installed_kernel(policy)
+    if os.uname().release != policy["release"]:
+        raise ValueError("Golden did not boot the contracted kernel: " + os.uname().release)
+
+
+def _install_kernel(policy, contract):
+    # The additional suite is visible only to this transaction. APT verifies
+    # signed metadata and package hashes; normal guest/pool APT stays on snapshot.
+    keyring = safe(Path("/usr/share/keyrings/kali-archive-keyring.gpg"))
+    with tempfile.TemporaryDirectory(prefix="gpt-trace-kernel-", dir="/var/lib/apt") as raw:
+        work = Path(raw)
+        work.chmod(0o755)
+        lists = work / "lists"
+        lists.mkdir(mode=0o755)
+        sources = work / "sources.list"
+        suites = dict.fromkeys((contract["apt_suite"], policy["suite"]))
+        atomic_bytes(sources, "".join(
+            f"deb [signed-by={keyring}] https://http.kali.org/kali {suite} main contrib non-free non-free-firmware\n"
+            for suite in suites).encode(), 0o644)
+        options = ("-o", "Dir::Etc::sourcelist=" + str(sources),
+                   "-o", "Dir::Etc::sourceparts=-",
+                   "-o", "Dir::State::Lists=" + str(lists),
+                   "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
+                   "-o", "APT::Default-Release=" + contract["apt_suite"],
+                   "-o", "APT::Get::AllowUnauthenticated=false",
+                   "-o", "Acquire::AllowInsecureRepositories=false",
+                   "-o", "Acquire::AllowDowngradeToInsecureRepositories=false")
+        fetch = (*options, "-o", "Acquire::Retries=" + str(contract["apt_network_retries"]))
+        package = kernel_package(policy) + "=" + policy["version"]
+        install_options = (*options, "--no-remove", "--no-install-recommends")
+        _apt_acquire(*fetch, "-o", "APT::Update::Error-Mode=any", "update")
+        _apt_acquire(*fetch, "--no-remove", "--no-install-recommends", "--download-only", "-y", "install", package)
+        _apt_install(package, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"), options=install_options)
+    _verify_installed_kernel(policy)
+
+
+def kernel():
+    """Install before touching 9p; require a new boot before provisioning."""
+    contract = _provision_contract()
+    policy = kernel_policy(contract["kernel"])
+    identity = input_identity()
+    boot_id = BOOT_ID.read_text().strip()
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id) is None:
+        raise ValueError("invalid kernel boot identity")
+    stamp = KERNEL_CHECKPOINT
+    if stamp.exists() or stamp.is_symlink():
+        previous = json.loads(safe(stamp).read_bytes())
+        if (not isinstance(previous, dict) or set(previous) != {"identity", "kernel", "install_boot_id"}
+                or previous["identity"] != identity or previous["kernel"] != policy
+                or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(previous["install_boot_id"])) is None):
+            raise ValueError("kernel checkpoint differs from the Golden inputs")
+        _verify_installed_kernel(policy)
+        if os.uname().release == policy["release"]:
+            return
+        if previous["install_boot_id"] != boot_id:
+            raise ValueError("reboot did not select the contracted kernel")
+        raise SystemExit(KERNEL_REBOOT_REQUIRED)
+    _install_kernel(policy, contract)
+    atomic_json(stamp, {"identity": identity, "kernel": policy, "install_boot_id": boot_id})
+    if os.uname().release != policy["release"]:
+        raise SystemExit(KERNEL_REBOOT_REQUIRED)
+    require_running_kernel()
 
 
 def apt():
@@ -361,6 +459,7 @@ def browser():
 
 
 def metadata():
+    require_running_kernel()
     from packaging.markers import default_environment
     from packaging.tags import sys_tags
     contract = json.loads((BUNDLE / "guest-contract.json").read_bytes())
@@ -421,10 +520,11 @@ def complete():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("step", choices=("apt", "filesystem", "python", "install-python", "browser", "metadata", "complete"))
+    parser.add_argument("step", choices=("kernel", "apt", "filesystem", "python", "install-python", "browser", "metadata", "complete"))
     args = parser.parse_args()
-    safe(CACHE_MOUNT, directory=True)
-    actions = {"apt": apt, "filesystem": filesystem, "python": python_dependencies,
+    if args.step != "kernel":
+        safe(CACHE_MOUNT, directory=True)
+    actions = {"kernel": kernel, "apt": apt, "filesystem": filesystem, "python": python_dependencies,
                "install-python": install_python, "browser": browser, "metadata": metadata, "complete": complete}
     actions[args.step]()
 

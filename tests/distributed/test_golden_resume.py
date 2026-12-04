@@ -202,14 +202,14 @@ class VMFixture:
             "abi": "cp313", "architecture": "x86_64", "interpreter_sha256": "2"*64,
             "python_artifact_sha256": None, "tags": ["cp313-cp313-manylinux_2_28_x86_64"],
             "markers": {"implementation_name": "cpython", "implementation_version": "3.13.7", "os_name": "posix",
-                "platform_machine": "x86_64", "platform_release": "fixture-kernel", "platform_system": "Linux",
+                "platform_machine": "x86_64", "platform_release": self.b.configured_kernel()["release"], "platform_system": "Linux",
                 "platform_version": "fixture-platform", "python_full_version": "3.13.7", "python_version": "3.13",
                 "platform_python_implementation": "CPython", "sys_platform": "linux"}}
         browser = {"schema": 2, "artifact": {"wrapper": "0.4.8", "platform": "linux-x64", "version": "1.2.3.4",
                 "archive_sha256": "3"*64, "manifest_sha256": "4"*64, "signature_sha256": "5"*64,
                 "verification": "upstream-ed25519-and-sha256"}, "binary_sha256": "6"*64,
                 "executable_version": "synthetic-test-browser", "files": {"chrome": {"size": 1, "mode": 365, "sha256": "6"*64}}}
-        values = {"packages": b"nodejs synthetic\nnpm synthetic\n",
+        values = {"packages": ("nodejs synthetic\nnpm synthetic\n" + guest.kernel_package(self.b.configured_kernel()) + " " + self.b.configured_kernel()["version"] + "\n").encode(),
             "python_packages": ("\n".join(row["name"] + "==" + row["version"] for row in golden_lock.load()["packages"]) + "\n").encode(),
             "target_environment": encoded(target), "system_python": encoded({"full_version": "3.13.7",
                 "executable": "/usr/bin/python3.13", "interpreter_sha256": "2"*64}),

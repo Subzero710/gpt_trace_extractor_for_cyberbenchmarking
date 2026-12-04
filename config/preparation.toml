@@ -14,6 +14,13 @@ golden_compare_stall_timeout_seconds = 900
 template_payload_batch_mib = 1024
 template_payload_batch_members = 512
 
+# Kernel identity is part of the installed Golden payload, not a timeout control.
+# Linux 7.2 includes b4d71bea144550ff4a0917f8c4b06d4063eb27a6 (9p readdir allocation).
+[golden_kernel]
+suite = "kali-rolling"
+release = "7.2.15+kali-amd64"
+version = "7.2.15-1kali1"
+
 [acquisition]
 max_download_gib = 200
 # QEMU's restricted user network forwards only this explicit proxy endpoint.

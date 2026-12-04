@@ -32,6 +32,20 @@ shutdown_on_exit() {
 }
 trap shutdown_on_exit EXIT
 rm -f "$COMPLETE" "$FAILED"
+STEP=kernel
+if python3 /opt/gpt-trace/bundle/guest_build.py kernel; then
+    :
+else
+    rc=$?
+    if [ "$rc" -ne @KERNEL_REBOOT_REQUIRED@ ]; then
+        exit "$rc"
+    fi
+    STEP=kernel-reboot
+    elementary kernel-reboot-sync sync
+    systemctl reboot --no-block
+    trap - EXIT
+    exit 0
+fi
 STEP=cache-mount
 event begin cache-mount
 mkdir -p @CACHE_MOUNT@
