@@ -1,16 +1,17 @@
 # GPT Trace Extractor for Cyber Benchmarking
 
-This project runs benchmarks through the ChatGPT web UI, captures tool trajectories, and stores traces for SFT export. The teacher browser and storage/control services run in Docker. A trusted host broker creates one disposable KVM/QEMU Kali workstation per model attempt. The single local MCP App is `kali-workstation` 3.0.0.
+This project runs benchmarks through the ChatGPT web UI, captures tool trajectories, and stores every exportable trajectory in one canonical Parquet corpus. The teacher browser and storage/control services run in Docker. A trusted host broker creates one disposable KVM/QEMU Kali workstation per model attempt. The single local MCP App is `kali-workstation` 3.0.0.
 
-SWE-Gym Lite uses the same teacher and App with pinned native grading and immutable
-common/repo VM templates, host-only task-scoped sources, and a fresh isolated
-evaluator for native grading. Recipe/schema/adapter version 2 rejects old unsafe
-Lite generations. See [the build, smoke-run and recovery guide](docs/swe-gym-lite.md).
+SWE-Gym Lite uses its pinned benchmark contract, target-environment identities,
+and one verified content-addressed dependency pool. `superbench-fetch` acquires
+the pool, builds immutable templates, and validates a fresh network-disabled
+replay before returning. `make run ADAPTER=swe-gym-lite` consumes that published
+generation directly. See [the local preparation and recovery guide](docs/swe-gym-lite.md).
 
 ## Workflow
 
 ```bash
-make requirements  # optional explicit host preflight; make build runs it too
+sudo make requirements  # role-specific preflight; execution downloads locked Cargo crates
 sudo make build
 make up
 make doctor
@@ -23,33 +24,29 @@ make resume
 make status
 make reset-recovery TASK=<run_task_id>
 make export-parquet
-make export-sft
 make down
 ```
 
-`doctor` checks the Ubuntu host, then creates and destroys dedicated VM smoke attempts through the runner. `build` first validates the host-only system package manifest plus Python venv and Docker Engine/Compose/Buildx, builds the host broker and trusted Docker images, verifies the MCP manifest inside the built controller image, then pulls the checksum-verified Kali golden disk prebuilt on Docker Hub. `up` starts the host broker plus persistent Docker services. `tunnels` ensures the OpenAI Secure MCP Tunnel is running without creating a Kali VM. An already-running tunnel container is reused; Compose only recreates it when its effective configuration has changed. Readiness is validated from tunnel-client liveness plus an immediate read-only control-plane tunnel lookup, without waiting for the normal 30-second command long-poll. The MCP readiness probe may remain red while no Kali backend is attached. `register_apps` is the separate interactive App-registration lifecycle. `down` destroys project-owned VM attempts and Docker execution containers without deleting database or teacher browser profile volumes. The host broker needs root privileges for loop mounts and nftables; run its lifecycle on a dedicated Ubuntu host with KVM.
+Every Make operation reads the committed `config/distributed.toml` plus host-local `.env` role and Cloudflare routing credentials. The execution host runs the native KVM broker and a dedicated Cloudflare Tunnel proxying its Unix socket. The control host connects over HTTPS using distinct role-scoped broker admin/controller bearer tokens; no LAN broker address or private PKI is needed. See [the deployment guide](docs/distributed.md).
+
+Configure the Cloudflare Tunnel and the independent broker bearer tokens using [the distributed guide](docs/distributed.md), then run the execution host's `build`/`up` before the control host's `build`/`up`. The control host owns `run`, `resume`, App registration, manual Kali orchestration and export. Its `doctor` also runs the real runtime smoke against execution host. `make down` runs on the control host and coordinates authenticated, owned-resource cleanup on the execution host before stopping control host services. It preserves database/profile/source volumes, journals, checkpoints and permanent images; uncertain remote cleanup is an error. The execution host rejects control-plane operations. Its `make down` performs local cleanup and broker shutdown, explicitly reports `scope=execution-local; global=false`, and leaves control host campaign/services outside its scope.
 
 Put deployment-local values in `.env` using `.env.example`: PostgreSQL password, the independent teacher-browser KasmVNC password, `TEACHER_BROWSER_TUNNEL_TOKEN`, the non-secret `TEACHER_BROWSER_PUBLIC_URL` for the Cloudflare Kasm hostname, control plane API key, optional benchmark source token, and `APP_KALI_WORKSTATION_TUNNEL_ID`. Other non-secret runner/workstation settings remain versioned in `config/runner.toml`. Docker Compose injects `TEACHER_BROWSER_PUBLIC_URL` into runner containers, so `make auth` uses the deployment hostname without hardcoding it in TOML. The App registry and manifest live in `apps/registry/` and `apps/kali-workstation/`.
 
-Root `requirements.txt` is deliberately a Debian/Ubuntu **system-package** manifest, not a pip file. It contains only dependencies required by benchmark runtime hosts. `requirements-golden-build.txt` adds the heavier `libguestfs-tools` and `p7zip-full` packages used only on a machine that locally builds/publishes the Kali golden. Application Python dependencies stay in Docker, and Kali guest dependencies stay in the image lock. `make build` fails before creating artifacts if a listed runtime package, a functional Python `venv`/`ensurepip`, Docker Engine, Compose, or Buildx is missing, and prints the exact `apt-get install` command for missing host packages.
+On the execution host, root `requirements.txt` is deliberately a Debian/Ubuntu **system-package** manifest, not a pip file. The control host instead uses `requirements-control.txt`, which has no libvirt/QEMU/nftables dependency. `requirements-golden-build.txt` adds the heavier `libguestfs-tools` and `p7zip-full` packages required on the execution host for local golden and benchmark preparation. Application Python dependencies stay in Docker, and Kali guest dependencies stay in the image lock. `sudo make requirements` performs a strict, role-specific preparation and succeeds only when all applicable checks pass. Both hosts verify their own Debian packages, command executables, TLS trust bundle, Docker daemon, and Compose. The **control** host alone checks Buildx's configured Docker Engine builder, the host devices required by `compose.control.yaml` (including its DRM driver), the control-plane secrets and the complete Compose configuration. The **execution** host alone verifies native Python/pip/venv and required system modules, KVM/libvirt, its golden-image mount, pinned golden inputs, golden build tools, its tunnel configuration, and the actual Rust toolchain/cache. On execution, `requirements` runs `cargo fetch --locked` using the very same `CARGO_HOME` as the build and then proves `cargo fetch --locked --offline` succeeds. It never changes `Cargo.lock`; errors in acquisition or offline verification are fatal. `make build` verifies that closure without downloading and still compiles with `--locked --offline`. This means an execution host must run `sudo make requirements` before its first offline build (or when its Rust lockfile changes). The control host never fetches or requires Rust crates. This preflight validates local prerequisites; it does not claim that external registries or future image downloads will remain available. Missing system packages are reported with their exact `apt-get install` command.
 
 ## Kali golden image
 
-Benchmark hosts do not build Kali locally. The heavy provisioning path is built once and published to Docker Hub under `aad7xppz4fd4r8emr/gpt-trace-kali-golden`. The tag is derived from the full `golden_build_input_sha256`, so a checkout automatically requests the image matching its exact guest source, lockfile, provisioning script, Kali source pin, and package set. `make build` pulls that image, copies the four verified artifacts into `/var/lib/libvirt/images/gpt-trace/`, verifies the qcow2 and package/provenance hashes, then removes the pulled Docker image so the large qcow2 is not retained twice on the benchmark server.
+The execution host builds the golden locally from the official Kali archive pinned by URL and SHA-256 in `infra/workstation/image/build.py`. Guest dependencies, browser and provisioning recipes retain their existing pins. The installed base and three provenance/package files become root-owned and read-only, with the base activated last from a durable verified installation journal. Interrupted activation resumes only from the exact prepared bytes; an invalid existing permanent image is preserved and rejected. Golden images remain on the execution host's local ext4/xfs disk (HDD supported) and are excluded from Git. The 512-GiB QCOW2 virtual disk is sparse: the physical backing filesystem must still have adequate real free space.
 
-To publish a golden after changing any guest-image input, use a separate build-capable KVM host, authenticate Docker first, then run:
+`sudo make build` on the execution host prepares the broker and this golden. `make up` starts the broker without constructing or downloading templates. On the control host, the only Lite preparation entry point is:
 
 ```bash
-sudo make publish-kali-golden
+make superbench-fetch ADAPTER=swe-gym-lite
+make run ADAPTER=swe-gym-lite LIMIT=1
 ```
 
-That target checks `requirements.txt` plus `requirements-golden-build.txt`, performs the existing real-KVM Kali provisioning, verifies the resulting qcow2, packages `kali-base.qcow2`, `kali-base.provenance.json`, `kali-packages.txt`, and `kali-python-packages.txt` into the Docker image, and pushes the deterministic tag.
-
-The teacher browser is the `teacher-browser` Compose service, with identity in the persistent `browser_profile` volume. It drives the ChatGPT UI only. KasmVNC now listens only inside that container on TCP 6902 with its existing HTTPS Basic Auth. A same-container HTTPS auth proxy listens on TCP 6901 and is the only browser-facing endpoint: it shows a normal HTML password form, issues a signed `Secure`/`HttpOnly`/`SameSite=Strict` session cookie, forwards authenticated HTTP and WebSocket traffic to KasmVNC, and injects the internal `kasm_user` Basic credential. This removes the dependency on inconsistent native HTTP Basic Auth dialogs in Chromium- and Firefox-derived browsers while preserving KasmVNC's internal authwall. The `teacher-browser-tunnel` Compose service still connects to `https://teacher-browser:6901`, so the remotely managed Cloudflare Tunnel hostname/origin does not change; keep `No TLS Verify` enabled because the proxy reuses the container-local self-signed certificate. Put the tunnel token in `TEACHER_BROWSER_TUNNEL_TOKEN` and the same public HTTPS URL in `.env` as `TEACHER_BROWSER_PUBLIC_URL`. Sign in to the HTML page with `TEACHER_BROWSER_PASSWORD`, then authenticate to ChatGPT separately inside CloakBrowser. The ChatGPT cookies/session remain in `browser_profile`. CDP stays host-loopback-only on port 9222 and the clipboard helper stays Docker-internal. The agent browser, shell, interactive Unix PTY and desktop all run in the same disposable Kali VM. Its workspace is `/home/kali/workspace`, its Downloads folder is `/home/kali/Downloads`, and a new attempt uses a fresh qcow2 overlay over the immutable golden disk. The runner has a read-only-mounted broker Unix socket and an admin-scoped broker token, without direct access to Docker or libvirt; the MCP controller receives a separate data-plane-only broker token.
-
-See [workstation architecture and operations](docs/workstation.md), [tool surface](docs/tools.md), and [artifact transfer](docs/file-transfer.md). The host needs KVM/libvirt, nftables, and adequate disk space; on a VMware Ubuntu development VM, enable nested virtualization. The guest has NAT egress to public IPv4 addresses and cannot route to private control networks by default.
-
-`make run` freezes selected task IDs and task/App/config fingerprints. Pause, resume, recovery, status, evaluation, and SFT export remain managed by the runner and storage service.
+Fetch validates the pinned public dataset on `control`, then invokes a finite acquisition and integration worker on `execution`. The worker derives target identities from the Conda lock and verified Kali provenance, resolves dependencies in disposable environments, stores exact bytes in one global CAS, reconstructs locked environments, builds immutable templates, and performs a fresh offline replay for every contract task. The privileged broker verifies the complete inventory before atomic publication. A durable publication proof distinguishes reusable CAS bytes from resolver plans, build checkpoints, and final generations, so interruption can resume without silently reusing incompatible semantics. Fetch returns only after the generation is immediately consumable by `run`.
 
 ## Manual Kali lifecycle
 
@@ -67,3 +64,11 @@ make stop_kali
 `start_kali` returns after the VM is ready; it does not keep a terminal process alive. Its identity is persisted atomically in the runner state volume, so `status_kali` and `stop_kali` work from a later Cockpit/SSH session. `stop_kali` resets the controller, detaches the gateway, destroys the libvirt attempt, verifies cleanup, and removes the persisted manual state. Manual Kali and Superbench ownership are mutually exclusive.
 
 `make register_apps` is the separate interactive App-registration helper. It may create a temporary registration VM, but `make tunnels` never does.
+
+## Deployment on the control host and execution host
+
+The single historical Make interface dispatches automatically from the local role configuration. See [distributed operations](docs/distributed.md) for Cloudflare Tunnel, migration, local preparation and physical acceptance. No host-prefixed Make targets exist.
+
+`make export-parquet` exports every captured, exportable PostgreSQL trajectory regardless of execution status or native verdict, including failed and unevaluated captures. It retains normalized messages/tool calls/results, original messages, App provenance, metadata, evaluations and tool-coherence diagnostics. Invalid data aborts the atomic export; no trajectory is silently dropped by a verdict filter.
+
+The shutdown admission barrier is durable across broker restarts. Explicit execution host `make up` reopens it only after the managed broker and confirmation child are stopped and a fresh ownership audit proves temporary project resources absent. It never repairs templates or destroys resources while starting.

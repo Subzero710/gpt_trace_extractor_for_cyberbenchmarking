@@ -7,6 +7,11 @@
 # The packages below are needed by the trusted host broker, libvirt/KVM boundary,
 # golden-image installation, or host filesystem/firewall lifecycle.
 python3-venv
+python3-pip
+python3-packaging
+cargo
+rustc
+openssl
 qemu-system-x86
 qemu-utils
 libvirt-daemon-system
@@ -19,3 +24,5 @@ iproute2
 curl
 ca-certificates
 git
+nodejs
+npm

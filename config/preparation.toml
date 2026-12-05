@@ -1,0 +1,94 @@
+# Operational controls; these are not benchmark dependency semantics.
+[build]
+virtual_disk_gib = 512
+memory_min_mb = 4096
+memory_cap_mb = 16384
+vcpu_cap = 4
+golden_memory_mb = 12288
+golden_vcpus = 4
+swap_gib = 16
+free_space_gib = 64
+root_min_gib = 480
+golden_qcow2_copy_mib = 1024
+golden_compare_stall_timeout_seconds = 900
+template_payload_batch_mib = 1024
+template_payload_batch_members = 512
+
+# Kernel identity is part of the installed Golden payload, not a timeout control.
+# Linux 7.2 includes b4d71bea144550ff4a0917f8c4b06d4063eb27a6 (9p readdir allocation).
+[golden_kernel]
+suite = "kali-rolling"
+release = "7.2.15+kali-amd64"
+version = "7.2.15-1kali1"
+
+[acquisition]
+max_download_gib = 200
+# QEMU's restricted user network forwards only this explicit proxy endpoint.
+network = "10.0.2.0/24"
+service_address = "10.0.2.100"
+service_port = 3128
+timeout_seconds = 180
+network_attempts = 5
+network_retry_backoff_seconds = [1, 2, 4, 8]
+golden_download_attempts = 6
+golden_download_retry_backoff_seconds = [1, 2, 4, 8, 16]
+workers = 8
+# GitHub upload-pack streams can reset with an incomplete response. Each
+# transaction retains its exact commit and object-closure verification.
+git_fetch_workers = 2
+git_fetch_batch_size = 4
+git_fetch_attempts = 5
+git_fetch_attempt_timeout_seconds = 180
+git_fetch_retry_backoff_seconds = [1, 2, 4, 8]
+# Reporting cadence for real Conda/Pip transfer counters (seconds).
+progress_interval_seconds = 5
+# Inactivity limit for a Pip process without an active child.
+pip_stall_timeout_seconds = 120
+# Observes work outside registered elementary operations.
+unregistered_work_timeout_seconds = 180
+# Native Rust graph search: process CPU time for one PubGrub attempt.
+pip_solver_compute_timeout_seconds = 180
+pip_solver_max_decisions = 1000000
+pip_solver_max_depth = 1024
+pip_solver_cache_max_bytes = 67108864
+pip_solver_max_frame_bytes = 16777216
+# Number of verified Rust solution variants considered per Pip closure.
+pip_global_plan_variants = 2
+pip_solver_worker_memory_mb = 1024
+# All broker reads are read-only and bounded; tunnel outages are visible.
+broker_read_timeout_seconds = 15
+broker_outage_report_seconds = 30
+broker_outage_timeout_seconds = 180
+
+# Consulted for missing native file providers and missing package roots.
+# These repositories never become sources of the host or guest operating system.
+[[apt_historical.sources]]
+uri = "https://deb.debian.org/debian"
+suite = "bookworm"
+components = ["main"]
+key_url = "https://ftp-master.debian.org/keys/archive-key-12.asc"
+fingerprint = "B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8"
+
+[[apt_historical.sources]]
+uri = "https://deb.debian.org/debian-security"
+suite = "bookworm-security"
+components = ["main"]
+key_url = "https://ftp-master.debian.org/keys/archive-key-12-security.asc"
+fingerprint = "05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0"
+
+[[apt_historical.sources]]
+uri = "https://deb.debian.org/debian"
+suite = "bullseye"
+components = ["main"]
+key_url = "https://ftp-master.debian.org/keys/archive-key-11.asc"
+fingerprint = "1F89983E0081FDE018F3CC9673A4F27B8DD47936"
+
+[bootstrap]
+miniconda_archive = "Miniconda3-py311_24.7.1-0-Linux-x86_64.sh"
+miniconda_sha256 = "a098a5b1581d8fd078c430b82e27106602223e335efef708a124e723814d120c"
+
+[compose]
+status_timeout_seconds = 15
+status_interval_seconds = 2
+# Maximum duration of one BuildKit build vertex, independent of Compose probes.
+buildkit_step_timeout_seconds = 900

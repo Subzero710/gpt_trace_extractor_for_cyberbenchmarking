@@ -1,21 +1,130 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+def _versioned_host_subprocess_timeout():
+    import tomllib
+    from pathlib import Path
+    policy = Path(__file__).resolve().parents[1] / 'config/preparation.toml'
+    if policy.is_symlink() or not policy.is_file():
+        raise RuntimeError('missing versioned host subprocess deadline')
+    with policy.open('rb') as stream:
+        value = tomllib.load(stream)['acquisition']['timeout_seconds']
+    if type(value) is not int or not 1 <= value <= 180:
+        raise RuntimeError('invalid versioned host subprocess deadline')
+    return value
+
+
+
 import argparse
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-BUILDER_NAME = "gpt-trace-extractor-builder"
+BUILDER_NAME = "default"
 PROJECT_IMAGE_LABEL = "io.gpttrace.project=gpt-trace-extractor"
 PROFILES = ("runner",)
 
 
 def verify_host_requirements(root: Path) -> None:
     run([sys.executable, str(root / "scripts/host_requirements.py"), "--build"])
+
+
+def _verified_resolver_contract(root: Path):
+    """Read the same versioned identity policy used by the Fossil broker and worker."""
+    import importlib.util
+    source = root / 'shared/gpt_trace_transport/local_templates.py'
+    if source.is_symlink() or not source.is_file():
+        raise RuntimeError('missing authoritative Fossil/Acer runtime identity module')
+    spec = importlib.util.spec_from_file_location('gpt_trace_verified_build_identity', source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError('invalid authoritative runtime identity module')
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    return contract
+
+
+def seal_verified_resolver_build(root: Path, *, expected_inputs=None) -> None:
+    """Bind root-owned release bytes to crate inputs, after successful Cargo compilation."""
+    import os
+    import stat
+    import tempfile
+    contract = _verified_resolver_contract(root)
+    inputs = contract.fetch_runtime_build_inputs(root)
+    if expected_inputs is not None and inputs != expected_inputs:
+        raise RuntimeError('Rust source/lock changed while building the mandatory resolver')
+    binary = root / contract.fetch_runtime_executables(root)[0]
+    if binary.is_symlink() or not binary.is_file():
+        raise RuntimeError('mandatory Rust binary was not produced')
+    info = binary.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError('mandatory Rust binary is not regular')
+    if os.geteuid() != 0 or info.st_uid != 0:
+        raise RuntimeError('mandatory native resolver build must run as root on Fossil')
+    binary.chmod(0o555)
+    identity = contract.fetch_runtime_build_identity(root)
+    if identity['inputs'] != inputs:
+        raise RuntimeError('Rust source/lock changed while sealing the resolver build')
+    target = root / contract.fetch_runtime_build_identity_path(root)
+    descriptor, temporary = tempfile.mkstemp(prefix='.' + target.name + '-', dir=target.parent)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o444)
+            stream.write(contract.canonical(identity) + b'\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+        directory_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    contract.verify_fetch_runtime_build_identity(root)
+
+
+def build_verified_resolver(root: Path) -> None:
+    """Compile and attest the mandatory offline Rust resolver before broker admission."""
+    import os
+    contract = _verified_resolver_contract(root)
+    initial_inputs = contract.fetch_runtime_build_inputs(root)
+    cargo = shutil.which('cargo')
+    rustc = shutil.which('rustc')
+    if not cargo or not rustc:
+        raise RuntimeError('Rust toolchain required: install cargo and rustc with make requirements')
+    project = root / 'rust/verified-resolver'
+    manifest = project / 'Cargo.toml'
+    for relative in initial_inputs:
+        source = root / relative
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError('missing or unsafe mandatory Rust solver source: ' + str(source))
+    from host_requirements import cargo_build_environment
+    env = cargo_build_environment(root)
+    subprocess.run([cargo, 'test', '--manifest-path', str(manifest), '--release', '--locked', '--offline'],
+                   cwd=root, check=True, env=env, timeout=_versioned_host_subprocess_timeout())
+    subprocess.run([cargo, 'build', '--manifest-path', str(manifest), '--release', '--locked', '--offline'],
+                   cwd=root, check=True, env=env, timeout=_versioned_host_subprocess_timeout())
+    seal_verified_resolver_build(root, expected_inputs=initial_inputs)
+
+
+def runner_test_requirements(root: Path) -> tuple[str, ...]:
+    """Only runner test extras, never runner runtime dependencies, on Fossil."""
+    import tomllib
+
+    manifest = root / "apps/runner/pyproject.toml"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise RuntimeError("missing trusted runner test dependency manifest")
+    with manifest.open("rb") as stream:
+        metadata = tomllib.load(stream)
+    tests = metadata.get("project", {}).get("optional-dependencies", {}).get("test")
+    if (not isinstance(tests, list) or not tests
+            or any(type(item) is not str or not item.strip() for item in tests)):
+        raise RuntimeError("runner test dependencies must be a nonempty list of requirements")
+    return tuple(tests)
 
 
 def build_host_broker(root: Path) -> None:
@@ -25,7 +134,31 @@ def build_host_broker(root: Path) -> None:
         shutil.rmtree(venv)
     run([sys.executable, "-m", "venv", str(venv)])
     run([str(python), "-m", "pip", "install", "--disable-pip-version-check",
-         "-e", str(root / "apps/workstation-broker")])
+         "-e", str(root / "shared"), "-e", str(root / "apps/workstation-broker") + "[test]"])
+
+    # Distributed execution tests cover golden-browser code too. Keep their
+    # dependencies out of the production broker interpreter and derive them
+    # from the maintained package manifests rather than duplicating pins here.
+    test_venv = root / ".venv-execution-tests"
+    test_python = test_venv / "bin/python"
+    if test_venv.exists():
+        shutil.rmtree(test_venv)
+    run([sys.executable, "-m", "venv", str(test_venv)])
+    run([str(test_python), "-m", "pip", "install", "--disable-pip-version-check",
+         "-e", str(root / "shared"),
+         "-e", str(root / "apps/workstation-broker") + "[test]",
+         "-e", str(root / "apps/kali-workstation") + "[test]",
+         *runner_test_requirements(root)])
+    run([str(test_python), "-m", "pip", "check"])
+    import os
+    test_env = dict(os.environ)
+    test_env['PYTHONPATH'] = os.pathsep.join([str(root / 'scripts'),
+        str(root / 'tests/distributed'), test_env.get('PYTHONPATH', '')])
+    subprocess.run([str(test_python), '-m', 'pytest', '-q',
+        'tests/distributed/test_rust_bridge_protocol.py',
+        'tests/distributed/test_rust_source_contract.py',
+        'tests/distributed/test_rust_solver_graph.py'],
+        cwd=root, env=test_env, check=True, timeout=_versioned_host_subprocess_timeout())
 
 
 def compose_service_image(root: Path, service: str) -> str:
@@ -141,12 +274,20 @@ def verify_manifests(root: Path) -> None:
     run(["docker", "run", "--rm", "--entrypoint", "python", image, "-c", code])
 
 
+def _workstation_image_builder(root):
+    path = root / "infra/workstation/image/build.py"
+    spec = importlib.util.spec_from_file_location("workstation_image_builder", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_workstation_base_image(root: Path) -> None:
-    run([sys.executable, str(root / "infra/workstation/image/build.py"), "--install"])
+    _workstation_image_builder(root).build()
 
 
 def verify_workstation_image(root: Path) -> None:
-    run([sys.executable, str(root / "infra/workstation/image/build.py"), "--verify"])
+    _workstation_image_builder(root).verify()
 
 
 def build_control_plane(root: Path) -> None:
@@ -160,61 +301,15 @@ def run(argv: list[str], *, check: bool = True, capture: bool = False) -> subpro
         check=check,
         text=True,
         capture_output=capture,
-    )
-
-
-def builder_exists() -> bool:
-    proc = subprocess.run(
-        ["docker", "buildx", "inspect", BUILDER_NAME],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return proc.returncode == 0
+     timeout=_versioned_host_subprocess_timeout())
 
 
 def ensure_builder(root: Path) -> None:
-    if not builder_exists():
-        config = root / "infra" / "buildkit" / "buildkitd.toml"
-        run(
-            [
-                "docker",
-                "buildx",
-                "create",
-                "--name",
-                BUILDER_NAME,
-                "--driver",
-                "docker-container",
-                "--buildkitd-config",
-                str(config),
-            ]
-        )
-
-    # The docker-container driver has to obtain the BuildKit image on first use.
-    # Bootstrap separately so transient registry/auth timeouts are retried here,
-    # rather than causing the whole Compose build to fail immediately.
-    delays = (0, 3, 8, 15)
-    last_rc = 1
-    for attempt, delay in enumerate(delays, 1):
-        if delay:
-            import time
-            time.sleep(delay)
-        print(
-            f"+ bootstrap builder {BUILDER_NAME} "
-            f"(attempt {attempt}/{len(delays)})",
-            flush=True,
-        )
-        proc = subprocess.run(
-            ["docker", "buildx", "inspect", BUILDER_NAME, "--bootstrap"],
-            text=True,
-        )
-        last_rc = proc.returncode
-        if last_rc == 0:
-            return
-
-    raise subprocess.CalledProcessError(
-        last_rc,
-        ["docker", "buildx", "inspect", BUILDER_NAME, "--bootstrap"],
-    )
+    """Require Docker Engine's built-in builder with isolated RUN networking."""
+    inspected = run(["docker", "buildx", "inspect", BUILDER_NAME], capture=True).stdout
+    driver = next((line for line in inspected.splitlines() if line.startswith("Driver:")), "")
+    if driver.split(":", 1)[-1].strip() != "docker":
+        raise RuntimeError("the default Buildx builder must use the Docker Engine driver")
 
 
 def prune_project_dangling_images() -> None:
@@ -242,68 +337,19 @@ def build(root: Path) -> None:
     # Safe after a successful build: old labeled project images become dangling.
     prune_project_dangling_images()
 
-    # GC is already configured on the dedicated builder. Trigger a sweep too.
-    # Prefer size-based pruning when supported by the installed buildx.
-    help_proc = subprocess.run(
-        ["docker", "buildx", "prune", "--help"],
-        check=True,
-        text=True,
-        capture_output=True,
-    )
-    if "--max-used-space" in help_proc.stdout:
-        run(
-            [
-                "docker",
-                "buildx",
-                "--builder",
-                BUILDER_NAME,
-                "prune",
-                "--force",
-                "--max-used-space",
-                "4GB",
-            ]
-        )
-    else:
-        # Compatibility fallback: still project-isolated because this is a
-        # dedicated builder, but age-based instead of strict size-based.
-        run(
-            [
-                "docker",
-                "buildx",
-                "--builder",
-                BUILDER_NAME,
-                "prune",
-                "--force",
-                "--filter",
-                "until=24h",
-            ]
-        )
+    # Docker Engine's BuildKit cache is shared across projects.
+    # Pruning it from this project could delete unrelated cached layers.
 
 
 def clean(root: Path) -> None:
     prune_project_dangling_images()
-    if builder_exists():
-        run(
-            [
-                "docker",
-                "buildx",
-                "--builder",
-                BUILDER_NAME,
-                "prune",
-                "--all",
-                "--force",
-            ]
-        )
-    else:
-        print(f"builder {BUILDER_NAME!r} does not exist; no project build cache to prune")
+    print("Docker Engine build cache is shared and was not pruned.")
 
 
 def status(root: Path) -> None:
-    print(f"builder={BUILDER_NAME}")
-    if builder_exists():
-        run(["docker", "buildx", "--builder", BUILDER_NAME, "du"])
-    else:
-        print("dedicated builder: not created yet")
+    ensure_builder(root)
+    print(f"builder={BUILDER_NAME} (Docker Engine driver)")
+    print("BuildKit cache is shared with other projects; no project-only cache usage is available.")
 
     print()
     print("labeled project images:")
@@ -323,26 +369,18 @@ def status(root: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Hybrid host/KVM plus project-isolated Docker build/cache lifecycle."
-    )
+    parser = argparse.ArgumentParser(description="Role-aware source build and project build-cache lifecycle.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--clean", action="store_true")
     mode.add_argument("--status", action="store_true")
     args = parser.parse_args()
-
-    root = Path(__file__).resolve().parents[1]
-    if args.clean:
-        clean(root)
-    elif args.status:
-        status(root)
+    import distributed
+    if args.clean or args.status:
+        cfg = distributed.config(credentials=False)
+        distributed.host(cfg["deployment"]["role"], cfg, build_tools=True)
+        (clean if args.clean else status)(Path(__file__).resolve().parents[1])
     else:
-        verify_host_requirements(root)
-        build_host_broker(root)
-        build_control_plane(root)
-        verify_manifests(root)
-        build_workstation_base_image(root)
-        verify_workstation_image(root)
+        distributed.main(["build"])
     return 0
 
 

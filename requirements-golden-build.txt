@@ -1,4 +1,9 @@
-# Extra Ubuntu/Debian packages needed only on the machine that builds/publishes
-# the Kali golden image. Benchmark runtime hosts pull the prebuilt image instead.
+# Execution host: local pinned Kali provisioning and benchmark preparation.
 libguestfs-tools
 p7zip-full
+dpkg
+python3-packaging
+python3-cryptography
+gcc
+unzip
+zstd

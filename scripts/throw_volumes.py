@@ -1,6 +1,20 @@
-\
 #!/usr/bin/env python3
+# GPT_TRACE_PERSISTENT_TEMPLATE_RESUME_V1
 from __future__ import annotations
+
+def _versioned_host_subprocess_timeout():
+    import tomllib
+    from pathlib import Path
+    policy = Path(__file__).resolve().parents[1] / 'config/preparation.toml'
+    if policy.is_symlink() or not policy.is_file():
+        raise RuntimeError('missing versioned host subprocess deadline')
+    with policy.open('rb') as stream:
+        value = tomllib.load(stream)['acquisition']['timeout_seconds']
+    if type(value) is not int or value < 1:
+        raise RuntimeError('invalid versioned host subprocess deadline')
+    return value
+
+
 
 import json
 import shutil
@@ -12,7 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT_IMAGE_LABEL = "io.gpttrace.project=gpt-trace-extractor"
 DELETE_VOLUMES = ("postgres_data", "runner_state", "browser_profile")
 PRESERVE_VOLUMES = ("benchmark_sources",)
-ATTEMPTS = Path("/var/lib/libvirt/images/gpt-trace/attempts")
 
 
 class ThrowError(RuntimeError):
@@ -37,7 +50,7 @@ def run(
         text=True,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
-    )
+     timeout=_versioned_host_subprocess_timeout())
     if check and proc.returncode != 0:
         if capture:
             if proc.stdout:
@@ -228,21 +241,13 @@ def remove_project_images() -> None:
         run(["docker", "image", "rm", "-f", *ids])
 
 
-def verify_attempts_empty() -> None:
-    if not ATTEMPTS.exists():
-        return
-    if ATTEMPTS.is_symlink() or not ATTEMPTS.is_dir():
-        raise ThrowError(f"unexpected workstation attempts path: {ATTEMPTS}")
-    remaining = sorted(entry.name for entry in ATTEMPTS.iterdir())
-    if remaining:
-        raise ThrowError(
-            "workstation attempts survived destroy_all: " + ", ".join(remaining)
-        )
-
-
 
 
 def main() -> int:
+    import distributed
+    cfg = distributed.config("control")
+    distributed.environment(cfg)
+    distributed.host("control", cfg)
     config = compose_config()
     project = config.get("name")
     if not isinstance(project, str) or not project:
@@ -257,8 +262,8 @@ def main() -> int:
     print(
         "WARNING: destructive inter-generation reset.\n"
         "Deletes: active project containers/VM attempts, postgres_data, runner_state, "
-        "browser_profile, exports, host runtime state, host broker venv, and final "
-        "project Docker images.\n"
+        "browser_profile, exports, host runtime state, host broker venv, final "
+        "project Docker images, and execution-host SWE-Gym template/checkpoint storage.\n"
         "Preserves: benchmark_sources, Kali download/golden image, BuildKit cache, "
         ".env, .secrets and App/tunnel registration.",
         flush=True,
@@ -267,10 +272,23 @@ def main() -> int:
     if answer != "THROW":
         raise SystemExit("aborted")
 
-    # Reuse the canonical shutdown path: it terminalizes running DB rows,
-    # clears recovery markers, destroys all project-owned libvirt/nft attempts,
-    # and removes Compose containers/networks without touching persistent volumes.
+    # Establish the authenticated mutation barrier first, destroy temporary VM
+    # attempts, then perform the one explicitly authorized persistent-template wipe.
+    barrier = distributed.broker_operation(cfg, "begin_shutdown")
+    if barrier.get("draining") is not True:
+        raise ThrowError("execution host did not acknowledge THROW shutdown barrier")
+    distributed.broker_operation(cfg, "destroy_all")
+    proof = distributed.broker_operation(cfg, "inventory")
+    if proof.get("absent") is not True:
+        raise ThrowError("temporary execution-host resources remain before THROW")
+    thrown = distributed.broker_operation(cfg, "throw_template_storage", {"confirmation": "THROW"})
+    if thrown.get("thrown") is not True:
+        raise ThrowError("execution host did not confirm persistent template wipe")
+
+    # Reuse global shutdown and its acknowledged remote ownership audit.
+    # Recovery markers/data are only removed after the explicit THROW choice.
     run([sys.executable, "scripts/down.py"])
+    cleanup_proof = json.loads((ROOT / "state/distributed/last-cleanup.json").read_bytes())
 
     for logical in DELETE_VOLUMES:
         actual = volumes[logical]
@@ -309,7 +327,8 @@ def main() -> int:
         raise ThrowError("host runtime state directory survived wipe")
     if (ROOT / ".venv-workstation-broker").exists():
         raise ThrowError("host broker venv survived wipe")
-    verify_attempts_empty()
+    if cleanup_proof.get("inventory", {}).get("absent") is not True:
+        raise ThrowError("global shutdown did not acknowledge absence of execution-host resources")
 
     images = project_image_ids()
     if images:
@@ -318,8 +337,8 @@ def main() -> int:
         )
 
     print(
-        "throw complete: mutable generation state removed; pinned benchmark sources, "
-        "Kali image/cache and BuildKit cache preserved.",
+        "throw complete: mutable generation state and persistent SWE-Gym templates removed; "
+        "pinned benchmark sources, Kali image/cache and BuildKit cache preserved.",
         flush=True,
     )
     return 0

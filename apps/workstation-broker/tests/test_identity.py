@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import json
 import xml.etree.ElementTree as ET
 import httpx
@@ -20,6 +21,9 @@ def test_domain_contains_exact_metadata_and_no_host_mount():
     assert metadata['base_sha256']=='b'*64
     assert xml.find('./devices/vsock/cid').get('address')=='7000'
     assert xml.find('./devices/filesystem') is None
+    seclabel = xml.find('./seclabel')
+    assert seclabel is not None
+    assert seclabel.attrib == {'type':'none','model':'dac'}
 
 
 @pytest.mark.asyncio
@@ -96,3 +100,103 @@ def test_qemu_image_info_force_share_for_running_overlay(monkeypatch, tmp_path):
         "qemu-img", "info", "--force-share", "--output=json",
         str(tmp_path / "overlay.qcow2"),
     )]
+
+
+@pytest.mark.asyncio
+async def test_template_preparation_and_vm_creation_are_mutually_exclusive(tmp_path, monkeypatch):
+    class Preparations:
+        def __init__(self):
+            self.active = True
+            self.start_calls = 0
+
+        def inventory(self):
+            return [{"phase": "running"}] if self.active else []
+
+        def start(self, payload):
+            self.start_calls += 1
+            return {"phase": "starting"}
+
+    class FakeBroker:
+        admin_token = "a" * 40
+        controller_token = "c" * 40
+        draining = False
+
+        def __init__(self):
+            self.preparations = Preparations()
+            self.create_calls = 0
+
+        async def create(self, ident, template_id=None, logical_task_id=None):
+            self.create_calls += 1
+            return {"identity": ident}
+
+    broker = FakeBroker()
+    app = create_app(broker)
+    transport = httpx.ASGITransport(app=app)
+    headers = {"authorization": "Bearer " + "a" * 40}
+    async with httpx.AsyncClient(transport=transport, base_url="http://broker") as client:
+        blocked_vm = await client.post("/v1/begin_async", json={
+            **IDENT, "operation": "create_attempt", "operation_id": "b" * 32
+        }, headers=headers)
+        assert blocked_vm.status_code == 409
+        assert "template preparation is active" in blocked_vm.json()["detail"]
+        assert broker.create_calls == 0
+
+        broker.preparations.active = False
+        monkeypatch.setattr("workstation_broker.server.inventory", lambda value: {
+            "project": "gpt-trace-extractor", "preparations": [],
+            "domains": ["gpt-trace-ws-live"], "networks": [],
+            "firewall_tables": [], "states": [{"key": "live"}], "absent": False,
+        })
+        blocked_preparation = await client.post("/v1/prepare_templates", json={
+            "operation_id": "c" * 64, "compatibility": {}, "retry": False
+        }, headers=headers)
+        assert blocked_preparation.status_code == 409
+        assert "workstation VM resources are active" in blocked_preparation.json()["detail"]
+        assert broker.preparations.start_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_creation_identity_remains_pollable_after_broker_restart(tmp_path):
+    class FakeBroker:
+        root = tmp_path / "attempts"
+        admin_token = "a" * 40
+        controller_token = "c" * 40
+        draining = False
+
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.finish = asyncio.Event()
+            self.calls = 0
+
+        def _paths(self, ident):
+            return "", "", self.root / suffix(ident)
+
+        async def create(self, ident, template_id, logical_task_id):
+            self.calls += 1
+            self.started.set()
+            await self.finish.wait()
+            return {"identity": ident, "provider": "libvirt"}
+
+    broker = FakeBroker()
+    headers = {"authorization": "Bearer " + broker.admin_token}
+    payload = {**IDENT, "operation": "create_attempt", "operation_id": "b" * 32}
+
+    def client():
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(broker)),
+                                 base_url="http://broker", headers=headers)
+
+    async with client() as original:
+        accepted = await original.post("/v1/begin_async", json=payload)
+        assert accepted.status_code == 200
+        await asyncio.wait_for(broker.started.wait(), timeout=2)
+        pending = await original.post("/v1/reconcile_attempt", json=IDENT)
+        assert pending.json() == {"state": "pending", "identity": IDENT, "operation_id": payload["operation_id"]}
+        broker.finish.set()
+        await asyncio.sleep(0)
+        terminal = await original.post("/v1/poll_async", json=payload)
+        assert terminal.json()["state"] == "complete"
+
+    async with client() as restarted:
+        assert (await restarted.post("/v1/poll_async", json=payload)).json() == terminal.json()
+        assert (await restarted.post("/v1/begin_async", json=payload)).json() == accepted.json()
+    assert broker.calls == 1

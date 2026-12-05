@@ -4,8 +4,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import secrets
-import stat
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -13,9 +11,6 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = ROOT / ".env"
 SECRETS_DIR = ROOT / ".secrets"
-CONTROL_TOKEN = SECRETS_DIR / "app_control_token"
-BROKER_ADMIN_TOKEN = SECRETS_DIR / "workstation_broker_admin_token"
-BROKER_CONTROLLER_TOKEN = SECRETS_DIR / "workstation_broker_controller_token"
 TEACHER_BROWSER_PASSWORD = SECRETS_DIR / "teacher_browser_password"
 
 KNOWN_SECRET_KEYS = {
@@ -24,9 +19,12 @@ KNOWN_SECRET_KEYS = {
     "APP_KALI_WORKSTATION_TUNNEL_ID",
     "TEACHER_BROWSER_PASSWORD",
     "TEACHER_BROWSER_TUNNEL_TOKEN",
+    "APP_CONTROL_TOKEN",
 }
 KNOWN_LOCAL_CONFIG_KEYS = {
     "TEACHER_BROWSER_PUBLIC_URL",
+    "DIST_ROLE",
+    "DIST_BROKER_URL",
 }
 SECRET_NAME = re.compile(
     r"(?:^|_)(?:PASSWORD|SECRET|TOKEN|API_KEY|LICENSE_KEY|PRIVATE_KEY)$"
@@ -75,6 +73,8 @@ def validate_env(values: dict[str, str]) -> None:
         raise SystemExit("POSTGRES_PASSWORD is required in .env")
     if not values.get("TEACHER_BROWSER_TUNNEL_TOKEN"):
         raise SystemExit("TEACHER_BROWSER_TUNNEL_TOKEN is required in .env")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,512}", values.get("APP_CONTROL_TOKEN", "")):
+        raise SystemExit("APP_CONTROL_TOKEN must be provided in .env (32..512 allowed characters)")
 
     public_url = values.get("TEACHER_BROWSER_PUBLIC_URL", "").strip()
     parsed = urlparse(public_url)
@@ -108,53 +108,64 @@ def atomic_secret(path: Path, content: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def ensure_generated_token(path: Path, label: str) -> None:
-    SECRETS_DIR.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(SECRETS_DIR, 0o700)
-    if path.exists():
-        info = path.lstat()
-        if path.is_symlink() or not stat.S_ISREG(info.st_mode):
-            raise SystemExit(f"refusing unsafe {label} token path: {path}")
-        if len(path.read_text(encoding="utf-8").strip()) < 32:
-            raise SystemExit(f"existing {label} token is too short")
-        # These generated tokens are bind-mounted by Docker Compose as file
-        # secrets. A container may use a remapped UID, so host mode 0600 can
-        # make the individual bind mount unreadable. The parent .secrets
-        # directory remains 0700, so mode 0444 on these files does not expose
-        # them to other host users while allowing the container bind mount to
-        # be read.
-        os.chmod(path, 0o444)
-        return
-    atomic_secret(path, secrets.token_urlsafe(48) + "\n")
-    os.chmod(path, 0o444)
-
-
-def ensure_control_tokens() -> None:
-    ensure_generated_token(CONTROL_TOKEN, "App control")
-    ensure_generated_token(BROKER_ADMIN_TOKEN, "workstation broker admin")
-    ensure_generated_token(BROKER_CONTROLLER_TOKEN, "workstation broker controller")
-    values = {
-        CONTROL_TOKEN.read_text(encoding="utf-8").strip(),
-        BROKER_ADMIN_TOKEN.read_text(encoding="utf-8").strip(),
-        BROKER_CONTROLLER_TOKEN.read_text(encoding="utf-8").strip(),
-    }
-    if len(values) != 3:
-        raise SystemExit("generated control tokens must be distinct")
-
-
-
-def materialize_teacher_browser_password(values: dict[str, str]) -> None:
+def validate_teacher_browser_password(values: dict[str, str]) -> None:
     password = values.get("TEACHER_BROWSER_PASSWORD", "")
     if not 12 <= len(password) <= 128:
         raise SystemExit("TEACHER_BROWSER_PASSWORD must be 12..128 characters in .env")
     if "\n" in password or "\r" in password:
         raise SystemExit("TEACHER_BROWSER_PASSWORD must be a single line")
+    if TEACHER_BROWSER_PASSWORD.is_symlink() or (TEACHER_BROWSER_PASSWORD.exists()
+                                                  and not TEACHER_BROWSER_PASSWORD.is_file()):
+        raise SystemExit("unsafe teacher browser password destination")
+
+
+def materialize_teacher_browser_password(values: dict[str, str]) -> None:
+    validate_teacher_browser_password(values)
+    password = values["TEACHER_BROWSER_PASSWORD"]
     SECRETS_DIR.mkdir(mode=0o700, exist_ok=True)
     os.chmod(SECRETS_DIR, 0o700)
     atomic_secret(TEACHER_BROWSER_PASSWORD, password + "\n")
     # Docker Compose bind-mounts file secrets. Keep the directory private while
     # allowing the remapped non-root browser uid to read this one secret.
     os.chmod(TEACHER_BROWSER_PASSWORD, 0o444)
+
+def control_secret_mapping() -> dict[str, str]:
+    return {
+        "app_control_token": "APP_CONTROL_TOKEN",
+        "workstation_broker_admin_token": "DIST_BROKER_ADMIN_TOKEN",
+        "workstation_broker_controller_token": "DIST_BROKER_CONTROLLER_TOKEN",
+    }
+
+
+def validate_control_secrets(values: dict[str, str]) -> None:
+    mapping = control_secret_mapping()
+    for name, key in mapping.items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32,512}", values.get(key, "")):
+            raise SystemExit(f"{key} is missing or invalid in .env")
+
+    if SECRETS_DIR.is_symlink():
+        raise SystemExit(".secrets must not be a symlink")
+    for name in mapping:
+        path = SECRETS_DIR / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise SystemExit(f"unsafe token destination: {name}")
+
+
+def validate_core_inputs(values: dict[str, str]) -> None:
+    validate_env(values)
+    validate_teacher_browser_password(values)
+    validate_control_secrets(values)
+
+
+def materialize_control_secrets(values: dict[str, str]) -> None:
+    validate_control_secrets(values)
+    SECRETS_DIR.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(SECRETS_DIR, 0o700)
+    for name, key in control_secret_mapping().items():
+        path = SECRETS_DIR / name
+        atomic_secret(path, values[key] + "\n")
+        os.chmod(path, 0o444)
+
 
 def validate_tunnels(values: dict[str, str]) -> None:
     tunnel_keys = ("APP_KALI_WORKSTATION_TUNNEL_ID",)
@@ -171,10 +182,11 @@ def main() -> int:
     args = parser.parse_args()
 
     values = parse_env(ENV_PATH)
-    validate_env(values)
-    os.chmod(ENV_PATH, 0o600)
-    ensure_control_tokens()
+    validate_core_inputs(values)
+    if ENV_PATH.is_symlink() or ENV_PATH.stat().st_mode & 0o077:
+        raise SystemExit(".env must be a regular owner-private file (chmod 600 .env manually)")
     materialize_teacher_browser_password(values)
+    materialize_control_secrets(values)
 
     if args.mode in ("doctor", "tunnels"):
         validate_tunnels(values)

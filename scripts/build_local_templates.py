@@ -1,0 +1,2813 @@
+#!/usr/bin/env python3
+# GPT_TRACE_PERSISTENT_TEMPLATE_RESUME_V1
+"""Sequential local execution host builder; invoked only by the authenticated preparation job."""
+from __future__ import annotations
+
+def _versioned_host_subprocess_timeout():
+    import tomllib
+    from pathlib import Path
+    policy = Path(__file__).resolve().parents[1] / 'config/preparation.toml'
+    if policy.is_symlink() or not policy.is_file():
+        raise RuntimeError('missing versioned host subprocess deadline')
+    with policy.open('rb') as stream:
+        controls = tomllib.load(stream)['acquisition']
+    value = controls['timeout_seconds']
+    if type(value) is not int or not 1 <= value <= 180:
+        raise RuntimeError('invalid versioned host subprocess deadline')
+    return value
+
+
+
+import argparse
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+import uuid
+from pathlib import Path
+from urllib.parse import urlparse, quote
+
+ROOT = Path(__file__).resolve().parents[1]
+SHA = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def configured_base_image():
+    config_path = ROOT / "config/distributed.toml"
+    with config_path.open("rb") as stream:
+        config = tomllib.load(stream)
+    value = config.get("paths", {}).get("base_image")
+    if not isinstance(value, str) or not value or not Path(value).is_absolute():
+        raise RuntimeError("config/distributed.toml paths.base_image must be an absolute path")
+    return Path(value)
+
+
+BASE = configured_base_image()
+TEMPLATES = BASE.parent / "templates"
+GUEST = ROOT / "apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/guest_runtime.py"
+PINS = ROOT / "apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/pins.json"
+
+
+def _preparation_controls():
+    path = ROOT / "config/preparation.toml"
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("missing versioned preparation controls")
+    with path.open("rb") as stream:
+        payload = tomllib.load(stream)
+    build = payload.get("build")
+    required = {"virtual_disk_gib", "memory_min_mb", "memory_cap_mb", "vcpu_cap", "golden_memory_mb", "golden_vcpus", "swap_gib", "free_space_gib", "root_min_gib", "golden_qcow2_copy_mib", "golden_compare_stall_timeout_seconds", "template_payload_batch_mib", "template_payload_batch_members"}
+    if not isinstance(build, dict) or set(build) != required:
+        raise RuntimeError("preparation controls have missing or unknown fields")
+    if any(type(build[name]) is not int or build[name] <= 0 for name in required):
+        raise RuntimeError("preparation controls must be positive integers")
+    bootstrap=payload.get("bootstrap")
+    if (not isinstance(bootstrap,dict) or set(bootstrap)!={"miniconda_archive","miniconda_sha256"}
+            or not isinstance(bootstrap["miniconda_archive"],str) or not bootstrap["miniconda_archive"]
+            or SHA.fullmatch(str(bootstrap["miniconda_sha256"])) is None):
+        raise RuntimeError("preparation bootstrap pins are invalid")
+    return build,bootstrap
+
+
+_CONTROLS,_BOOTSTRAP = _preparation_controls()
+MINICONDA=_BOOTSTRAP["miniconda_archive"]
+MINICONDA_SHA256=_BOOTSTRAP["miniconda_sha256"]
+VIRTUAL_GIB = int(_CONTROLS["virtual_disk_gib"])
+MEMORY_MIN_MB = int(_CONTROLS["memory_min_mb"])
+MEMORY_CAP_MB = int(_CONTROLS["memory_cap_mb"])
+VCPU_CAP = int(_CONTROLS["vcpu_cap"])
+FREE_SPACE_GIB = int(_CONTROLS["free_space_gib"])
+ROOT_MIN_GIB = int(_CONTROLS["root_min_gib"])
+
+
+def qemu_system_binary():
+    provenance=BASE.with_suffix(".provenance.json")
+    if provenance.is_symlink() or not provenance.is_file():
+        raise RuntimeError("verified Kali golden provenance is required")
+    value=json.loads(provenance.read_bytes()).get("architecture")
+    mapping={"x86_64":"qemu-system-x86_64","aarch64":"qemu-system-aarch64"}
+    executable=mapping.get(value)
+    if executable is None:
+        raise RuntimeError("unsupported verified Kali architecture: "+str(value))
+    return executable
+
+
+COMMON_COMPLETION = "/opt/swe-gym-lite/common-template-complete.json"
+COMMON_INPUTS_COMPLETION = "/opt/swe-gym-lite/common-inputs-complete.json"
+COMMON_BOOTSTRAP_COMPLETION = "/opt/swe-gym-lite/common-bootstrap-complete.json"
+REPO_COMPLETION = "/opt/swe-gym-lite/repository-template-complete.json"
+TASK_COMPLETION = "/opt/swe-gym-task/build-complete.json"
+RESOLVER_COMPLETION = "/opt/swe-gym-os-resolver-complete.json"
+TASK_RUNTIME_SCHEMA = 9
+
+
+class RecoverableBuildError(RuntimeError):
+    """A transient failure with a verified, pinned build checkpoint on disk."""
+
+
+def _owned_tree(path):
+    """Reject links and non-root-owned files before recursively deleting a stage."""
+    path = Path(path)
+    for item in (path, *path.rglob("*")):
+        stat = item.lstat()
+        if item.is_symlink() or stat.st_uid != 0 or stat.st_mode & 0o022:
+            raise RuntimeError("unsafe build cleanup target, preserving: " + str(item))
+    return path
+
+
+def _discard(path):
+    path = Path(path)
+    if path.suffix == ".qcow2":
+        raise RuntimeError("QCOW2 volume deletion is forbidden outside make throw_volumes: " + str(path))
+    if path.is_symlink():
+        raise RuntimeError("unsafe disposable path: " + str(path))
+    if path.is_dir():
+        shutil.rmtree(_owned_tree(path))
+    elif path.exists():
+        from gpt_trace_transport.local_templates import safe
+        safe(path)
+        path.unlink()
+
+
+def _transient_failure(exc):
+    value = str(exc)
+    return re.search(r"IncompleteRead|Connection broken|Connection reset|"
+                     r"ReadTimeout|ConnectTimeout|RemoteDisconnected|"
+                     r"Temporary failure in name resolution|HTTP (?:429|50[0234])|"
+                     r"ChunkedEncodingError|Max retries exceeded|timed out|"
+                     r"host free-space safety margin reached|No space left on device|"
+                     r"Resource temporarily unavailable",
+                     value, re.I) is not None
+
+
+def _purge_apt_partial(stage):
+    """Remove ONLY the untrusted APT download scratch from a trusted stage.
+
+    libguestfs copies this guest-created directory with its original _apt UID;
+    unlike completed artifacts it is not a trusted build input. Never follow
+    symlinks, cross mounts, or relax the ownership rules for anything else.
+    """
+    stage = Path(stage)
+    package_dir = stage / "os" / "swe-gym-os"
+    for ancestor in (stage, stage / "os", package_dir):
+        if ancestor.is_symlink():
+            raise RuntimeError("unsafe APT scratch ancestor: " + str(ancestor))
+        if not ancestor.exists():
+            return
+        info = ancestor.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or
+                info.st_mode & 0o022 or ancestor.is_mount()):
+            raise RuntimeError("unsafe APT scratch ancestor: " + str(ancestor))
+    partial = package_dir / "partial"
+    if partial.is_symlink():
+        raise RuntimeError("unsafe APT scratch symlink: " + str(partial))
+    if partial.exists():
+        if not partial.is_dir() or partial.is_mount():
+            raise RuntimeError("unsafe APT scratch directory: " + str(partial))
+        for item in partial.rglob("*"):
+            mode = item.lstat().st_mode
+            if (item.is_symlink() or item.is_mount() or
+                    not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))):
+                raise RuntimeError("unsafe APT scratch entry: " + str(item))
+        # No resolved .deb, manifest, QCOW2 or checkpoint lives in partial.
+        shutil.rmtree(partial)
+
+    # APT_AUXFILES_CLEANUP_V1: libguestfs copies this EMPTY runtime directory
+    # with the original _apt UID. Remove only this exact path after validating
+    # all its ancestors, its owner, and its emptiness. Never relax _owned_tree.
+    empty_lists = package_dir / "empty-lists"
+    if empty_lists.is_symlink():
+        raise RuntimeError("unsafe APT empty-lists symlink: " + str(empty_lists))
+    if not empty_lists.exists():
+        return
+    lists_info = empty_lists.lstat()
+    if (not stat.S_ISDIR(lists_info.st_mode) or lists_info.st_uid != 0 or
+            lists_info.st_mode & 0o022 or empty_lists.is_mount()):
+        raise RuntimeError("unsafe APT empty-lists parent: " + str(empty_lists))
+    auxfiles = empty_lists / "auxfiles"
+    if auxfiles.is_symlink():
+        raise RuntimeError("unsafe APT auxfiles symlink: " + str(auxfiles))
+    if not auxfiles.exists():
+        return
+    import pwd
+    apt_uid = pwd.getpwnam("_apt").pw_uid
+    info = auxfiles.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, apt_uid) or
+            info.st_mode & 0o022 or auxfiles.is_mount()):
+        raise RuntimeError("unsafe APT auxfiles directory: " + str(auxfiles))
+    if any(auxfiles.iterdir()):
+        raise RuntimeError("nonempty APT auxfiles, preserving: " + str(auxfiles))
+    auxfiles.rmdir()
+
+
+def _compatibility_matches(left, right):
+    from gpt_trace_transport.local_templates import compatible_template_identity
+    try:
+        return compatible_template_identity(left, right)
+    except (ValueError, TypeError):
+        return False
+
+
+def _stage_score(path):
+    """Prefer the stage containing the most already-validated expensive work."""
+    common = path / "common.qcow2"
+    common_bytes = common.stat().st_blocks * 512 if common.is_file() else 0
+    checkpoints = path / ".checkpoints"
+    task_count = len(list(checkpoints.glob("task-*.json"))) if checkpoints.is_dir() else 0
+    source_count = len(list(checkpoints.glob("source-*.json"))) if checkpoints.is_dir() else 0
+    repo_count = len(list((path / "repos").glob("*.qcow2"))) if (path / "repos").is_dir() else 0
+    sealed = int((path / "local-validation.json").is_file())
+    # Any repo image implies a completed common.  Otherwise preserve the stage
+    # with the most common-QCOW2 work, because task/source checkpoints can be
+    # imported independently from every other compatible donor below.
+    return (sealed, repo_count, common_bytes, task_count, source_count, path.stat().st_mtime_ns)
+
+
+def _compatible_stage_candidates(target_root, staged, identity):
+    candidates = []
+    for old in target_root.glob(".build-*"):
+        if old == staged or old.is_symlink() or not old.is_dir():
+            continue
+        record = old / "build-identity.json"
+        if not record.is_file() or record.is_symlink():
+            continue
+        try:
+            previous = json.loads(record.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if _compatibility_matches(previous.get("compatibility"), identity["compatibility"]):
+            candidates.append(old)
+    return candidates
+
+
+def _sealed_generation_donors(target_root, identity):
+    """Admit only independently sealed generations with the same template ABI."""
+    from gpt_trace_transport.local_templates import safe, verify_local_validation
+    root = target_root / 'generations'
+    if not root.exists():
+        return []
+    safe(root, directory=True)
+    result = []
+    for folder in sorted(root.iterdir()):
+        if not SHA.fullmatch(folder.name):
+            raise RuntimeError('unexpected local template generation name: ' + folder.name)
+        safe(folder, directory=True, immutable=True)
+        record = folder / 'build-identity.json'
+        if not record.exists():
+            continue
+        prior = json.loads(safe(record, immutable=True).read_bytes())
+        if not _compatibility_matches(prior.get('compatibility'), identity['compatibility']):
+            continue
+        manifest = json.loads(safe(folder / 'manifest.json', immutable=True).read_bytes())
+        if manifest.get('generation') != folder.name:
+            raise RuntimeError('sealed donor generation identity differs')
+        validation = verify_local_validation(folder, manifest, expected=identity['compatibility'], complete=False)
+        if validation['files'].get('build-identity.json') != {'sha256': digest(record), 'size': record.stat().st_size}:
+            raise RuntimeError('sealed donor build identity differs')
+        result.append(folder)
+    return result
+
+
+def _completed_common_candidate(candidates, identity, os_manifest, *, archive_provenance, completion_matches, guest_json, image_info):
+    """Select a complete common without mutating any prior image or task backing."""
+    from gpt_trace_transport.local_templates import safe
+    native = load_module('swegym_completed_common_apt', GUEST.with_name('os_packages.py'))
+    eligible = []
+    for folder in candidates:
+        prior = json.loads(safe(folder / 'build-identity.json', immutable=True).read_bytes())
+        image = folder / 'common.qcow2'
+        manifest_path = folder / 'os/swe-gym-os/manifest.json'
+        if not image.is_file() or not manifest_path.is_file():
+            continue
+        if not SHA.fullmatch(str(prior.get('pool_inputs_sha256', ''))) or not SHA.fullmatch(str(prior.get('apt_inputs_sha256', ''))):
+            continue
+        previous = json.loads(safe(manifest_path, immutable=True).read_bytes())
+        same = (prior['pool_inputs_sha256'] == identity['pool_inputs_sha256'] and
+                os_replay_identity(previous) == os_replay_identity(os_manifest))
+        if os_replay_identity(previous) != os_replay_identity(os_manifest) and native.additive_os_delta(previous, os_manifest) is None:
+            continue
+        if image.is_symlink() or image.stat().st_mode & 0o222:
+            continue
+        safe(image, immutable=True)
+        marker = {'schema': 3, 'kind': 'common', 'template_abi': identity['compatibility']['template_abi'],
+                  'source_fingerprint': identity['compatibility']['source_fingerprint'],
+                  'pool_inputs_sha256': prior['pool_inputs_sha256']}
+        if not completion_matches(image, COMMON_COMPLETION, marker):
+            continue
+        if guest_json(image, COMMON_INPUTS_COMPLETION) != {**marker, 'kind': 'common-inputs', 'apt_inputs_sha256': prior['apt_inputs_sha256']}:
+            raise RuntimeError('completed donor common has different input proof')
+        if guest_json(image, '/opt/swe-gym-lite/environment-cache-provenance.json') != archive_provenance:
+            continue
+        if os_replay_identity(guest_json(image, '/opt/swe-gym-lite/os-manifest.json')) != os_replay_identity(previous):
+            raise RuntimeError('completed donor common has different installed OS proof')
+        info = image_info(image)
+        if info.get('format') != 'qcow2' or info.get('backing-filename') != str(BASE):
+            raise RuntimeError('completed donor common has a different Golden backing')
+        expected_sha = None
+        if (folder / 'local-validation.json').exists():
+            validation = json.loads(safe(folder / 'local-validation.json', immutable=True).read_bytes())
+            files = validation['files']
+            relative = manifest_path.relative_to(folder).as_posix()
+            if files.get(relative) != {'sha256': digest(manifest_path), 'size': manifest_path.stat().st_size}:
+                raise RuntimeError('sealed donor OS manifest differs')
+            entry = files.get('common.qcow2')
+            if not isinstance(entry, dict) or entry.get('size') != image.stat().st_size or not SHA.fullmatch(str(entry.get('sha256', ''))):
+                raise RuntimeError('sealed donor common byte inventory differs')
+            expected_sha = entry['sha256']
+        eligible.append((same, folder, prior, previous, expected_sha))
+    if not eligible:
+        return None
+    return max(eligible, key=lambda row: (row[0], _stage_score(row[1])))
+
+
+def _copy_completed_common(source, destination, expected_sha, *, margin):
+    """Copy only allocated/nonzero bytes, with a separate inode and bounded batches."""
+    from gpt_trace_transport.local_templates import safe, file_signature, sync_directory
+    from gpt_trace_transport.operation_watch import host_operation
+    source = safe(source, immutable=True)
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError('completed common import requires an absent destination')
+    before = file_signature(source)
+    batch_bytes = _CONTROLS['golden_qcow2_copy_mib'] * 1024 ** 2
+    limit = _versioned_host_subprocess_timeout()
+    value = hashlib.sha256()
+    fd, name = tempfile.mkstemp(prefix='.common-import-', dir=destination.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as output, source.open('rb') as stream:
+            remaining = before[2]
+            while remaining:
+                free_space(destination.parent, margin)
+                deadline = time.monotonic() + limit
+                with host_operation('copy-completed-common-batch'):
+                    budget = min(batch_bytes, remaining)
+                    while budget:
+                        data = stream.read(min(budget, 1024 ** 2))
+                        if not data:
+                            raise RuntimeError('completed donor common was truncated')
+                        value.update(data)
+                        if data.count(0) == len(data):
+                            output.seek(len(data), os.SEEK_CUR)
+                        else:
+                            output.write(data)
+                        budget -= len(data)
+                        remaining -= len(data)
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('completed common copy batch exceeded deadline')
+                    output.flush()
+                    os.fsync(output.fileno())
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('completed common copy batch exceeded deadline')
+            output.truncate(before[2])
+            output.flush()
+            os.fsync(output.fileno())
+        if file_signature(source) != before or (expected_sha is not None and value.hexdigest() != expected_sha):
+            raise RuntimeError('completed donor common bytes differ from verified identity')
+        os.link(temporary, destination)
+        sync_directory(destination.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _adopt_resumable_stage(target_root, staged, identity):
+    candidates = _compatible_stage_candidates(target_root, staged, identity)
+    if "pool_manifest_sha256" in identity:
+        # A different acquisition can change the installed OS closure. Reuse
+        # its validated task-source files, not the old common/overlay state.
+        candidates = [candidate for candidate in candidates
+                      if json.loads((candidate / "build-identity.json").read_bytes()).get("pool_manifest_sha256")
+                      == identity["pool_manifest_sha256"]]
+    if not candidates:
+        return False
+    # Keep one canonical stage.  Completed source/task artifacts from every
+    # other compatible historical stage are imported lazily and validated below.
+    old = max(candidates, key=_stage_score)
+    _purge_apt_partial(old)
+    os.rename(old, staged)
+    # A sealed stage's build-identity is part of local-validation.json and must
+    # never be rewritten before verification/publication. Mutable partial stages
+    # may update this administrative record to the current schema.
+    if not (staged / "local-validation.json").exists():
+        atomic_json(staged / "build-identity.json", identity)
+    print("adopted persistent resumable template stage: " + str(old) + " -> " + str(staged), flush=True)
+    if len(candidates) > 1:
+        print("compatible historical stages retained as resumable artifact donors", flush=True)
+    return True
+
+
+def prepared_setup_proof(item, cache_record):
+    """Bind the network-isolated warm result to its exact reusable setup cache.
+
+    This proves production of the cache, NOT a second offline replay. The
+    replay belongs to validation tests rather than the normal fetch path.
+    """
+    sha = cache_record.get('sha256')
+    if not isinstance(sha, str) or SHA.fullmatch(sha) is None:
+        raise RuntimeError('unverified task setup cache identity')
+    return {'schema': TASK_RUNTIME_SCHEMA, 'base_commit': item['base_commit'],
+            'env_hash': item['env_hash'], 'setup_cache_sha256': sha,
+            'network_isolated': True}
+
+
+def guest_resources(*, metadata_worker_mb=None):
+    available, = [int(line.split()[1]) // 1024
+                  for line in Path('/proc/meminfo').read_text().splitlines()
+                  if line.startswith('MemAvailable:')]
+    memory_mib = MEMORY_MIN_MB
+    if memory_mib > MEMORY_CAP_MB:
+        raise RuntimeError('preparation memory minimum exceeds its configured cap')
+    required = memory_mib
+    if metadata_worker_mb is not None:
+        if type(metadata_worker_mb) is not int or metadata_worker_mb < 1:
+            raise RuntimeError('invalid concurrent Rust solver memory budget')
+        required += metadata_worker_mb
+    if available < required:
+        raise RuntimeError(
+            f'insufficient available memory for preparation: '
+            f'available={available} MiB, required={required} MiB')
+    cpus = os.cpu_count() or 1
+    vcpus = max(1, min(VCPU_CAP, cpus))
+    return memory_mib, vcpus
+
+
+def warm_cache_gib(virtual_gib):
+    return max(16, virtual_gib // 4)
+
+
+def guest_failure_diagnostics(image):
+    """Read-only recovery of the guest's firstboot failure, including kernel OOM."""
+    messages = []
+    # APT's native diagnostic is in a separate file; its exception embeds
+    # every .deb argument and can otherwise consume the broker error budget.
+    for path in ("/opt/swe-gym-os/install.log", "/opt/swe-gym-build/os-artifacts/install.log"):
+        try:
+            result=subprocess.run(["virt-cat", "-a", str(image), path], capture_output=True,
+                                  timeout=_versioned_host_subprocess_timeout(),check=False)
+        except (OSError,subprocess.TimeoutExpired) as exc:
+            messages.append(path+": diagnostic unavailable: "+str(exc))
+            continue
+        if result.returncode==0:
+            detail=result.stdout.decode(errors="replace").strip()
+            if detail:
+                messages.append(path+":\n"+detail[-1800:])
+    for path in ("/etc/gpt-trace-image-build-failed", "/var/log/swe-gym-lite-builder.log"):
+        try:
+            result = subprocess.run(
+                ["virt-cat", "-a", str(image), path], capture_output=True,
+                timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            messages.append(f"{path}: diagnostic unavailable: {exc}")
+            continue
+        if result.returncode == 0:
+            messages.append(f"{path}:\n" + result.stdout.decode(errors="replace")[-6000:])
+    try:
+        with tempfile.TemporaryDirectory(prefix="gpt-trace-guest-journal-") as directory:
+            extracted = subprocess.run(
+                ["virt-copy-out", "-a", str(image), "/var/log/journal", directory],
+                capture_output=True, timeout=180, check=False)
+            if extracted.returncode == 0:
+                journal = subprocess.run(
+                    ["journalctl", "--directory", str(Path(directory) / "journal"),
+                     "--boot=0", "--no-pager", "-o", "short-iso", "-n", "2000"],
+                    capture_output=True, timeout=60, check=False)
+                if journal.returncode == 0:
+                    lines = journal.stdout.decode(errors="replace").splitlines()
+                    relevant = [line for line in lines if re.search(
+                        r"oom|out of memory|killed process|failed with result|guestfs-firstboot", line, re.I)]
+                    if relevant:
+                        messages.append("guest system journal:\n" + "\n".join(relevant[-60:]))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        messages.append(f"guest journal unavailable: {exc}")
+    return "\n".join(messages)[:12000] or "no readable guest diagnostics"
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def common_archive_provenance(lock, filenames, npm_urls, verified, bootstrap_sha):
+    return {
+        "schema": 1,
+        "kind": "verified-input-archives",
+        "miniconda": {"sha256": bootstrap_sha, "size": verified[bootstrap_sha]},
+        "conda": {sha: {"url": artifact["url"], "size": verified[sha]}
+                  for sha, artifact in sorted(lock["artifacts"].items())},
+        "pip": {name: {"sha256": sha, "size": verified[sha]}
+                for name, sha in sorted(filenames.items())},
+        "npm": [{**row, "size": verified[row["sha256"]]} for row in npm_urls],
+    }
+
+
+class PublishedPoolArchives:
+    def __init__(self, root, inventory):
+        from gpt_trace_transport.local_templates import safe
+        self.root = safe(root, directory=True, immutable=True)
+        self.objects = inventory["objects"]
+        self.files = {row["path"]: row for row in inventory["files"]}
+        if len(self.files) != len(inventory["files"]):
+            raise RuntimeError("duplicate sealed pool inventory entries")
+        self.sizes = {}
+        self.paths = {}
+
+    def file(self, relative, sha, size):
+        from gpt_trace_transport.local_templates import safe
+        row = self.files.get(relative)
+        if (not isinstance(sha, str) or not SHA.fullmatch(sha) or type(size) is not int
+                or size < 0 or row is None or row.get("sha256") != sha
+                or row.get("size") != size or row.get("type") == "symlink"):
+            raise RuntimeError("archive differs from verified publication: " + relative)
+        path = self.root / relative
+        if not path.is_relative_to(self.root) or ".." in Path(relative).parts:
+            raise RuntimeError("invalid sealed archive path")
+        for parent in path.parents:
+            if parent == self.root:
+                break
+            safe(parent, directory=True, immutable=True)
+        path = safe(path, immutable=True)
+        if path.stat().st_size != size:
+            raise RuntimeError("sealed archive size changed: " + relative)
+        return path
+
+    def archive(self, sha):
+        if not isinstance(sha, str) or not SHA.fullmatch(sha):
+            raise RuntimeError("invalid dependency pool archive identity")
+        if sha not in self.paths:
+            row = self.objects.get(sha)
+            relative = "objects/sha256/" + sha[:2] + "/" + sha
+            if (not isinstance(row, dict) or row.get("path") != relative
+                    or row.get("sha256") != sha):
+                raise RuntimeError("archive missing from verified publication: " + sha)
+            self.paths[sha] = self.file(relative, sha, row.get("size"))
+            self.sizes[sha] = row["size"]
+        return self.paths[sha]
+
+    def metadata(self, relative):
+        row = self.files[relative]
+        path = self.file(relative, row["sha256"], row["size"])
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row["sha256"]:
+            raise RuntimeError("published metadata changed: " + relative)
+        return json.loads(raw)
+
+
+def effective_pool_inputs(inventory, closure):
+    nonapt = {category: groups for category, groups in inventory['provenance'].items()
+              if category != 'apt'}
+    shas = {sha for groups in nonapt.values() for hashes in groups.values() for sha in hashes}
+    # These files are read by the builder itself, not simply download receipts.
+    files = {row['path']: row for row in inventory['files']
+             if row['path'].startswith(('git/', 'git-extra/'))
+             or (Path(row['path']).parent == Path('metadata') and
+                 (Path(row['path']).match('pip-plan-*.json') or row['path'] == 'metadata/vcs-frozen.json'))}
+    inputs = {'schema': 1, 'objects': {sha: inventory['objects'][sha] for sha in sorted(shas)},
+              'provenance': nonapt, 'files': files,
+              'url_index': {url: sha for url, sha in inventory['url_index'].items() if sha in shas},
+              **{key: inventory[key] for key in ('task_plan', 'environment_plan', 'git_plan',
+                                                 'conda_transactions', 'conda_lock_sha256')}}
+    apt = {'schema': 2,
+           'resolved': sorted(closure['resolved'], key=lambda row: (row['package'], row['architecture'], row['version'], row['sha256'])),
+           'golden_dpkg_status_sha256': closure['golden_dpkg_status_sha256'],
+           'golden_package_inventory_sha256': closure['golden_package_inventory_sha256']}
+    # APT filenames and identities are also consumed by the guest replay.
+    apt['archives'] = {row['path']: row for row in inventory['files']
+                       if Path(row['path']).parent in (Path('apt/archives'), Path('apt/isolated')) and Path(row['path']).suffix == '.deb'}
+    def identity(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    nonapt_sha, apt_sha = identity(inputs), identity(apt)
+    validation = {'apt_inputs_sha256': apt_sha, 'requested': sorted(closure['requested']),
+                  'providers': closure.get('native_discovery', {}).get('providers', {})}
+    return {'nonapt_inputs_sha256': nonapt_sha, 'apt_inputs_sha256': apt_sha,
+            'apt_validation_sha256': identity(validation),
+            'pool_inputs_sha256': identity({'nonapt': nonapt_sha, 'apt': apt_sha})}
+
+
+def os_replay_identity(manifest):
+    return {key: manifest[key] for key in ('schema_version', 'artifacts', 'installed_before', 'installed_after')}
+
+
+def os_validation_matches(manifest, closure, packages):
+    return (manifest.get('schema_version') == 1
+            and manifest.get('requested') == closure['requested']
+            and manifest.get('artifacts') == {name: record for name, (_, record) in packages.items()}
+            and manifest.get('native_headers', {}) == closure.get('native_discovery', {}).get('providers', {}))
+
+
+def common_additive_candidate(previous, closure, packages):
+    """Reject any update or replacement before selecting an old common volume.
+
+    The new resolver later proves the exact installed inventory independently;
+    this admission is based solely on signed archive identities.
+    """
+    old = previous['artifacts']
+    current = {name: record for name, (_, record) in packages.items()}
+    if not set(previous['requested']) <= set(closure['requested']):
+        return False
+    native = load_module('swegym_additive_archive_contract', GUEST.with_name('os_packages.py'))
+    delta = native.additive_archive_delta(old, current)
+    if not delta:
+        return False
+    installed = {(name.split(':')[0], row['architecture']) for name, row in previous['installed_after'].items()}
+    return all((row['package'], row['architecture']) not in installed
+               for row in delta.values() if 'private_libraries' not in row)
+
+
+def select_native_common_stage(candidates, identity, closure, packages):
+    from gpt_trace_transport.local_templates import safe, file_signature
+    eligible = []
+    for stage in candidates:
+        receipt_path = stage / '.checkpoints/common-native-pending.json'
+        if not receipt_path.is_file():
+            continue
+        prior = json.loads(safe(stage / 'build-identity.json', immutable=True).read_bytes())
+        if prior.get('nonapt_inputs_sha256') != identity['nonapt_inputs_sha256']:
+            continue
+        if (stage / 'local-validation.json').exists():
+            continue
+        common = safe(stage / 'common.qcow2')
+        previous = safe(stage / 'os/swe-gym-os/manifest.json', immutable=True)
+        receipt = json.loads(safe(receipt_path, immutable=True).read_bytes())
+        if receipt != {'schema': 1, 'pool_inputs_sha256': prior['pool_inputs_sha256'],
+                        'image': list(file_signature(common)), 'os_manifest_sha256': digest(previous)}:
+            # A stale receipt is never authority to mutate another image.
+            continue
+        if ((stage / 'repos').exists() or any((stage / '.checkpoints').glob('task-*.json'))):
+            raise RuntimeError('native common continuation has dependent task or repository state; preserved')
+        manifest = json.loads(previous.read_bytes())
+        if common_additive_candidate(manifest, closure, packages):
+            eligible.append((stage, prior, manifest))
+    return max(eligible, key=lambda row: _stage_score(row[0])) if eligible else None
+
+
+def published_apt_archives(archives, closure):
+    identities = {row["sha256"]: row for row in closure["resolved"]}
+    if len(identities) != len(closure["resolved"]):
+        raise RuntimeError("duplicate signed APT archive identities")
+    result = {}
+    for relative, row in archives.files.items():
+        path = Path(relative)
+        if path.parent not in (Path("apt/archives"), Path("apt/isolated")) or path.suffix != ".deb":
+            continue
+        sha = row["sha256"]
+        if sha not in identities:
+            raise RuntimeError("unregistered APT archive in verified publication")
+        entry = identities[sha]
+        record = {key: entry[key] for key in ("package", "version", "architecture")}
+        if ('private_libraries' in entry) != (path.parent == Path('apt/isolated')):
+            raise RuntimeError('signed APT archive placement differs')
+        if 'private_libraries' in entry:
+            record['private_libraries'] = entry['private_libraries']
+        if path.name in result:
+            raise RuntimeError('duplicate signed APT archive filename')
+        record.update(sha256=sha, size=row["size"])
+        result[path.name] = (archives.file(relative, sha, row["size"]), record)
+    if {record["sha256"] for _, record in result.values()} != set(identities):
+        raise RuntimeError("signed APT archive closure incomplete")
+    return result
+
+
+def bind_os_archives(folder, manifest, closure, packages):
+    from gpt_trace_transport.local_templates import safe
+    safe(folder, directory=True)
+    if not os_validation_matches(manifest, closure, packages):
+        raise RuntimeError("completed OS manifest differs from signed APT closure")
+    if set(path.name for path in folder.glob("*.deb")) - packages.keys():
+        raise RuntimeError("unexpected OS archive in resolved closure")
+    for name, (source, _) in packages.items():
+        path = folder / name
+        if path.exists() or path.is_symlink():
+            safe(path)
+            if path.samefile(source):
+                continue
+        # Install the already authenticated inode, never trust a prior guest
+        # copy based only on its filename, size or claimed digest.
+        temporary = folder / (".apt-link-" + uuid.uuid4().hex)
+        try:
+            os.link(source, temporary)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    from gpt_trace_transport.local_templates import sync_directory
+    sync_directory(folder)
+
+
+def common_input_mode(image, expected, *, list_directory, read_json, legacy_ready):
+    if not image.exists():
+        return "bootstrap"
+    entries = list_directory(image, "/opt")
+    if "swe-gym-lite" not in entries:
+        return "bootstrap"
+    runtime = list_directory(image, "/opt/swe-gym-lite")
+    if Path(COMMON_INPUTS_COMPLETION).name in runtime:
+        if read_json(image, COMMON_INPUTS_COMPLETION) != expected:
+            raise RuntimeError("common input checkpoint differs from verified pool")
+        return "prepared"
+    if Path(COMMON_BOOTSTRAP_COMPLETION).name in runtime:
+        if read_json(image, COMMON_BOOTSTRAP_COMPLETION) != {**expected, "kind": "common-bootstrap"}:
+            raise RuntimeError("common bootstrap checkpoint differs from verified pool")
+        return "bootstrap-prepared"
+    if "miniconda3" in entries and legacy_ready():
+        return "resume-inputs" if "swe-gym-build" in entries else "legacy-prepared"
+    return "bootstrap"
+
+
+def copy_git_mirror(source, destination):
+    """Keep all pinned Git objects, including commits not reachable from refs.
+
+    Git clone would omit such objects. Copy mutable ref/configuration files but
+    hardlink immutable object data on the same filesystem. Refs can then be
+    updated privately without changing the verified dependency pool.
+    """
+    source, destination = Path(source), Path(destination)
+    if source.is_symlink() or not source.is_dir() or destination.exists():
+        raise RuntimeError('unsafe Git mirror clone request')
+
+    def copy_object_or_metadata(src, dst):
+        src = Path(src)
+        if src.is_symlink() or not src.is_file():
+            raise RuntimeError('unsafe Git mirror file: ' + str(src))
+        parts = src.relative_to(source).parts
+        if (len(parts) == 3 and parts[0] == 'objects'
+                and ((parts[1] == 'pack' and src.suffix in ('.pack', '.idx', '.rev', '.bitmap'))
+                     or (re.fullmatch(r'[0-9a-f]{2}', parts[1])
+                         and re.fullmatch(r'[0-9a-f]{38}|[0-9a-f]{62}', parts[2])))):
+            os.link(src, dst)
+        else:
+            shutil.copy2(src, dst)
+
+    shutil.copytree(source, destination, symlinks=False,
+                    copy_function=copy_object_or_metadata)
+
+
+def local_submodule_mirror(url, commit, dependency_pool, cache_root, *, repository_from_url, command):
+    """Resolve only exact Git objects already acquired in the sealed pool."""
+    try:
+        normalized = repository_from_url(url)
+    except ValueError as exc:
+        raise RuntimeError("invalid pinned Git submodule URL: " + str(exc)) from exc
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise RuntimeError("untrusted Git submodule commit: " + normalized)
+    origin = dependency_pool / "git-extra" / (normalized.replace("/", "_") + ".git")
+    if not origin.is_dir() or origin.is_symlink():
+        raise RuntimeError("submodule was not acquired: " + normalized)
+    command("git", "--git-dir", str(origin), "cat-file", "-e", commit + "^{commit}")
+    key = "submodule-" + hashlib.sha256(url.encode()).hexdigest() + ".git"
+    destination = cache_root / key
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise RuntimeError("untrusted submodule cache path: " + normalized)
+    if not destination.exists():
+        copy_git_mirror(origin, destination)
+    command("git", "--git-dir", str(destination), "cat-file", "-e", commit + "^{commit}")
+    return destination
+
+
+def atomic_json(path, value):
+    path = Path(path)
+    temporary = path.with_name("." + path.name + "." + uuid.uuid4().hex)
+    with temporary.open("w") as output:
+        os.fchmod(output.fileno(), 0o444)
+        json.dump(value, output, sort_keys=True, separators=(",", ":"))
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def offline_service_mask_arguments(unit, guest_root=Path("/")):
+    """Disable an installed service and replace its offline unit with a mask."""
+    guest_root = Path(guest_root)
+    unit_path = guest_root / "etc/systemd/system" / unit
+    disable = shlex.join(["systemctl", "--root=" + str(guest_root), "disable", unit])
+    mask = shlex.join(["ln", "-sfnT", "/dev/null", str(unit_path)])
+    return ["--run-command", disable + " && " + mask]
+
+
+def template_golden_isolation_arguments(guest_root=Path("/")):
+    """Mask the inherited golden constructor before starting a template guest."""
+    return offline_service_mask_arguments("gpt-trace-golden-build.service", guest_root)
+
+
+def template_bundle_upload_arguments(directory, installed_contract, current_contract, source_root=ROOT):
+    """Refresh build-only controls and native supervisors in mutable overlays."""
+    if not isinstance(installed_contract, dict):
+        raise RuntimeError("invalid installed golden guest contract")
+    cadence = current_contract["progress_interval_seconds"]
+    cleanup = current_contract["cleanup_timeout_seconds"]
+    limit = _versioned_host_subprocess_timeout()
+    if not (type(cleanup) is type(cadence) is int and 1 <= cadence <= limit <= 180
+            and 1 <= cleanup <= limit):
+        raise RuntimeError("invalid template guest operation controls")
+    contract = {**installed_contract, "progress_interval_seconds": cadence,
+                "cleanup_timeout_seconds": cleanup}
+    destination = Path(directory) / "guest-contract.json"
+    atomic_json(destination, contract)
+    source = Path(source_root) / "infra/workstation/image"
+    files = ((destination, destination.name),
+             (source / "apt_downloads.py", "apt_downloads.py"),
+             (source / "template_conda_trace.py", "conda_trace.py"))
+    arguments = []
+    for path, guest_name in files:
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError("missing versioned template guest bundle input: " + str(path))
+        arguments.extend(("--upload", str(path) + ":/opt/gpt-trace/bundle/" + guest_name))
+    return arguments
+
+
+def free_space(path, margin):
+    free = shutil.disk_usage(path).free
+    if free < margin:
+        raise RuntimeError(f"host free-space safety margin reached: {free} < {margin} bytes")
+
+
+def _payload_batches(payload):
+    byte_limit = _CONTROLS["template_payload_batch_mib"] * 1024**2
+    member_limit = _CONTROLS["template_payload_batch_members"]
+    if payload.is_symlink() or not payload.is_dir():
+        raise ValueError("invalid template payload directory")
+    entries, size = [], 0
+    for path in (payload, *sorted(payload.rglob("*"))):
+        info = path.lstat()
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise ValueError("unsupported file in template payload: " + str(path))
+        weight = info.st_size if stat.S_ISREG(info.st_mode) else 0
+        if entries and (len(entries) >= member_limit or size + weight > byte_limit):
+            yield entries
+            entries, size = [], 0
+        entries.append(path.relative_to(payload.parent))
+        size += weight
+    if entries:
+        yield entries
+
+
+def _inject_payload(image, payload, work, run, *, completed_batches=0, checkpoint=None):
+    batches = list(_payload_batches(payload))
+    if type(completed_batches) is not int or not 0 <= completed_batches <= len(batches):
+        raise RuntimeError("invalid payload injection checkpoint")
+    with tempfile.TemporaryDirectory(prefix=".guest-payload-", dir=work) as temporary:
+        staging = Path(temporary)
+        names, archive = staging / "names", staging / "payload.tar"
+        for index, batch in enumerate(batches, start=1):
+            if index <= completed_batches:
+                continue
+            names.write_bytes(b"".join(os.fsencode(path) + b"\0" for path in batch))
+            run("tar", "-C", str(payload.parent), "--no-recursion", "--null",
+                "--verbatim-files-from", "--files-from=" + str(names), "-cf", str(archive))
+            run("virt-tar-in", "-a", str(image), str(archive), "/opt")
+            if checkpoint is not None:
+                with Path(image).open("rb") as disk:
+                    os.fsync(disk.fileno())
+                checkpoint(index, len(batches))
+
+
+
+def command(*args, cwd=None, timeout=None, log=None, margin=0, monitor=None, tail_file=None, watch=None, **kwargs):
+    if watch is not None and (tail_file is None or timeout is not None):
+        raise ValueError("guest supervision requires a serial log and its own deadlines")
+    if timeout is None:
+        timeout = _versioned_host_subprocess_timeout()
+    print("+", " ".join(str(arg) for arg in args), flush=True)
+    if monitor:
+        free_space(monitor, margin)
+    # A log file prevents unbounded QEMU/build output from filling host RAM.
+    output = Path(log).open("a+b") if log else tempfile_output()
+    try:
+        deadline = time.monotonic() + timeout
+        process = subprocess.Popen(args, cwd=cwd, stdout=output, stderr=subprocess.STDOUT,
+                                   start_new_session=True, **kwargs)
+        serial_cursor = 0
+        serial_pending = b""
+
+        def stream_serial_phases():
+            nonlocal serial_cursor, serial_pending
+            if tail_file is None or not Path(tail_file).is_file():
+                return
+            with Path(tail_file).open("rb") as serial:
+                serial.seek(serial_cursor)
+                if chunk := serial.read(65536):
+                    serial_cursor += len(chunk)
+                    if watch is not None:
+                        watch.feed(chunk)
+                    serial_pending += chunk
+                    while b"\n" in serial_pending:
+                        line, serial_pending = serial_pending.split(b"\n", 1)
+                        if b"GPTTRACE_PHASE " in line:
+                            print("[guest] " + line.decode("utf-8", errors="replace")[-2000:], flush=True)
+                    if len(serial_pending) > 65536:
+                        serial_pending = serial_pending[-65536:]
+                    return True
+            return False
+
+        try:
+            while True:
+                remaining = watch.check() if watch is not None else deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("host build command timed out")
+                status = process.poll()
+                pending_serial = stream_serial_phases()
+                if status is not None and not pending_serial:
+                    break
+                if monitor:
+                    free_space(monitor, margin)
+                if not pending_serial:
+                    time.sleep(min(1, remaining))
+            if status == 0 and watch is not None:
+                watch.require_complete()
+        except BaseException:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=_versioned_host_subprocess_timeout())
+            raise
+        if process.returncode:
+            output.seek(0, os.SEEK_END)
+            output.seek(max(0, output.tell()-4000))
+            raise RuntimeError(f"host build command failed ({process.returncode}): {output.read().decode(errors='replace')}")
+    finally:
+        output.close()
+
+
+def tempfile_output():
+    import tempfile
+    return tempfile.TemporaryFile()
+
+
+def capture(*args):
+    return subprocess.check_output(args, timeout=_versioned_host_subprocess_timeout())
+
+
+def verify_sources(inputs, mirrors):
+    task_count = len(inputs["tasks"]); env_count = len(inputs["environments"])
+    if task_count == 0 or env_count == 0:
+        raise RuntimeError("Lite task/environment invariants changed")
+    repos = {item["repo"] for item in inputs["tasks"].values()}
+    if not repos:
+        raise RuntimeError("Lite repository invariant changed")
+    missing = []
+    for item in inputs["tasks"].values():
+        mirror = mirrors / (item["repo"].replace("/", "_") + ".git")
+        status = subprocess.run(["git", "--git-dir", str(mirror), "cat-file", "-e", item["base_commit"] + "^{commit}"], capture_output=True, timeout=_versioned_host_subprocess_timeout())
+        if status.returncode:
+            missing.append(item["instance_id"])
+    if missing:
+        raise RuntimeError("missing exact Lite base commits: " + ", ".join(missing))
+    # Verify the implementation-time environment snapshots against actual Git
+    # objects, including upstream's ordered path-search 404s.
+    for url, snapshot in inputs["snapshots"].items():
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.netloc != "raw.githubusercontent.com":
+            raise RuntimeError("untrusted environment source URL")
+        owner, name, commit, filename = parsed.path.lstrip("/").split("/", 3)
+        mirror = mirrors / (owner + "_" + name + ".git")
+        result = subprocess.run(["git", "--git-dir", str(mirror), "show", commit + ":" + filename], capture_output=True, timeout=_versioned_host_subprocess_timeout())
+        if snapshot["status_code"] == 404:
+            if result.returncode == 0:
+                raise RuntimeError("pinned upstream path selection changed")
+        elif result.returncode or result.stdout.decode("utf-8") != snapshot["text"]:
+            raise RuntimeError("environment content at exact base_commit changed")
+    print(f"source validation: tasks={task_count} repos={len(repos)} env_hashes={env_count} unmapped=0 missing_base_commits=0", flush=True)
+
+
+MEMORY_PROBE_PORT = "org.gpttrace.memory.0"
+MEMORY_PROBE_CHARDEV = "gpttrace-memory"
+
+
+def memory_probe_command():
+    controls = tomllib.loads((ROOT / 'config/preparation.toml').read_text())['acquisition']
+    return ['/usr/bin/python3', '-I', '-B', '-c',
+            (ROOT / 'scripts/guest_memory_probe.py').read_text(), MEMORY_PROBE_PORT,
+            str(controls['progress_interval_seconds']), str(controls['timeout_seconds'])]
+
+
+def memory_probe_arguments(path, *, controller):
+    result = ['-device', 'virtio-serial-pci'] if controller else []
+    result += ['-chardev', 'socket,id=' + MEMORY_PROBE_CHARDEV + ',path=' + str(path).replace(',', ',,') + ',server=on,wait=off',
+               '-device', 'virtserialport,chardev=' + MEMORY_PROBE_CHARDEV + ',name=' + MEMORY_PROBE_PORT]
+    return result
+
+
+def firstboot(body, *, trim=True, shared_warm_cache=False, memory_probe=False):
+    # Task scratch overlays are truncated/recreated between tasks, so fstrim on
+    # every warm task only burns HDD time; permanent common/repo images still trim.
+    trim_step = r'''
+    if [ "$rc" -eq 0 ] && ! template_step filesystem-trim fstrim -av; then
+        echo 'failed to trim template filesystem'
+        rc=1
+    fi
+''' if trim else ""
+    cache_setup = r'''
+test -b /dev/vdb
+cache_type=$(blkid -o value -s TYPE /dev/vdb 2>/dev/null || true)
+if test -z "$cache_type"; then
+    template_step cache-format mkfs.ext4 -F -L GPTTRACE_WARM_CACHE /dev/vdb
+elif test "$cache_type" != ext4; then
+    echo "unexpected shared warm-cache filesystem: $cache_type" >&2
+    exit 1
+fi
+mkdir -p /mnt/gpt-trace-warm-cache
+template_step cache-mount mount -o noatime,nosuid,nodev /dev/vdb /mnt/gpt-trace-warm-cache
+WARM_CACHE_MOUNT=/mnt/gpt-trace-warm-cache
+marker="$WARM_CACHE_MOUNT/.gpt-trace-warm-cache-v1"
+if test ! -e "$marker"; then
+    extra=$(find "$WARM_CACHE_MOUNT" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)
+    test -z "$extra"
+    printf 'gpt-trace-swe-gym-warm-cache-v1\n' > "$marker"
+    chmod 600 "$marker"
+fi
+test "$(cat "$marker")" = gpt-trace-swe-gym-warm-cache-v1
+export GPT_TRACE_SHARED_WARM_CACHE="$WARM_CACHE_MOUNT"
+''' if shared_warm_cache else ""
+    script = """#!/bin/bash
+set -eo pipefail
+exec > /var/log/swe-gym-lite-builder.log 2>&1
+export GPTTRACE_TEMPLATE_TRACE=1
+export GPTTRACE_TEMPLATE_TIMEOUT=__TEMPLATE_SECONDS__
+template_event() {
+    printf 'GPTTRACE_TEMPLATE %s %s\\n' "$1" "$2" > /dev/ttyS0
+}
+template_step() {
+    local phase=$1 rc=0
+    shift
+    template_event begin "$phase"
+    "$@" || rc=$?
+    template_event end "$phase"
+    return "$rc"
+}
+template_copy_files() {
+    local src=$1 dest=$2 item
+    find "$src" -mindepth 1 -maxdepth 1 -print0 |
+    while IFS= read -r -d '' item; do
+        template_step copy-build-input cp -a "$item" "$dest/" || return "$?"
+    done
+}
+WARM_CACHE_MOUNT=
+finish() {
+    rc=$?
+    trap - EXIT
+""" + trim_step + """    if test -n "$WARM_CACHE_MOUNT" && mountpoint -q "$WARM_CACHE_MOUNT"; then
+        if ! template_step warm-cache-sync sync -f "$WARM_CACHE_MOUNT"; then
+            rc=1
+        fi
+        if ! template_step warm-cache-unmount umount "$WARM_CACHE_MOUNT"; then
+            echo 'failed to unmount shared warm cache'
+            rc=1
+        fi
+    fi
+    if [ "$rc" -eq 0 ] &&
+        echo ok > /etc/gpt-trace-image-build-complete &&
+        template_step completion-proof sync; then
+        template_event shutdown complete
+    else
+        rm -f /etc/gpt-trace-image-build-complete
+        if [ "$rc" -eq 0 ]; then rc=1; fi
+        echo "$rc" > /etc/gpt-trace-image-build-failed
+        template_step failure-sync sync || true
+        template_event shutdown failed
+    fi
+    systemctl poweroff --no-block
+}
+trap finish EXIT
+template_step reset-completion rm -f /etc/gpt-trace-image-build-complete /etc/gpt-trace-image-build-failed
+template_step stop-desktop systemctl stop --no-block gpt-trace-workstation-agent.service display-manager.service 2>/dev/null || true
+if [ "$(wc -l </proc/swaps)" -gt 1 ]; then
+    template_step swap-disable swapoff -a
+fi
+legacy_swap=/root/.gpt-trace-swe-gym-build.swap
+test ! -L "$legacy_swap"
+if test -e "$legacy_swap"; then
+    test -f "$legacy_swap"
+    test "$(stat -c %u:%a "$legacy_swap")" = "0:600"
+    template_step remove-legacy-swap rm -- "$legacy_swap"
+fi
+""" + cache_setup + body + "\n"
+    if memory_probe:
+        script = script.replace('trap finish EXIT\n', 'trap finish EXIT\n' +
+                                shlex.join(memory_probe_command()) + ' &\n', 1)
+    return script.replace("__TEMPLATE_SECONDS__", str(_versioned_host_subprocess_timeout()))
+
+def root_growth():
+    # cloud-guest-utils comes from the verified, locally staged .deb closure.
+    return r'''
+root_device=$(findmnt -n -o SOURCE /)
+test "$(findmnt -n -o FSTYPE /)" = ext4
+parent=$(lsblk -n -o PKNAME "$root_device")
+partition=$(lsblk -n -o PARTN "$root_device")
+test -n "$parent" && test -n "$partition"
+if growth_output=$(template_step partition-grow growpart "/dev/$parent" "$partition" 2>&1); then
+    printf '%s\n' "$growth_output"
+else
+    growth_rc=$?
+    printf '%s\n' "$growth_output"
+    # growpart returns 1 for an already full-size partition (NOCHANGE).
+    # Any other error, including exit 1 without NOCHANGE, must still fail.
+    if [ "$growth_rc" -ne 1 ] || [[ "$growth_output" != NOCHANGE:* ]]; then
+        echo "growpart failed with exit status $growth_rc" >&2
+        exit "$growth_rc"
+    fi
+fi
+template_step filesystem-grow resize2fs "$root_device"
+'''
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def generation_identity(resolved):
+    """Called only after package resolution, setup-cache preparation and disk validation."""
+    return hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def physical_bytes(paths):
+    seen, total = set(), 0
+    for path in paths:
+        info = path.stat()
+        key = info.st_dev, info.st_ino
+        if key not in seen:
+            seen.add(key)
+            total += info.st_blocks * 512
+    return total
+
+
+def make_immutable(folder):
+    for path in folder.rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError("symlink in immutable host generation")
+        path.chmod(0o555 if path.is_dir() else 0o444)
+        if path.is_file():
+            with path.open("rb") as stream:
+                os.fsync(stream.fileno())
+    for path in [*sorted((p for p in folder.rglob("*") if p.is_dir()), reverse=True), folder]:
+        path.chmod(0o555)
+        fd = os.open(path, os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+
+
+def install_generation(staged, target_root, manifest, validate):
+    """Rename only sealed bytes; validate before a separate atomic activation."""
+    generation = manifest["generation"]
+    generations = target_root / "generations"
+    generations.mkdir(mode=0o755, exist_ok=True)
+    final = generations / generation
+    if final.exists():
+        raise RuntimeError("generation already exists; refusing any content replacement")
+    existing_manifest = staged / "manifest.json"
+    if existing_manifest.exists():
+        if json.loads(existing_manifest.read_bytes()) != manifest:
+            raise RuntimeError("sealed manifest differs; preserved")
+    else: atomic_json(existing_manifest, manifest)
+    make_immutable(staged)
+    # Moving a directory between parents requires updating its '..' entry on
+    # hosts without DAC override. Contents are already immutable; seal the top
+    # directory again immediately after rename, before validation/activation.
+    staged.chmod(0o755)
+    os.rename(staged, final)
+    final.chmod(0o555)
+    fd = os.open(final, os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+    fd = os.open(generations, os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+    operation_id = os.environ.get("GPT_TRACE_PREPARATION_ID")
+    if operation_id is not None:
+        from workstation_broker.preparation import record_built_generation
+        record_built_generation(operation_id, generation)
+    try:
+        validate(final, generation)
+    except BaseException:
+        final.chmod(0o755)
+        os.rename(final, staged)
+        staged.chmod(0o555)
+        for directory in (staged, generations, target_root):
+            fd = os.open(directory, os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+        if operation_id is not None:
+            from workstation_broker.preparation import record_rejected_generation
+            record_rejected_generation(operation_id, generation)
+        raise
+    return final
+
+
+def build(args, *, progress=None):
+    def report(stage, completed=None, total=None, unit="", details=""):
+        if progress is not None:
+            progress(stage, completed, total, unit, details)
+    if os.geteuid() != 0:
+        raise RuntimeError("local preparation requires the execution host root execution broker")
+    from workstation_broker.preparation import (verify_worker_claim, verify_published_inventory,
+                                                NativeResolutionRequired)
+    job = verify_worker_claim(args.operation_id)
+    pool_compatibility = job["compatibility"]
+    dependency_pool = BASE.parent / "dependency-pool" / "ready"
+    if dependency_pool.is_symlink() or not dependency_pool.is_dir():
+        raise RuntimeError("verified dependency pool is required before template construction")
+    pool_inventory = dependency_pool / "inventory.json"
+    if pool_inventory.is_symlink() or not pool_inventory.is_file():
+        raise RuntimeError("verified dependency pool inventory is missing")
+    publication = job.get("publication_verified")
+    if (not isinstance(publication, dict) or publication.get("kind") != "download-only-pool"
+            or publication.get("complete") is not True or publication.get("pool_directory") != str(dependency_pool)):
+        raise RuntimeError("template construction requires a verified sealed pool publication")
+    pool_record = verify_published_inventory(dependency_pool, job, publication)
+    archives = PublishedPoolArchives(dependency_pool, pool_record)
+    closure_relative = "metadata/apt-closure.json"
+    rows = archives.metadata(closure_relative)
+    payload_identity = effective_pool_inputs(pool_record, rows)
+    apt_packages = published_apt_archives(archives, rows)
+    from workstation_broker.preparation_resources import source_container_arguments
+    if (args.virtual_gib, args.free_space_gib) != (VIRTUAL_GIB, FREE_SPACE_GIB):
+        raise RuntimeError("local preparation capacity/deadline differs from the versioned recipe")
+    for executable in ("docker", "git", "qemu-img", "virt-customize", "virt-cat", "virt-copy-out", "virt-tar-in", qemu_system_binary(), "dpkg-deb"):
+        if shutil.which(executable) is None:
+            raise RuntimeError("missing host build executable: " + executable)
+    golden = load_module("swe_gym_kali_builder", ROOT / "infra/workstation/image/build.py")
+    golden.require_host_build_runtime()
+    from gpt_trace_transport.local_templates import compatibility, compatible_template_identity
+    installed = compatibility(BASE, ROOT)
+    # The fetch operation is identified by the dependency-pool contract. The
+    # template generation has a separate immutable golden/source identity.
+    # Both are recorded in the final manifest; neither may be confused with
+    # the other during resume.
+    from gpt_trace_transport.local_templates import pool_contract
+    if (not isinstance(pool_compatibility, dict) or
+            pool_compatibility.get("pool_schema") != pool_contract(ROOT)["pool_schema"]):
+        raise RuntimeError("preparation job lacks the verified dependency-pool contract")
+    job = {**job, "compatibility": installed, "pool_compatibility": pool_compatibility}
+    repository_from_url = load_module("swe_gym_pool_repository", ROOT / "scripts/superbench_pool.py").github_repository
+    tools = load_module("swe_gym_task_sources", GUEST.with_name("task_sources.py"))
+    target_root = TEMPLATES / "swe-gym-lite"
+    target_root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    from gpt_trace_transport.local_templates import safe
+    for path in (TEMPLATES, target_root): safe(path, directory=True)
+    cache_root = target_root / "build-cache"
+    cache_root.mkdir(mode=0o700, exist_ok=True)
+    if cache_root.is_symlink() or cache_root.stat().st_uid != 0 or cache_root.stat().st_mode & 0o077:
+        raise RuntimeError("untrusted full-mirror host cache")
+    with (target_root / "build.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # One deterministic resumable stage per *template identity*, not per
+        # checkout/build implementation.  The operation ID is the hash of the
+        # stable compatibility record, so code-only changes reuse this path.
+        identity = {"schema": 4, "compatibility": job["compatibility"],
+                    "pool_manifest_sha256": publication["manifest_sha256"], **payload_identity}
+        staged = target_root / (".build-resumable-v4-" + args.operation_id + "-" + identity["pool_inputs_sha256"])
+        # Keep absolute scratch backing paths valid: select a compatible stage
+        # in place rather than renaming it to the new publication's name.
+        migration = None
+        if not staged.exists() and not staged.is_symlink():
+            candidates = []
+            for candidate in _compatible_stage_candidates(target_root, staged, identity):
+                prior = json.loads(safe(candidate / "build-identity.json", immutable=True).read_bytes())
+                if (prior.get("pool_inputs_sha256") == identity["pool_inputs_sha256"]
+                        and not (candidate / "local-validation.json").exists()):
+                    candidates.append(candidate)
+            if candidates:
+                staged = max(candidates, key=_stage_score)
+            else:
+                migration = select_native_common_stage(
+                    _compatible_stage_candidates(target_root, staged, identity), identity, rows, apt_packages)
+                if migration is not None:
+                    staged, prior, previous_os = migration
+                    journal = {'schema': 1, 'from': prior['pool_inputs_sha256'],
+                               'to': identity['pool_inputs_sha256'], 'previous_apt_inputs_sha256': prior['apt_inputs_sha256'],
+                               'previous_os': previous_os}
+                    atomic_json(staged / '.checkpoints/common-native-migration.json', journal)
+                    atomic_json(staged / 'build-identity.json', identity)
+                    print('continuing uncommitted common across additive native APT round', flush=True)
+        if staged.exists() and (staged / "local-validation.json").exists():
+            prior = json.loads(safe(staged / "build-identity.json", immutable=True).read_bytes())
+            if prior.get("pool_manifest_sha256") != publication["manifest_sha256"]:
+                # A sealed generation is permanently bound to its publication.
+                # Do not rewrite its manifest to impersonate another pool.
+                staged = target_root / (staged.name + "-" + publication["manifest_sha256"])
+        if staged.exists():
+            from gpt_trace_transport.local_templates import safe
+            safe(staged, directory=True)
+            previous = staged / "build-identity.json"
+            prior_identity = json.loads(safe(previous, immutable=True).read_text())
+            if not _compatibility_matches(prior_identity.get("compatibility"), identity["compatibility"]):
+                raise RuntimeError("persistent template stage belongs to another template contract; "
+                                   "preserved; only make throw_volumes may remove it")
+            if prior_identity.get("pool_inputs_sha256") != identity["pool_inputs_sha256"]:
+                raise RuntimeError("existing template stage belongs to different verified build inputs; preserved")
+            sealed_stage = (staged / "local-validation.json").exists()
+            if prior_identity != identity and not sealed_stage:
+                atomic_json(previous, identity)
+            if sealed_stage:
+                if prior_identity.get("pool_manifest_sha256") != publication["manifest_sha256"]:
+                    raise RuntimeError("sealed template stage belongs to another publication")
+                # An interrupted seal/atomic rename is recoverable without any
+                # rebuild. Validate every immutable byte before publication.
+                from gpt_trace_transport.local_templates import (verify_manifest,
+                    verify_local_validation, activate)
+                manifest = verify_manifest(staged, job["compatibility"], source_root=ROOT)
+                verify_local_validation(staged, manifest, expected=job["compatibility"])
+                generation = manifest["generation"]
+                generations = target_root / "generations"
+                generations.mkdir(mode=0o755, exist_ok=True)
+                final = generations / generation
+                if final.exists():
+                    raise RuntimeError("sealed generation already exists; refusing replacement")
+                os.rename(staged, final)
+                from workstation_broker.preparation import record_built_generation
+                from workstation_broker.templates import TemplateRegistry
+                record_built_generation(args.operation_id, generation)
+                def factory(root, base):
+                    return TemplateRegistry(root, base, lambda p: json.loads(
+                        subprocess.check_output(["qemu-img", "info", "--output=json", str(p)], timeout=60)),
+                        source_root=ROOT)
+                activate(TEMPLATES, BASE, generation, factory, ROOT)
+                return final
+            print("resuming verified host preparation " + args.operation_id, flush=True)
+        else:
+            staged.mkdir(mode=0o755)
+            atomic_json(staged / "build-identity.json", identity)
+        checkpoints = staged / ".checkpoints"
+        checkpoints.mkdir(mode=0o700, exist_ok=True)
+        from gpt_trace_transport.local_templates import safe
+        safe(checkpoints, directory=True)
+        historical_stages = (_compatible_stage_candidates(target_root, staged, identity)
+                             + _sealed_generation_donors(target_root, identity))
+        migration_path = checkpoints / 'common-native-migration.json'
+        common_migration = None
+        if migration_path.exists() or migration_path.is_symlink():
+            record = json.loads(safe(migration_path, immutable=True).read_bytes())
+            if (set(record) != {'schema', 'from', 'to', 'previous_apt_inputs_sha256', 'previous_os'}
+                    or record.get('schema') != 1 or record.get('to') != identity['pool_inputs_sha256']
+                    or any(SHA.fullmatch(str(record.get(key))) is None for key in ('from', 'previous_apt_inputs_sha256'))):
+                raise RuntimeError('invalid common native migration journal')
+            common_migration = record
+        if job["compatibility"].get("task_runtime_schema") != TASK_RUNTIME_SCHEMA:
+            raise RuntimeError("task runtime schema differs between preparation contract and builder")
+        scratch_root = target_root / ".scratch"
+        scratch_root.mkdir(mode=0o700, exist_ok=True)
+        safe(scratch_root, directory=True)
+
+        def read_checkpoint(name):
+            path = checkpoints / name
+            return json.loads(safe(path, immutable=True).read_text()) if path.exists() else None
+
+        def write_checkpoint(name, data):
+            atomic_json(checkpoints / name, data)
+
+        log = staged / "host-build.log"
+        margin = args.free_space_gib * 1024**3
+        free_space(staged, margin)
+
+        def cmd(*argv, **kw):
+            command(*argv, log=log, monitor=staged, margin=margin, **kw)
+
+        def guest_json(image, path):
+            return json.loads(capture("virt-cat", "-a", str(image), path))
+
+        def guest_json_optional(image, path):
+            result = subprocess.run(["virt-cat", "-a", str(image), path], capture_output=True,
+                                    timeout=180, check=False)
+            if result.returncode != 0:
+                return None
+            try:
+                return json.loads(result.stdout)
+            except (ValueError, UnicodeError):
+                return None
+
+        def generic_guest_complete(image):
+            proof = subprocess.run(["virt-cat", "-a", str(image), "/etc/gpt-trace-image-build-complete"],
+                                   capture_output=True, timeout=180, check=False)
+            return proof.returncode == 0 and proof.stdout.strip() == b"ok"
+
+        def completion_matches(image, path, expected):
+            # The generic marker is inherited by every QCOW2 overlay, so it is
+            # never sufficient on its own.  A stage-specific proof must also be
+            # present and exactly match this build step.
+            return generic_guest_complete(image) and guest_json_optional(image, path) == expected
+
+        def overlay(image, backing):
+            relative = os.path.relpath(backing, image.parent) if backing != BASE else str(BASE)
+            cmd("qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", relative, image.name,
+                str(args.virtual_gib) + "G", cwd=image.parent)
+
+        def reset_scratch_overlay(image, backing):
+            """Allocate a brand-new overlay; NEVER rewrite an existing QCOW2.
+        
+            Existing images may hold the only reusable copy of an expensive setup.
+            A failed metadata/recovery check does not authorize truncating them.
+            """
+            if image.is_symlink() or (image.exists() and not image.is_file()):
+                raise RuntimeError("unsafe scratch QCOW2 volume: " + str(image))
+            image.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            candidate = image
+            retry = 0
+            while candidate.exists() or candidate.is_symlink():
+                retry += 1
+                candidate = image.with_name(image.stem + ".retry-" + str(retry) + image.suffix)
+                if retry > 1000:
+                    raise RuntimeError("too many preserved task scratch attempts: " + str(image))
+            if retry:
+                print("preserving unrecognized task QCOW2; allocating a NEW scratch: "
+                      + str(candidate), flush=True)
+            overlay(candidate, backing)
+            return candidate
+
+        def runtime_upload_arguments():
+            return [
+                "--upload", str(GUEST) + ":/opt/swe-gym-lite/runtime.py",
+                "--upload", str(GUEST.with_name("task_sources.py")) + ":/opt/swe-gym-lite/task_sources.py",
+                "--upload", str(GUEST.with_name("os_packages.py")) + ":/opt/swe-gym-lite/os_packages.py",
+                "--upload", str(GUEST.with_name("target_environment.py")) + ":/opt/swe-gym-lite/target_environment.py",
+            ]
+
+        template_bundle_uploads = None
+
+        def provision(image, boot, payload=None, *, network, completion=None,
+                      cache_disk=None, trim=True, serial_log=None, refresh_runtime=False, extra_uploads=()):
+            nonlocal template_bundle_uploads
+            if template_bundle_uploads is None:
+                template_bundle_uploads = template_bundle_upload_arguments(
+                    scratch_root, guest_json(BASE, "/opt/gpt-trace/bundle/guest-contract.json"),
+                    golden.guest_contract())
+            boot_file = staged / "firstboot.sh"
+            token = hashlib.sha256((publication["manifest_sha256"] + uuid.uuid4().hex).encode()).hexdigest()
+            boot = ("export GPT_TRACE_NATIVE_ROUND=" + shlex.quote(token) + "\n"
+                    "rm -f /opt/swe-gym-lite/native-requirements.json\n" + boot)
+            boot_file.write_text(firstboot(boot, trim=trim, shared_warm_cache=cache_disk is not None, memory_probe=True))
+            argv = ["virt-customize", "--no-network", "-a", str(image)]
+            if payload is not None:
+                _inject_payload(image, payload, scratch_root, cmd)
+            if refresh_runtime:
+                argv += runtime_upload_arguments()
+            cmd(*argv, *extra_uploads, *template_bundle_uploads, *template_golden_isolation_arguments(),
+                "--firstboot", str(boot_file))
+            memory_mb, vcpus = guest_resources()
+            print(f"Execution host preparation VM: RAM={memory_mb} MiB, vCPUs={vcpus}, image={image.name}", flush=True)
+            argv = [qemu_system_binary(), "-machine", "accel=kvm", "-cpu", "host",
+                    "-m", str(memory_mb), "-smp", str(vcpus),
+                    "-device", "virtio-balloon-pci,free-page-reporting=on",
+                    "-drive", f"file={image},format=qcow2,if=virtio,cache=none,discard=unmap"]
+            if cache_disk is not None:
+                argv += ["-drive", f"file={cache_disk},format=qcow2,if=virtio,cache=none,discard=unmap"]
+            argv += ["-netdev", "user,id=net0,ipv6=off", "-device", "virtio-net-pci,netdev=net0"] if network else ["-nic", "none"]
+            if serial_log is None:
+                serial_log = image.with_name(image.name + ".serial.log")
+            serial_log.parent.mkdir(parents=True, exist_ok=True)
+            serial_log.unlink(missing_ok=True)
+            print("live guest phase log: " + str(serial_log), flush=True)
+            watch = golden._GuestProvisionWatch(_versioned_host_subprocess_timeout(),
+                prefix=b"GPTTRACE_TEMPLATE ", description="template guest", allow_pause=True)
+            def check_native_request():
+                request = guest_json_optional(image, "/opt/swe-gym-lite/native-requirements.json")
+                if request is None:
+                    return
+                if (not isinstance(request, dict) or set(request) != {"schema", "round", "requirements"}
+                        or request["schema"] != 1):
+                    raise RuntimeError("invalid target native requirement report")
+                if request["round"] != token:
+                    return
+                raise NativeResolutionRequired(request["requirements"])
+            try:
+                with tempfile.TemporaryDirectory(prefix='gpttrace-memory-', dir='/run') as telemetry:
+                    cmd(*argv, *memory_probe_arguments(Path(telemetry) / 'guest.sock', controller=True),
+                        "-device", "virtio-rng-pci", "-display", "none", "-serial", "file:" + str(serial_log),
+                        "-monitor", "none", "-no-reboot", tail_file=serial_log, watch=watch)
+            except (RuntimeError, TimeoutError, ValueError) as exc:
+                check_native_request()
+                raise RuntimeError(str(exc) + "\nfirstboot diagnostics:\n" + guest_failure_diagnostics(image)) from exc
+            if not generic_guest_complete(image):
+                check_native_request()
+                raise RuntimeError("guest build completion proof is missing; "
+                                   "firstboot diagnostics:\n" + guest_failure_diagnostics(image))
+            if completion is not None:
+                path, expected = completion
+                if guest_json_optional(image, path) != expected:
+                    raise RuntimeError("guest stage-specific completion proof is missing or differs: " + path)
+
+        def refresh_overlay_runtime(image):
+            original_mode = stat.S_IMODE(image.stat().st_mode)
+            image.chmod(0o600)
+            try:
+                cmd("virt-customize", "--no-network", "-a", str(image),
+                    *runtime_upload_arguments(), *template_golden_isolation_arguments())
+            finally:
+                image.chmod(original_mode)
+
+        def historical_files(relative):
+            for old in historical_stages:
+                source = old / relative
+                if not source.exists():
+                    continue
+                try:
+                    yield safe(source, immutable=True)
+                except (OSError, ValueError):
+                    continue
+
+        def mirror_for(url, name):
+            """Reuse the verified host Git pool: no external Git operations here."""
+            canonical = repository_from_url(url)
+            source_name = canonical.replace('/', '_') + '.git'
+            source = dependency_pool / 'git' / source_name
+            if not source.is_dir():
+                source = dependency_pool / 'git-extra' / source_name
+            if source.is_symlink() or not source.is_dir():
+                raise RuntimeError('host Git acquisition omitted '+canonical)
+            path = cache_root / name
+            if path.is_symlink() or (path.exists() and path.stat().st_uid != 0):
+                raise RuntimeError('untrusted host mirror')
+            if not path.exists():
+                copy_git_mirror(source, path)
+            else:
+                # Pull only from the immutable local pool, never from origin.
+                refs = capture("git", "--git-dir", str(source), "for-each-ref", "--format=%(refname)").decode().splitlines()
+                if not refs or any(not ref.startswith("refs/") for ref in refs):
+                    raise RuntimeError("immutable Git mirror has invalid local refs")
+                policy = tomllib.loads((ROOT / "config/preparation.toml").read_text())["acquisition"]
+                batch = policy["git_fetch_batch_size"]
+                if type(batch) is not int or batch < 1:
+                    raise RuntimeError("invalid Git ref import batch size")
+                for offset in range(0, len(refs), batch):
+                    mappings = ["+" + ref + ":refs/remotes/pool/" + ref.removeprefix("refs/")
+                                for ref in refs[offset:offset + batch]]
+                    cmd("git", "--git-dir", str(path), "fetch", "--atomic", "--no-tags",
+                        "--no-write-fetch-head", str(source), *mappings)
+            return path
+
+        def submodule_mirror(url, commit):
+            return local_submodule_mirror(url, commit, dependency_pool, cache_root,
+                                          repository_from_url=repository_from_url, command=cmd)
+
+        def task_boot(item, artifact, *, mode, cache=None):
+            # Only this item/source/cache ever enters this scratch disk.
+            lines = [
+                "import runpy,json",
+                "module=runpy.run_path('/opt/swe-gym-lite/runtime.py')",
+                "item=json.load(open('/opt/swe-gym-task/item.json'))",
+                "artifact=" + repr({**artifact, "path": "/opt/swe-gym-task/source.tar.gz"}),
+            ]
+            if mode in {"warm", "warm-recover"}:
+                completion = {"schema": TASK_RUNTIME_SCHEMA, "kind": "task-warm",
+                              "logical_task_id": item["instance_id"], "cache_format": 2}
+                if mode == "warm":
+                    lines += [
+                        "module['warm_task'](item,artifact,common_identity=" + repr({
+                            "golden_sha256": job["compatibility"]["golden_sha256"],
+                            "pool_inputs_sha256": identity["pool_inputs_sha256"],
+                            "runtime_sha256": digest(GUEST),
+                        }) + ")",
+                        "proof=module['export_setup_cache'](item,'/opt/swe-gym-task/setup-cache.tar.gz')",
+                        "json.dump(proof,open('/opt/swe-gym-task/cache-proof.json','w'),sort_keys=True)",
+                        "json.dump(" + repr(completion) + ",open('" + TASK_COMPLETION + "','w'),sort_keys=True)",
+                    ]
+                else:
+                    lines += [
+                        "reusable=module['warm_task_ready'](item)",
+                        "json.dump({'reusable':bool(reusable)},open('/opt/swe-gym-task/recovery.json','w'),sort_keys=True)",
+                        "if reusable:",
+                        "    proof=module['export_setup_cache'](item,'/opt/swe-gym-task/setup-cache.tar.gz')",
+                        "    json.dump(proof,open('/opt/swe-gym-task/cache-proof.json','w'),sort_keys=True)",
+                        "    json.dump(" + repr(completion) + ",open('" + TASK_COMPLETION + "','w'),sort_keys=True)",
+                    ]
+            else:
+                raise ValueError("unknown task boot mode: " + str(mode))
+            body = "\n".join(lines) + "\n"
+            wrapped = "/usr/bin/python3 - <<'PY_GUEST'\ntry:\n"
+            wrapped += "".join("    " + line + "\n" for line in body.splitlines())
+            wrapped += ("except BaseException as exc:\n"
+                        "    detail = getattr(exc, 'stderr', None)\n"
+                        "    if isinstance(detail, bytes): detail = detail.decode(errors='replace')\n"
+                        "    message = type(exc).__name__ + ': ' + str(exc)[:1000]\n"
+                        "    if detail: message += '\\n' + str(detail)[-2000:]\n"
+                        "    raise RuntimeError(message) from None\nPY_GUEST\n")
+            return wrapped, completion
+
+
+        try:
+            inputs_root = staged / "build-inputs"
+            inputs_root.mkdir(exist_ok=True)
+            # execution host has no control-plane deployment,
+            # credentials, Compose services or persistent campaign volumes.
+            # Build only a source-fetch image and bind its private build cache.
+            image = "gpt-trace-lite-local-source:" + digest(PINS)[:32]
+            if not (inputs_root / "inputs.json").is_file():
+                from workstation_broker.fetch_egress import source_network, source_builder
+                build_steps = load_module("swegym_host_build_steps", ROOT / "scripts/distributed.py")
+                report("Image de collecte des sources")
+                dns = build_steps.configure_fetch_builder_dns()
+                build_steps._run_buildkit(
+                    ["docker", "buildx", "build", "--builder", source_builder(), "--progress", "rawjson", "--load",
+                     "--label", "io.gpttrace.local-preparation=source-fetch", "-t", image,
+                     "-f", "apps/runner/Dockerfile", "."],
+                    monitor=lambda: free_space(staged, margin),
+                    progress=lambda done, total, detail: report(
+                        "Image de collecte des sources", done, total, "étapes", detail))
+                source_cache = cache_root / "dataset"
+                source_cache.mkdir(mode=0o700, exist_ok=True)
+                report("Collecte des métadonnées sources")
+                cmd("docker", "run", "--rm", *source_container_arguments(job), "--network", source_network(),
+                    *(flag for address in dns for flag in ("--dns", address)),
+                    "--pull", "never", "--cap-drop", "ALL",
+                    "--security-opt", "no-new-privileges:true", "--entrypoint", "python",
+                    "--mount", "type=bind,source=" + str(inputs_root) + ",target=/build-inputs",
+                    "--mount", "type=bind,source=" + str(source_cache) + ",target=/source-cache",
+                    image, "-m", "gpt_trace_runner.superbench.adapters.swe_gym.source",
+                    "--export", "/build-inputs", "--source-root", "/source-cache", cwd=ROOT)
+            inputs = json.loads((inputs_root / "inputs.json").read_text())
+            pins = json.loads(PINS.read_text())
+            if inputs["pins"] != pins or pins["recipe_version"] != 2 or pins["schema_version"] != 2:
+                raise RuntimeError("host/fetch container recipe differs; rebuild the runner image")
+            repos_set = sorted({item["repo"] for item in inputs["tasks"].values()})
+            for repo_index, repo in enumerate(repos_set):
+                report("Import des dépôts", repo_index, len(repos_set), "dépôts", repo)
+                mirror = cache_root / (repo.replace("/", "_") + ".git")
+                bases = [row["base_commit"] for row in inputs["tasks"].values() if row["repo"] == repo]
+                if mirror.is_dir() and not mirror.is_symlink() and mirror.stat().st_uid == 0 and all(
+                        subprocess.run(["git", "--git-dir", str(mirror), "cat-file", "-e", sha + "^{commit}"],
+                            capture_output=True, timeout=60).returncode == 0 for sha in bases):
+                    continue
+                mirror_for("https://github.com/" + repo + ".git", repo.replace("/", "_") + ".git")
+            report("Import des dépôts", len(repos_set), len(repos_set), "dépôts")
+            verify_sources(inputs, cache_root)
+            source_folder, cache_folder, wheel_cas, audit = (staged / "sources", staged / "setup-caches",
+                                                               staged / "wheel-cas", staged / "audit")
+            for folder in (source_folder, cache_folder, wheel_cas, audit): folder.mkdir(exist_ok=True)
+            shared_wheel_pool = cache_root / "wheels"
+            shared_wheel_pool.mkdir(mode=0o700, exist_ok=True)
+            safe(shared_wheel_pool, directory=True)
+            artifacts, mapping = {}, {}
+
+            def checked_wheel_files(value):
+                if not isinstance(value, dict) or len(value) > 4096:
+                    raise RuntimeError("invalid task wheel manifest")
+                checked = {}
+                for name, record in sorted(value.items()):
+                    if (not isinstance(name, str) or not name or name in {".", ".."} or
+                            name != Path(name).name or "/" in name or "\\" in name or "\x00" in name):
+                        raise RuntimeError("invalid task wheel filename")
+                    if (not isinstance(record, dict) or set(record) != {"sha256", "size"} or
+                            re.fullmatch(r"[0-9a-f]{64}", str(record.get("sha256"))) is None or
+                            type(record.get("size")) is not int or not 0 <= record["size"] <= 2**43):
+                        raise RuntimeError("invalid task wheel integrity record")
+                    checked[name] = {"sha256": record["sha256"], "size": record["size"]}
+                return checked
+
+            def verify_wheel_object(path, sha, size):
+                return (path.is_file() and not path.is_symlink() and path.stat().st_size == size and
+                        digest(path) == sha)
+
+            def import_wheel_cas(image, logical, proof):
+                if proof.get("cache_format") != 2:
+                    raise RuntimeError("warm task did not produce content-addressed setup cache")
+                wheels = checked_wheel_files(proof.get("wheel_files"))
+                unique = {}
+                for record in wheels.values():
+                    previous = unique.setdefault(record["sha256"], record["size"])
+                    if previous != record["size"]:
+                        raise RuntimeError("wheel SHA-256 size collision")
+                for sha, size in unique.items():
+                    current, persistent = wheel_cas / sha, shared_wheel_pool / sha
+                    if current.exists() and not verify_wheel_object(current, sha, size):
+                        raise RuntimeError("current wheel object changed; preserved")
+                    if persistent.exists():
+                        if not verify_wheel_object(persistent, sha, size):
+                            raise RuntimeError("persistent wheel pool object changed; preserved")
+                        if not current.exists():
+                            os.link(persistent, current)
+                missing = {sha: size for sha, size in unique.items()
+                           if not verify_wheel_object(wheel_cas / sha, sha, size)}
+                if not missing:
+                    return wheels
+                with tempfile.TemporaryDirectory(dir=cache_folder, prefix=".wheel-export-") as temporary:
+                    cmd("virt-copy-out", "-a", str(image),
+                        "/opt/swe-gym-lite/wheelhouse/" + logical, temporary)
+                    exported = Path(temporary) / logical
+                    if exported.is_symlink() or not exported.is_dir():
+                        raise RuntimeError("task wheel export is missing")
+                    actual = {path.name for path in exported.iterdir()}
+                    if actual != set(wheels):
+                        raise RuntimeError("task wheel export population differs from proof")
+                    for filename, record in wheels.items():
+                        source = exported / filename
+                        sha, size = record["sha256"], record["size"]
+                        if not verify_wheel_object(source, sha, size):
+                            raise RuntimeError("task wheel changed during export")
+                        target = wheel_cas / sha
+                        if target.exists():
+                            if not verify_wheel_object(target, sha, size):
+                                raise RuntimeError("persisted wheel CAS object changed")
+                            continue
+                        source.chmod(0o444)
+                        persistent = shared_wheel_pool / sha
+                        if persistent.exists():
+                            if not verify_wheel_object(persistent, sha, size):
+                                raise RuntimeError("persistent wheel pool conflict; preserved")
+                        else:
+                            os.link(source, persistent)
+                        os.link(persistent, target)
+                        with target.open("rb") as stream:
+                            os.fsync(stream.fileno())
+                    fd = os.open(wheel_cas, os.O_DIRECTORY)
+                    try: os.fsync(fd)
+                    finally: os.close(fd)
+                return wheels
+
+            for task_index, (logical, item) in enumerate(sorted(inputs["tasks"].items(), key=lambda row: (row[1]["repo"], row[1]["env_hash"], row[0]))):
+                report("Archives des tâches", task_index, len(inputs["tasks"]), "tâches", logical)
+                free_space(staged, margin)
+                key = tools.artifact_id("task_source", logical)
+                output = source_folder / (key + ".tar.gz")
+                record = read_checkpoint("source-" + key + ".json")
+                if record is not None:
+                    tools.validate_artifact(item, output, record)
+                    print("reused verified source: " + logical, flush=True)
+                else:
+                    if not output.exists():
+                        relative_source = Path("sources") / (key + ".tar.gz")
+                        for donor in historical_files(relative_source):
+                            os.link(donor, output)
+                            try:
+                                with tempfile.TemporaryDirectory(dir=output.parent, prefix=".recover-source-") as temporary:
+                                    checkout = Path(temporary) / "checkout"
+                                    integrity = {"sha256": digest(output), "size": output.stat().st_size}
+                                    tools.extract(output, checkout, **integrity)
+                                    proof = tools.validate_checkout(checkout, item["base_commit"])
+                                record = {**integrity, "kind": "task_source", "logical_task_id": item["instance_id"],
+                                    "allowed_template_id": item["template_id"],
+                                    "source_identity": {name: item[name] for name in ("instance_id", "repo", "base_commit")},
+                                    "validation": proof}
+                                tools.validate_artifact(item, output, record)
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                                output.unlink(missing_ok=True)
+                                record = None
+                                continue
+                            output.chmod(0o444)
+                            write_checkpoint("source-" + key + ".json", record)
+                            print("reused compatible historical source: " + logical, flush=True)
+                            break
+                    if record is None and output.exists():
+                        if output.is_symlink() or not output.is_file():
+                            raise RuntimeError("unsafe orphan task source archive; preserved")
+                        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".recover-source-") as temporary:
+                            checkout = Path(temporary) / "checkout"
+                            integrity = {"sha256": digest(output), "size": output.stat().st_size}
+                            tools.extract(output, checkout, **integrity)
+                            proof = tools.validate_checkout(checkout, item["base_commit"])
+                        record = {**integrity, "kind": "task_source", "logical_task_id": item["instance_id"],
+                            "allowed_template_id": item["template_id"],
+                            "source_identity": {name: item[name] for name in ("instance_id", "repo", "base_commit")},
+                            "validation": proof}
+                        tools.validate_artifact(item, output, record)
+                        output.chmod(0o444)
+                        write_checkpoint("source-" + key + ".json", record)
+                        print("recovered orphan verified source: " + logical, flush=True)
+                    if record is None:
+                        try:
+                            record = tools.build_artifact(item, cache_root / (item["repo"].replace("/", "_") + ".git"), output,
+                                                          submodule_mirror=submodule_mirror)
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                            raise RuntimeError("task source " + logical + ": " + str(exc)) from exc
+                        output.chmod(0o444)
+                        tools.validate_artifact(item, output, record)
+                        write_checkpoint("source-" + key + ".json", record)
+                artifacts[key] = {**record, "path": output.relative_to(staged).as_posix()}
+                mapping[logical] = {"template_id": item["template_id"], "task_source": key,
+                                    "setup_cache": tools.artifact_id("setup_cache", logical)}
+
+            report("Archives des tâches", len(inputs["tasks"]), len(inputs["tasks"]), "tâches")
+            report("Préparation des paquets système")
+            # Golden provenance exposes kali-last-snapshot, a mutable alias,
+            # not an immutable snapshot ID. Resolve in one persistent resumable
+            # resolver volume; never recreate it merely because a host copy-out
+            # was interrupted.
+            closure_sha = identity["apt_inputs_sha256"]
+            status_sha = rows["golden_dpkg_status_sha256"]
+            if SHA.fullmatch(status_sha) is None:
+                raise RuntimeError("invalid golden dpkg status identity in APT closure")
+            validation_sha = identity["apt_validation_sha256"]
+            resolver = cache_root / ("os-resolver-" + validation_sha + ".qcow2")
+            os_parent = staged / "os"
+            os_folder = os_parent / "swe-gym-os"
+            resolver_completion = {"schema": 3, "kind": "os-resolver",
+                "source_fingerprint": inputs["source_fingerprint"], "apt_validation_sha256": validation_sha}
+            prior_os = (json.loads(safe(os_folder / "manifest.json").read_text())
+                        if (os_folder / "manifest.json").is_file() else None)
+            if prior_os is not None and prior_os.get('artifacts') != {name: record for name, (_, record) in apt_packages.items()}:
+                if common_migration is None or prior_os != common_migration['previous_os']:
+                    raise RuntimeError('persistent stage OS archive identities differ; preserved')
+            if prior_os is not None and os_validation_matches(prior_os, rows, apt_packages):
+                os_manifest = prior_os
+                bind_os_archives(os_folder, os_manifest, rows, apt_packages)
+                print("reused verified OS package closure", flush=True)
+            else:
+                _purge_apt_partial(staged)
+                # Failed dpkg transactions are not resumable by deleting their
+                # logs: a modified package database is no longer the golden.
+                candidates = [resolver, *sorted(cache_root.glob(resolver.stem + ".retry-*" + resolver.suffix))]
+                resolver_ready = False
+                pristine = None
+                for candidate in candidates:
+                    if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+                        raise RuntimeError("unsafe persistent OS resolver volume; preserved")
+                    if not candidate.exists():
+                        continue
+                    if completion_matches(candidate, RESOLVER_COMPLETION, resolver_completion):
+                        resolver, resolver_ready = candidate, True
+                        break
+                    if hashlib.sha256(capture("virt-cat", "-a", str(candidate), "/var/lib/dpkg/status")).hexdigest() == status_sha:
+                        pristine = candidate
+                if not resolver_ready:
+                    resolver = pristine if pristine is not None else reset_scratch_overlay(resolver, BASE)
+                if not resolver_ready:
+                    # resolve() is intentionally not idempotent.  Keep the QCOW2
+                    # volume itself and clear only its incomplete guest scratch.
+                    cmd("virt-customize", "--no-network", "-a", str(resolver),
+                        "--run-command", "rm -rf /opt/swe-gym-os /opt/swe-gym-os-helper " + RESOLVER_COMPLETION)
+                    os_payload = staged / "swe-gym-os-helper"
+                    if os_payload.exists():
+                        shutil.rmtree(os_payload)
+                    os_payload.mkdir()
+                    shutil.copyfile(GUEST.with_name("os_packages.py"), os_payload / "os_packages.py")
+                    artifact_root = os_payload / "artifacts"
+                    artifact_root.mkdir()
+                    for name, (archive, _) in sorted(apt_packages.items()):
+                        os.link(archive, artifact_root / name)
+                    packages = {name: record for name, (_, record) in apt_packages.items()}
+                    (artifact_root / "acquired.json").write_text(json.dumps({
+                        "requested":rows["requested"], "artifacts":packages,
+                        "native_headers":rows.get("native_discovery", {}).get("providers", {})},sort_keys=True))
+                    resolver_boot = "/usr/bin/python3 - <<'PY_GUEST'\nimport runpy,json\n"
+                    resolver_boot += "module=runpy.run_path('/opt/swe-gym-os-helper/os_packages.py')\n"
+                    resolver_boot += "module['resolve_from_pool']('/opt/swe-gym-os','/opt/swe-gym-os-helper/artifacts')\n"
+                    resolver_boot += "module['require_build_tools']('/opt/swe-gym-lite')\n"
+                    resolver_boot += "json.dump(" + repr(resolver_completion) + ",open('" + RESOLVER_COMPLETION + "','w'),sort_keys=True)\nPY_GUEST\n"
+                    provision(resolver, resolver_boot, os_payload, network=False,
+                        completion=(RESOLVER_COMPLETION, resolver_completion))
+                    shutil.rmtree(os_payload)
+                else:
+                    print("reused verified persistent OS resolver volume", flush=True)
+                os_manifest = guest_json(resolver, "/opt/swe-gym-os/manifest.json")
+                if not os_validation_matches(os_manifest, rows, apt_packages):
+                    raise RuntimeError('resolver manifest differs from current signed provider evidence')
+                if prior_os is not None and os_replay_identity(prior_os) != os_replay_identity(os_manifest):
+                    native_tools = load_module('swegym_os_additive_contract', GUEST.with_name('os_packages.py'))
+                    if (common_migration is None or prior_os != common_migration['previous_os']
+                            or native_tools.additive_os_delta(prior_os, os_manifest) is None):
+                        raise RuntimeError('identical OS inputs produced different installed inventories; preserved')
+                os_parent.mkdir(exist_ok=True)
+                os_folder.mkdir(exist_ok=True)
+                bind_os_archives(os_folder, os_manifest, rows, apt_packages)
+                atomic_json(os_folder / "manifest.json", os_manifest)
+
+            # The OS closure is checked; APT's _apt-owned partial download
+            # directory is neither a dependency nor a reusable checkpoint.
+            _purge_apt_partial(staged)
+            report("Construction du template commun")
+            def archive_inputs():
+                lock_source = GUEST.with_name("conda-lock.json")
+                lock_bytes = lock_source.read_bytes()
+                if (lock_source.is_symlink() or hashlib.sha256(lock_bytes).hexdigest() !=
+                        pool_record["conda_lock_sha256"]):
+                    raise RuntimeError("pinned Conda lock differs from verified dependency pool")
+                lock_payload = json.loads(lock_bytes)
+                for sha in lock_payload["artifacts"]:
+                    archives.archive(sha)
+                bootstrap = pool_record["provenance"]["bootstrap"]["miniconda-installer"]
+                if MINICONDA_SHA256 not in bootstrap:
+                    raise RuntimeError("Miniconda bootstrap absent from dependency pool")
+                archives.archive(MINICONDA_SHA256)
+                filenames = {}
+                for relative in sorted(archives.files):
+                    if Path(relative).parent != Path("metadata") or not Path(relative).match("pip-plan-*.json"):
+                        continue
+                    plan = archives.metadata(relative)
+                    if plan.get("optional_failed"):
+                        continue
+                    for row in plan["packages"]:
+                        name, sha = row["filename"], row["sha256"]
+                        if not isinstance(name, str) or not name or name != Path(name).name:
+                            raise RuntimeError("invalid resolved Python artifact filename")
+                        if filenames.setdefault(name, sha) != sha:
+                            raise RuntimeError("different Python artifacts share one immutable filename: " + name)
+                        archives.archive(sha)
+                npm_shas = {sha for category, groups in pool_record["provenance"].items()
+                            if category.startswith("npm") for hashes in groups.values() for sha in hashes}
+                npm_urls = [{"url": url, "sha256": sha} for url, sha in sorted(pool_record["url_index"].items())
+                            if sha in npm_shas and urlparse(url).scheme == "https"]
+                if npm_shas != {row["sha256"] for row in npm_urls}:
+                    raise RuntimeError("npm dependency has no recorded download URL")
+                for sha in npm_shas:
+                    archives.archive(sha)
+                provenance = common_archive_provenance(lock_payload, filenames, npm_urls,
+                                                       archives.sizes, MINICONDA_SHA256)
+                return lock_source, lock_payload, filenames, npm_urls, provenance
+
+            archive_data = None
+            common = staged / "common.qcow2"
+            # Bind the import before copying. Never edit an old completed common:
+            # repository images and task scratch overlays may still depend on it.
+            donor_record = read_checkpoint('common-completed-donor.json')
+            if not common.exists() and not common.is_symlink():
+                candidates = historical_stages
+                if donor_record is not None:
+                    relative = Path(donor_record['folder'])
+                    if relative.is_absolute() or '..' in relative.parts:
+                        raise RuntimeError('unsafe completed common donor journal')
+                    candidates = [target_root / relative]
+                donor = None
+                if candidates:
+                    archive_data = archive_inputs()
+                    donor = _completed_common_candidate(candidates, identity, os_manifest,
+                        archive_provenance=archive_data[-1], completion_matches=completion_matches, guest_json=guest_json,
+                        image_info=lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))))
+                if donor is None and donor_record is not None:
+                    raise RuntimeError('recorded completed common donor is no longer compatible; preserved')
+                if donor is not None:
+                    same, folder, prior, previous_os, expected_sha = donor
+                    record = {'schema': 1, 'folder': folder.relative_to(target_root).as_posix(),
+                              'prior': prior, 'previous_os': previous_os, 'sha256': expected_sha}
+                    if donor_record is not None and donor_record != record:
+                        raise RuntimeError('completed common donor changed during import; preserved')
+                    if donor_record is None:
+                        write_checkpoint('common-completed-donor.json', record)
+                    donor_record = record
+                    _copy_completed_common(folder / 'common.qcow2', common, expected_sha, margin=margin)
+                    print('imported verified completed common: ' + str(folder), flush=True)
+            if donor_record is not None:
+                prior, previous_os = donor_record['prior'], donor_record['previous_os']
+                cmd('qemu-img', 'check', str(common))
+                if prior['pool_inputs_sha256'] != identity['pool_inputs_sha256']:
+                    journal = {'schema': 1, 'from': prior['pool_inputs_sha256'],
+                               'to': identity['pool_inputs_sha256'], 'previous_apt_inputs_sha256': prior['apt_inputs_sha256'],
+                               'previous_os': previous_os}
+                    if common_migration is not None and common_migration != journal:
+                        raise RuntimeError('completed common import conflicts with native migration journal')
+                    if common_migration is None:
+                        write_checkpoint('common-native-migration.json', journal)
+                        common_migration = journal
+                # The copied volume and, when required, the migration journal
+                # are now durable. The import receipt must not follow a later
+                # in-place migration to a different pool identity.
+                (checkpoints / 'common-completed-donor.json').unlink()
+                from gpt_trace_transport.local_templates import sync_directory
+                sync_directory(checkpoints)
+            initial_common = not common.exists()
+            if not initial_common or common.is_symlink():
+                safe(common)
+            common_completion = {"schema": 3, "kind": "common",
+                "template_abi": job["compatibility"]["template_abi"],
+                "source_fingerprint": inputs["source_fingerprint"],
+                "pool_inputs_sha256": identity["pool_inputs_sha256"]}
+            common_ready = not initial_common and completion_matches(common, COMMON_COMPLETION, common_completion)
+            if common_ready and guest_json(common, '/opt/swe-gym-lite/os-manifest.json') != os_manifest:
+                # Provider evidence may change without changing any archive.
+                # Revalidate it in the target rather than accepting stale proof.
+                if os_replay_identity(guest_json(common, '/opt/swe-gym-lite/os-manifest.json')) != os_replay_identity(os_manifest):
+                    raise RuntimeError('completed common has another installed OS identity')
+                common_ready = False
+            input_completion = {**common_completion, "kind": "common-inputs",
+                "apt_inputs_sha256": closure_sha}
+            marker_line = "json.dump(" + repr(common_completion) + ",open('" + COMMON_COMPLETION + "','w'),sort_keys=True)\n"
+            payload = staged / "swe-gym-build"
+            _discard(payload)
+
+            def make_payload(mode, lock_source, lock_payload, filenames, npm_urls, provenance):
+                payload.mkdir()
+                if mode == "bootstrap":
+                    for name in ("runtime.py", "task_sources.py", "os_packages.py", "target_environment.py"):
+                        shutil.copyfile(GUEST if name == "runtime.py" else GUEST.with_name(name), payload / name)
+                    atomic_json(payload / "environments.json", {"environments": inputs["environments"]})
+                    shutil.copyfile(lock_source, payload / "conda-lock.json")
+                    conda_root = payload / "conda-artifacts"
+                    conda_root.mkdir()
+                    for sha, artifact in sorted(lock_payload["artifacts"].items()):
+                        filename = Path(str(artifact["url"])).name
+                        if not filename or filename in {".", ".."}:
+                            raise RuntimeError("invalid locked Conda archive filename")
+                        target = conda_root / sha / filename
+                        target.parent.mkdir(parents=True)
+                        os.link(archives.archive(sha), target)
+                    os_payload = payload / "os-artifacts"
+                    os_payload.mkdir()
+                    os.link(os_folder / "manifest.json", os_payload / "manifest.json")
+                    for name, (source, _) in sorted(apt_packages.items()):
+                        os.link(source, os_payload / name)
+                    os.link(archives.archive(MINICONDA_SHA256), payload / "miniconda.sh")
+                package_root = payload / "pip-artifacts"
+                package_root.mkdir()
+                for name, sha in sorted(filenames.items()):
+                    os.link(archives.archive(sha), package_root / name)
+                npm_root = payload / "npm-artifacts"
+                npm_root.mkdir()
+                for sha in sorted({row["sha256"] for row in npm_urls}):
+                    os.link(archives.archive(sha), npm_root / sha)
+                atomic_json(payload / "npm-pool.json", npm_urls)
+                atomic_json(payload / "environment-cache-provenance.json", provenance)
+
+            def common_marker(checkpoint):
+                return ("template_step common-input-sync sync\n"
+                        "/usr/bin/python3 - <<'PY_INPUTS'\nimport runpy\n"
+                        "runpy.run_path('/opt/swe-gym-lite/runtime.py')['commit_common_inputs'](" + repr(checkpoint) + ")\n"
+                        "PY_INPUTS\n")
+
+            input_marker = common_marker(input_completion)
+            bootstrap_marker = common_marker({**input_completion, "kind": "common-bootstrap"})
+            npm_boot = r'''
+/usr/bin/python3 - <<'PY_NPM'
+import runpy
+runpy.run_path('/opt/swe-gym-lite/runtime.py')['seed_pool_npm'](cleanup=False)
+PY_NPM
+''' + input_marker
+            common_tail = r'''
+template_step remove-build-payload rm -rf /opt/swe-gym-build /opt/swe-gym-lite/npm-artifacts
+/usr/bin/python3 - <<'PY_GUEST'
+import runpy,json
+module=runpy.run_path('/opt/swe-gym-lite/runtime.py')
+module['build_common'](json.load(open('/opt/swe-gym-lite/build-environments.json')))
+json.dump(module['validate_isolation'](),open('/opt/swe-gym-lite/isolation-validation.json','w'))
+''' + marker_line + "PY_GUEST\n"
+            boot = r'''
+mkdir -p /opt/swe-gym-lite
+cp /opt/swe-gym-build/runtime.py /opt/swe-gym-build/task_sources.py /opt/swe-gym-build/os_packages.py /opt/swe-gym-build/target_environment.py /opt/swe-gym-lite/
+cp /opt/swe-gym-build/environments.json /opt/swe-gym-lite/build-environments.json
+cp /opt/swe-gym-build/conda-lock.json /opt/swe-gym-lite/conda-lock.json
+mkdir -p /opt/swe-gym-lock
+template_copy_files /opt/swe-gym-build/conda-artifacts /opt/swe-gym-lock
+mkdir -p /opt/swe-gym-lite/caches/pip-index /opt/swe-gym-lite/npm-artifacts
+template_copy_files /opt/swe-gym-build/pip-artifacts /opt/swe-gym-lite/caches/pip-index
+template_copy_files /opt/swe-gym-build/npm-artifacts /opt/swe-gym-lite/npm-artifacts
+cp /opt/swe-gym-build/npm-pool.json /opt/swe-gym-lite/npm-pool.json
+cp /opt/swe-gym-build/os-artifacts/manifest.json /opt/swe-gym-lite/os-manifest.json
+/usr/bin/python3 - <<'PY_GUEST'
+import runpy,json
+module=runpy.run_path('/opt/swe-gym-lite/os_packages.py')
+manifest=json.load(open('/opt/swe-gym-lite/os-manifest.json'))
+if module['installed']() != manifest['installed_after']:
+    module['install']('/opt/swe-gym-build/os-artifacts',manifest)
+else:
+    module['install_private_libraries']('/opt/swe-gym-build/os-artifacts', manifest)
+    module['_validate_installed_manifest'](manifest,compare_final=True)
+PY_GUEST
+''' + root_growth() + r'''
+test ! -e /opt/miniconda3
+template_step miniconda-bootstrap bash /opt/swe-gym-build/miniconda.sh -b -p /opt/miniconda3
+cp /opt/swe-gym-build/environment-cache-provenance.json /opt/swe-gym-lite/
+''' + bootstrap_marker + npm_boot + common_tail
+            boot_resume = r'''
+mkdir -p /opt/swe-gym-lite/caches/pip-index /opt/swe-gym-lite/npm-artifacts
+template_copy_files /opt/swe-gym-build/pip-artifacts /opt/swe-gym-lite/caches/pip-index
+template_copy_files /opt/swe-gym-build/npm-artifacts /opt/swe-gym-lite/npm-artifacts
+cp /opt/swe-gym-build/npm-pool.json /opt/swe-gym-lite/npm-pool.json
+cp /opt/swe-gym-build/environment-cache-provenance.json /opt/swe-gym-lite/
+''' + bootstrap_marker + npm_boot + common_tail
+            if common_ready:
+                if os_replay_identity(guest_json(common, "/opt/swe-gym-lite/os-manifest.json")) != os_replay_identity(os_manifest):
+                    raise RuntimeError("completed common QCOW2 uses another OS closure; explicit common reconstruction required")
+                subprocess.run(["qemu-img", "check", str(common)], check=True, timeout=_versioned_host_subprocess_timeout())
+                print("reused verified complete immutable common QCOW2", flush=True)
+            else:
+                if archive_data is None:
+                    archive_data = archive_inputs()
+                lock_source, lock_payload, filenames, npm_urls, archive_provenance = archive_data
+
+                def guest_directory(image, path):
+                    return set(capture("virt-ls", "-a", str(image), path).decode().splitlines())
+
+                def legacy_inputs_ready():
+                    # Previous builders removed their staging payload only after
+                    # APT, Miniconda, all archive copies and npm seeding succeeded.
+                    # Require a committed environment as independent evidence
+                    # that execution entered build_common after that boundary.
+                    runtime = guest_directory(common, "/opt/swe-gym-lite")
+                    if "environments" not in runtime:
+                        return False
+                    first = min(inputs["environments"])
+                    files = guest_directory(common, "/opt/swe-gym-lite/environments")
+                    if not {first + ".json", first + ".recipe.json"} <= files:
+                        if any(name.endswith(".recipe.json") for name in files):
+                            raise RuntimeError("historical Conda checkpoint sequence incomplete; preserved")
+                        return False
+                    expected = {"lock_sha256": pool_record["conda_lock_sha256"],
+                                "transactions": len(lock_payload["environments"][first]["transactions"])}
+                    if (guest_json(common, "/opt/swe-gym-lite/environments/" + first + ".recipe.json") != expected
+                            or guest_json(common, "/opt/swe-gym-lite/build-environments.json") != {"environments": inputs["environments"]}
+                            or hashlib.sha256(capture("virt-cat", "-a", str(common), "/opt/swe-gym-lite/conda-lock.json")).hexdigest() != pool_record["conda_lock_sha256"]
+                            or os_replay_identity(guest_json(common, "/opt/swe-gym-lite/os-manifest.json")) != os_replay_identity(os_manifest)
+                            or guest_json(common, "/opt/swe-gym-lite/npm-pool.json") != npm_urls
+                            or guest_directory(common, "/opt/swe-gym-lite/caches/pip-index") != set(filenames)
+                            or not set(lock_payload["artifacts"]) <= guest_directory(common, "/opt/swe-gym-lock")):
+                        raise RuntimeError("historical common input checkpoint differs; preserved")
+                    if "environment-cache-provenance.json" in runtime:
+                        prior_provenance = guest_json(common, "/opt/swe-gym-lite/environment-cache-provenance.json")
+                        if prior_provenance.get("kind") == "verified-input-archives" and prior_provenance != archive_provenance:
+                            raise RuntimeError("historical archive provenance differs; preserved")
+                    return True
+
+                migration_needed = False
+                if common_migration is not None:
+                    previous_os = common_migration['previous_os']
+                    native_tools = load_module('swegym_os_additive_replay', GUEST.with_name('os_packages.py'))
+                    if os_replay_identity(previous_os) == os_replay_identity(os_manifest):
+                        delta = {}
+                    else:
+                        delta = native_tools.additive_os_delta(previous_os, os_manifest)
+                        if delta is None:
+                            raise RuntimeError('new installed OS closure is not a strict additive continuation')
+                    old_input = guest_json(common, COMMON_INPUTS_COMPLETION)
+                    old_manifest = guest_json(common, '/opt/swe-gym-lite/os-manifest.json')
+                    expected_old_input = {**input_completion, 'pool_inputs_sha256': common_migration['from']}
+                    expected_old_input['apt_inputs_sha256'] = common_migration['previous_apt_inputs_sha256']
+                    if old_input == input_completion and os_replay_identity(old_manifest) == os_replay_identity(os_manifest):
+                        pass
+                    elif (old_input == expected_old_input and
+                          os_replay_identity(old_manifest) in (os_replay_identity(previous_os), os_replay_identity(os_manifest))):
+                        migration_needed = True
+                    else:
+                        raise RuntimeError('common guest migration identity differs; preserved')
+                mode = ('native-additive' if migration_needed else common_input_mode(
+                    common, input_completion, list_directory=guest_directory,
+                    read_json=guest_json, legacy_ready=legacy_inputs_ready))
+                uploads = ()
+                if mode == 'native-additive':
+                    if guest_json(common, '/opt/swe-gym-lite/environment-cache-provenance.json') != archive_provenance:
+                        raise RuntimeError('common native migration changed non-APT archive provenance')
+                    payload.mkdir()
+                    os_payload = payload / 'os-artifacts'
+                    os_payload.mkdir()
+                    atomic_json(os_payload / 'previous.json', previous_os)
+                    atomic_json(os_payload / 'manifest.json', os_manifest)
+                    for name in sorted(delta):
+                        os.link(apt_packages[name][0], os_payload / name)
+                    selected_boot = """/usr/bin/python3 - <<'PY_APT_DELTA'
+import json,runpy
+from pathlib import Path
+folder=Path('/opt/swe-gym-build/os-artifacts')
+previous=json.loads((folder/'previous.json').read_bytes())
+current=json.loads((folder/'manifest.json').read_bytes())
+module=runpy.run_path('/opt/swe-gym-lite/os_packages.py')
+if all(previous[key] == current[key] for key in ('schema_version','artifacts','installed_before','installed_after')):
+    module['_validate_installed_manifest'](current,compare_final=True)
+else:
+    module['extend'](folder,previous,current)
+runpy.run_path('/opt/swe-gym-lite/runtime.py')['_durable_json'](Path('/opt/swe-gym-lite/os-manifest.json'),current)
+PY_APT_DELTA
+""" + input_marker + common_tail
+                    cmd('virt-customize', '--no-network', '-a', str(common),
+                        '--run-command', 'rm -rf /opt/swe-gym-build')
+                    selected_payload = payload
+                elif mode in {"prepared", "legacy-prepared", "bootstrap-prepared"}:
+                    if mode != "legacy-prepared":
+                        if guest_json(common, "/opt/swe-gym-lite/environment-cache-provenance.json") != archive_provenance:
+                            raise RuntimeError("common input provenance differs from verified pool")
+                    else:
+                        provenance_file = scratch_root / "common-archive-provenance.json"
+                        atomic_json(provenance_file, archive_provenance)
+                        uploads = ("--upload", str(provenance_file) + ":/opt/swe-gym-lite/environment-cache-provenance.json")
+                    print("resuming common after completed archive integration: " + mode, flush=True)
+                    selected_boot = ({"legacy-prepared": input_marker, "prepared": "",
+                                      "bootstrap-prepared": npm_boot}[mode]) + common_tail
+                    if mode == 'prepared' and guest_json(common, '/opt/swe-gym-lite/os-manifest.json') != os_manifest:
+                        old_manifest = guest_json(common, '/opt/swe-gym-lite/os-manifest.json')
+                        if os_replay_identity(old_manifest) != os_replay_identity(os_manifest):
+                            raise RuntimeError('prepared common has another installed OS identity')
+                        current_manifest = scratch_root / 'common-os-validation.json'
+                        atomic_json(current_manifest, os_manifest)
+                        uploads = (*uploads, '--upload', str(current_manifest) + ':/opt/swe-gym-lite/os-validation-input.json')
+                        selected_boot = """/usr/bin/python3 - <<'PY_APT_VALIDATE'
+import json,runpy
+from pathlib import Path
+path=Path('/opt/swe-gym-lite/os-validation-input.json')
+manifest=json.loads(path.read_bytes())
+runpy.run_path('/opt/swe-gym-lite/os_packages.py')['_validate_installed_manifest'](manifest,compare_final=True)
+runpy.run_path('/opt/swe-gym-lite/runtime.py')['_durable_json'](Path('/opt/swe-gym-lite/os-manifest.json'),manifest)
+path.unlink()
+PY_APT_VALIDATE
+""" + selected_boot
+                    selected_payload = None
+                else:
+                    if initial_common:
+                        overlay(common, BASE)
+                    image_info = common.stat()
+                    injection_identity = {"inputs": input_completion,
+                        "image": [image_info.st_dev, image_info.st_ino],
+                        "runtime": {path.name: digest(path) for path in
+                                    (GUEST, GUEST.with_name("task_sources.py"), GUEST.with_name("os_packages.py"),
+                                     GUEST.with_name("target_environment.py"))},
+                        "layout": digest(Path(__file__))}
+                    injection_name = "common-payload-injected.json"
+                    injected = read_checkpoint(injection_name)
+                    guest_payload_present = not initial_common and "swe-gym-build" in guest_directory(common, "/opt")
+                    same_injection = (isinstance(injected, dict) and injected.get("identity") == injection_identity
+                                      and guest_payload_present)
+                    if same_injection:
+                        if (type(injected.get("completed")) is not int or type(injected.get("total")) is not int
+                                or not 0 < injected["completed"] <= injected["total"]
+                                or injected.get("mode") not in {"bootstrap", "resume-inputs"}):
+                            raise RuntimeError("invalid persisted common injection checkpoint")
+                        injection_mode = injected["mode"]
+                        if mode == "bootstrap" and injection_mode != "bootstrap":
+                            raise RuntimeError("common bootstrap checkpoint lost its installed prerequisites")
+                    else:
+                        injection_mode = mode
+                    if not same_injection or injected["completed"] != injected["total"]:
+                        make_payload(injection_mode, lock_source, lock_payload, filenames, npm_urls, archive_provenance)
+                        batch_count = sum(1 for _ in _payload_batches(payload))
+                        if same_injection and injected["total"] != batch_count:
+                            raise RuntimeError("common injection batch layout changed")
+                        if not same_injection and guest_payload_present:
+                            cmd("virt-customize", "--no-network", "-a", str(common),
+                                "--run-command", "rm -rf /opt/swe-gym-build")
+                        def record_batch(completed, total):
+                            write_checkpoint(injection_name, {"identity": injection_identity, "mode": injection_mode,
+                                                              "completed": completed, "total": total})
+                        common.chmod(0o600)
+                        _inject_payload(common, payload, scratch_root, cmd,
+                            completed_batches=injected["completed"] if same_injection else 0,
+                            checkpoint=record_batch)
+                        shutil.rmtree(payload)
+                    else:
+                        print("reused completely injected common payload", flush=True)
+                    if mode == "bootstrap" and not initial_common:
+                        # Before the first successful Miniconda bootstrap there
+                        # cannot be an environment checkpoint. Keep staged input
+                        # archives, and clear only the uncommitted runtime prefix.
+                        cmd("virt-customize", "--no-network", "-a", str(common),
+                            "--run-command", "rm -rf /opt/miniconda3 /opt/swe-gym-lite")
+                    selected_payload = None
+                    selected_boot = boot if mode == "bootstrap" else boot_resume
+                    print("resuming common input stage: " + mode, flush=True)
+                common.chmod(0o600)
+                try:
+                    selected_boot = 'rm -f ' + shlex.quote(COMMON_COMPLETION) + '\n' + selected_boot
+                    provision(common, selected_boot, selected_payload, network=False,
+                              completion=(COMMON_COMPLETION, common_completion),
+                              refresh_runtime=mode != "bootstrap", extra_uploads=uploads)
+                except NativeResolutionRequired:
+                    from gpt_trace_transport.local_templates import file_signature
+                    if (guest_json_optional(common, COMMON_INPUTS_COMPLETION) != input_completion
+                            or guest_json_optional(common, COMMON_COMPLETION) is not None):
+                        raise RuntimeError('native request did not leave a committed incomplete common; preserved')
+                    write_checkpoint('common-native-pending.json', {
+                        'schema': 1, 'pool_inputs_sha256': identity['pool_inputs_sha256'],
+                        'image': list(file_signature(common)),
+                        'os_manifest_sha256': digest(os_folder / 'manifest.json')})
+                    raise
+                except RuntimeError as exc:
+                    if _transient_failure(exc):
+                        raise RecoverableBuildError("transient guest download; common checkpoint retained: " + str(exc)) from exc
+                    raise
+            common.chmod(0o444)
+            if payload.exists():
+                _discard(payload)
+            environments = {key: guest_json(common, "/opt/swe-gym-lite/environments/" + key + ".json") for key in inputs["environments"]}
+            common_cache = guest_json(common, "/opt/swe-gym-lite/environment-cache-provenance.json")
+            if not common_ready and common_cache != archive_provenance:
+                raise RuntimeError("common archive provenance differs from verified inputs")
+            atomic_json(audit / "environment-inventories.json", environments)
+            atomic_json(audit / "environment-downloads.json", common_cache)
+            common_validation = guest_json(common, "/opt/swe-gym-lite/isolation-validation.json")
+            if common_validation != {"builder_mirrors": 0, "repo_mirrors": 0, "task_sources": 0, "checkouts": 0}:
+                raise RuntimeError("common image leaked source state")
+
+            # One pair of scratch QCOW2s is reused across all contract tasks and across
+            # retries.  They live outside the staged generation, so a successful
+            # publication never needs to delete a volume.  Migrate the historical
+            # in-stage scratch pair once if an interrupted old builder left it there.
+            for scratch_name in ("task-warm.qcow2",):
+                legacy = staged / scratch_name
+                current_scratch = scratch_root / scratch_name
+                if legacy.exists() or legacy.is_symlink():
+                    if legacy.is_symlink() or not legacy.is_file():
+                        raise RuntimeError("unsafe legacy scratch volume; preserved")
+                    if current_scratch.exists() or current_scratch.is_symlink():
+                        raise RuntimeError("duplicate scratch QCOW2 volumes exist; preserved; only make throw_volumes may erase them")
+                    legacy.chmod(0o600)
+                    os.rename(legacy, current_scratch)
+                    relative = os.path.relpath(common, current_scratch.parent)
+                    cmd("qemu-img", "rebase", "-u", "-f", "qcow2", "-F", "qcow2",
+                        "-b", relative, str(current_scratch), timeout=_versioned_host_subprocess_timeout())
+                    print("migrated persistent task scratch volume: " + scratch_name, flush=True)
+
+            def scratch_uses_common(image):
+                if image.is_symlink() or not image.is_file():
+                    return False
+                try:
+                    info = json.loads(capture("qemu-img", "info", "--output=json", str(image)))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return False
+                backing_name = info.get("full-backing-filename") or info.get("backing-filename")
+                if not backing_name:
+                    return False
+                backing_path = Path(backing_name) if Path(backing_name).is_absolute() else image.parent / backing_name
+                return info.get("format") == "qcow2" and backing_path.resolve() == common.resolve()
+
+            def ensure_warm_cache_volume():
+                path = cache_root / "task-warm-cache.qcow2"
+                size_gib = warm_cache_gib(args.virtual_gib)
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    raise RuntimeError("unsafe shared task warm-cache volume; preserved")
+                if not path.exists():
+                    cmd("qemu-img", "create", "-f", "qcow2", str(path), str(size_gib) + "G")
+                path.chmod(0o600)
+                info = json.loads(capture("qemu-img", "info", "--output=json", str(path)))
+                if (info.get("format") != "qcow2" or
+                        info.get("virtual-size") != size_gib * 1024**3):
+                    raise RuntimeError("shared task warm-cache volume geometry changed; preserved")
+                if path.stat().st_uid != 0 or path.stat().st_mode & 0o077:
+                    raise RuntimeError("shared task warm-cache volume ownership/mode changed; preserved")
+                return path
+
+            warm_cache = ensure_warm_cache_volume()
+
+            def ensure_cache_wheels(cache_record, stage):
+                cache_format = cache_record.get("cache_format", 1)
+                if type(cache_format) is not int:
+                    raise RuntimeError("unsupported persisted setup-cache format")
+                if cache_format == 1:
+                    return
+                if cache_format != 2:
+                    raise RuntimeError("unsupported persisted setup-cache format")
+                wheels = checked_wheel_files(cache_record.get("wheel_files"))
+                unique = {}
+                for record in wheels.values():
+                    sha, size = record["sha256"], record["size"]
+                    previous = unique.setdefault(sha, size)
+                    if previous != size:
+                        raise RuntimeError("wheel SHA-256 size collision")
+                source_root = stage / "wheel-cas"
+                for sha, size in unique.items():
+                    source = source_root / sha
+                    if not verify_wheel_object(source, sha, size):
+                        raise RuntimeError("verified task wheel CAS object changed")
+                    persistent = shared_wheel_pool / sha
+                    if persistent.exists():
+                        if not verify_wheel_object(persistent, sha, size):
+                            raise RuntimeError("persistent wheel pool conflicts with historical checkpoint; preserved")
+                    else:
+                        os.link(source, persistent)
+                    if stage == staged:
+                        continue
+                    target = wheel_cas / sha
+                    if target.exists():
+                        if not verify_wheel_object(target, sha, size):
+                            raise RuntimeError("current wheel CAS conflicts with historical checkpoint; preserved")
+                    else:
+                        os.link(persistent, target)
+
+            def recover_historical_task(logical, item, source_record, ckpt_name):
+                if (checkpoints / ckpt_name).exists():
+                    return False
+                key = mapping[logical]["setup_cache"]
+                expected_relative = Path("setup-caches") / (key + ".tar.gz")
+                for old in historical_stages:
+                    if json.loads(safe(old / "build-identity.json", immutable=True).read_bytes()).get("pool_inputs_sha256") != identity["pool_inputs_sha256"]:
+                        continue
+                    old_checkpoints = [old / ".checkpoints" / ckpt_name]
+                    prefix = ckpt_name.removesuffix(".json") + "-"
+                    old_checkpoints += [p for p in sorted((old / ".checkpoints").glob(prefix + "*.json"))
+                                        if re.fullmatch(r"[0-9a-f]{64}", p.name.removeprefix(prefix).removesuffix(".json"))]
+                    for old_checkpoint in old_checkpoints:
+                        if not old_checkpoint.exists():
+                            continue
+                        try:
+                            done = json.loads(safe(old_checkpoint, immutable=True).read_bytes())
+                            cache_record = done["cache_record"]
+                            if (done.get("logical_task_id") != logical or
+                                    done.get("task_runtime_schema") != TASK_RUNTIME_SCHEMA or
+                                    cache_record.get("kind") != "setup_cache" or
+                                    cache_record.get("logical_task_id") != logical or
+                                    cache_record.get("allowed_template_id") != item["template_id"] or
+                                    cache_record.get("source_identity") != source_record["source_identity"] or
+                                    Path(cache_record.get("path", "")) != expected_relative or
+                                    done.get("prepared") != prepared_setup_proof(item, cache_record) or
+                                    not isinstance(done.get("inventories"), dict) or
+                                    not isinstance(done.get("vcs"), list)):
+                                continue
+                            old_archive = safe(old / expected_relative, immutable=True)
+                            if (old_archive.stat().st_size != cache_record.get("size") or
+                                    digest(old_archive) != cache_record.get("sha256")):
+                                continue
+                            ensure_cache_wheels(cache_record, old)
+                            old_downloads = safe(old / "audit" / (key + ".downloads.json"), immutable=True)
+                            if not isinstance(json.loads(old_downloads.read_bytes()), dict):
+                                continue
+                        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                            continue
+                        archive = staged / expected_relative
+                        if archive.exists():
+                            if (archive.is_symlink() or not archive.is_file() or
+                                    archive.stat().st_size != cache_record["size"] or
+                                    digest(archive) != cache_record["sha256"]):
+                                raise RuntimeError("current setup-cache artifact conflicts with a verified historical checkpoint; preserved")
+                        else:
+                            os.link(old_archive, archive)
+                        downloads = audit / (key + ".downloads.json")
+                        if downloads.exists():
+                            if downloads.is_symlink() or digest(downloads) != digest(old_downloads):
+                                raise RuntimeError("current setup-cache provenance conflicts with a verified historical checkpoint; preserved")
+                        else:
+                            os.link(old_downloads, downloads)
+                        write_checkpoint(ckpt_name, done)
+                        print("reused verified task from compatible historical stage: " + logical, flush=True)
+                        return True
+                return False
+
+
+            def stage_pinned_vcs(logical, incoming):
+                """Only this task's pinned public mirrors enter its scratch VM."""
+                plans = pool_record.get('task_plan') or {}
+                plan = plans.get(logical)
+                if not isinstance(plan, dict):
+                    raise RuntimeError('dependency pool lacks a task plan: '+logical)
+                refs = sorted(set(plan.get('vcs', []) + plan.get('optional_vcs', [])))
+                frozen_file = dependency_pool / 'metadata' / 'vcs-frozen.json'
+                frozen = json.loads(frozen_file.read_bytes())
+                index = []
+                for ref in refs:
+                    commit = frozen.get(ref)
+                    if commit is None:
+                        if ref in plan.get('optional_vcs', []):
+                            continue
+                        raise RuntimeError('unfrozen required task VCS '+str(ref))
+                    raw = ref.removeprefix('git+').split('#', 1)[0]
+                    parsed = urlparse(raw)
+                    candidate = parsed.path.lstrip('/')
+                    revision = None
+                    if '@' in candidate:
+                        candidate, revision = candidate.rsplit('@', 1)
+                    candidate = candidate.removesuffix('.git')
+                    if (parsed.scheme != 'https' or parsed.hostname != 'github.com'
+                            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', candidate)
+                            or not re.fullmatch(r'[a-f0-9]{40}', commit)):
+                        raise RuntimeError('invalid frozen VCS in pool')
+                    base_url = 'https://github.com/' + candidate + '.git'
+                    mirror = dependency_pool / 'git-extra' / (candidate.replace('/', '_') + '.git')
+                    if not mirror.is_dir() or mirror.is_symlink():
+                        raise RuntimeError('missing pinned VCS mirror '+candidate)
+                    key = hashlib.sha256((base_url + '@' + commit).encode()).hexdigest()
+                    target = incoming / 'vcs' / (key + '.git')
+                    target.parent.mkdir(exist_ok=True)
+                    if not target.exists():
+                        copy_git_mirror(mirror, target)
+                    cmd('git', '--git-dir', str(target), 'cat-file', '-e', commit + '^{commit}')
+                    cmd('git', '--git-dir', str(target), 'update-ref', 'refs/heads/frozen', commit)
+                    cmd('git', '--git-dir', str(target), 'symbolic-ref', 'HEAD', 'refs/heads/frozen')
+                    if revision and not re.fullmatch(r'[a-f0-9]{7,40}', revision):
+                        result = subprocess.run(['git','check-ref-format','refs/heads/'+revision],
+                                                capture_output=True, timeout=_versioned_host_subprocess_timeout())
+                        if result.returncode:
+                            raise RuntimeError('unsafe frozen VCS branch name')
+                        cmd('git', '--git-dir', str(target), 'update-ref',
+                            'refs/heads/' + revision, commit)
+                    index.append({'url':base_url,'commit':commit,'archive':target.name})
+                (incoming / 'vcs-index.json').write_text(json.dumps(index, sort_keys=True))
+
+            prepared_proofs, vcs_provenance, task_inventories = {}, {}, {}
+            native_demands = {}
+            incoming = scratch_root / "swe-gym-task"
+            scratch_tasks_root = scratch_root / "tasks"
+            scratch_tasks_root.mkdir(mode=0o700, exist_ok=True)
+            for task_index, (logical, item) in enumerate(sorted(inputs["tasks"].items(), key=lambda row: (row[1]["repo"], row[1]["env_hash"], row[0]))):
+                report("Préparation des tâches", task_index, len(inputs["tasks"]), "tâches", logical)
+                free_space(staged, margin)
+                task_scratch = scratch_tasks_root / ("task-" + quote(logical, safe="-_."))
+                task_scratch.mkdir(mode=0o700, exist_ok=True)
+                warm = task_scratch / "warm.qcow2"
+                # An interrupted warm run can be reused without rebuilding it.
+                candidate = scratch_root / "task-warm.qcow2"
+                if (not warm.exists() and candidate.exists() and
+                        scratch_uses_common(candidate) and
+                        guest_json_optional(candidate, "/opt/swe-gym-task/item.json") == item):
+                    warm = candidate
+                    print("found preserved historical warm scratch for " + logical, flush=True)
+                source_record = artifacts[mapping[logical]["task_source"]]
+                ckpt_name = ("task-v" + str(TASK_RUNTIME_SCHEMA) + "-" +
+                             tools.artifact_id("task_source", logical) + ".json")
+                # Adopt only matching-schema checkpoints; the isolated warm
+                # cache proof is checked before reuse.
+                if not (checkpoints / ckpt_name).exists():
+                    prefix = ckpt_name.removesuffix(".json") + "-"
+                    for previous in sorted(checkpoints.glob(prefix + "*.json")):
+                        suffix = previous.name.removeprefix(prefix).removesuffix(".json")
+                        if not re.fullmatch(r"[0-9a-f]{64}", suffix):
+                            continue
+                        old_proof = json.loads(safe(previous, immutable=True).read_bytes())
+                        if old_proof.get("logical_task_id") == logical and old_proof.get("task_runtime_schema") == TASK_RUNTIME_SCHEMA:
+                            write_checkpoint(ckpt_name, old_proof)
+                            print("migrated old task checkpoint: " + logical, flush=True)
+                            break
+                recover_historical_task(logical, item, source_record, ckpt_name)
+                done = read_checkpoint(ckpt_name)
+                if done is not None:
+                    cache_record = done["cache_record"]
+                    archive = staged / cache_record["path"]
+                    if (done.get("logical_task_id") != logical or
+                            done.get("task_runtime_schema") != TASK_RUNTIME_SCHEMA or
+                            cache_record["kind"] != "setup_cache" or
+                            cache_record["source_identity"] != source_record["source_identity"] or
+                            archive.is_symlink() or not archive.is_file() or
+                            digest(archive) != cache_record["sha256"] or
+                            archive.stat().st_size != cache_record["size"] or
+                            done.get("prepared") != prepared_setup_proof(item, cache_record)):
+                        raise RuntimeError("verified task checkpoint changed; refusing unsafe reuse")
+                    ensure_cache_wheels(cache_record, staged)
+                    artifacts[mapping[logical]["setup_cache"]] = cache_record
+                    vcs_provenance[logical] = done["vcs"]
+                    task_inventories[logical] = done["inventories"]
+                    prepared_proofs[logical] = done["prepared"]
+                    print("reused verified task: " + logical, flush=True)
+                    continue
+
+                _discard(incoming)
+                incoming.mkdir(mode=0o700)
+                (incoming / "item.json").write_text(json.dumps(item))
+                os.link(staged / source_record["path"], incoming / "source.tar.gz")
+                stage_pinned_vcs(logical, incoming)
+
+                warm_boot, warm_completion = task_boot(item, source_record, mode="warm")
+                warm_matches_item = (scratch_uses_common(warm) and
+                                     guest_json_optional(warm, "/opt/swe-gym-task/item.json") == item)
+                warm_ready = (warm_matches_item and
+                              completion_matches(warm, TASK_COMPLETION, warm_completion))
+                warm_serial = audit / ("task-" + tools.artifact_id("task_source", logical) + ".warm.serial.log")
+                try:
+                    if warm_ready:
+                        print("reused completed task warm scratch: " + logical, flush=True)
+                    else:
+                        if warm_matches_item:
+                            recovery_boot, _ = task_boot(item, source_record, mode="warm-recover")
+                            print("recovering completed work from interrupted task warm scratch: " + logical, flush=True)
+                            provision(warm, recovery_boot, incoming, network=False,
+                                      cache_disk=warm_cache, trim=False,
+                                      serial_log=warm_serial, refresh_runtime=True)
+                            recovery = guest_json_optional(warm, "/opt/swe-gym-task/recovery.json")
+                            warm_ready = (recovery == {"reusable": True} and
+                                          completion_matches(warm, TASK_COMPLETION, warm_completion))
+                        if not warm_ready:
+                            warm = reset_scratch_overlay(warm, common)
+                            provision(warm, warm_boot, incoming, network=False,
+                                      completion=(TASK_COMPLETION, warm_completion),
+                                      cache_disk=warm_cache, trim=False, serial_log=warm_serial,
+                                      refresh_runtime=True)
+                except NativeResolutionRequired as demand:
+                    native_tools = load_module("swegym_native_request_contract", GUEST.with_name("os_packages.py"))
+                    for key, paths in native_tools.native_requirement_paths(demand.requirements).items():
+                        if key in native_demands and native_demands[key] != paths:
+                            raise RuntimeError("conflicting target native observations") from demand
+                        native_demands[key] = paths
+                    continue
+                proof = guest_json(warm, "/opt/swe-gym-task/cache-proof.json")
+                wheels = import_wheel_cas(warm, logical, proof)
+                key = mapping[logical]["setup_cache"]
+                archive = cache_folder / (key + ".tar.gz")
+                if not (archive.is_file() and not archive.is_symlink() and
+                        archive.stat().st_size == proof.get("size") and digest(archive) == proof.get("sha256")):
+                    if archive.exists() or archive.is_symlink():
+                        _discard(archive)
+                    exported = cache_folder / (".export-" + key)
+                    if exported.exists():
+                        shutil.rmtree(exported)
+                    exported.mkdir()
+                    cmd("virt-copy-out", "-a", str(warm), "/opt/swe-gym-task/setup-cache.tar.gz", str(exported))
+                    (exported / "setup-cache.tar.gz").rename(archive)
+                    exported.rmdir()
+                if digest(archive) != proof["sha256"] or archive.stat().st_size != proof["size"]:
+                    raise RuntimeError("task setup cache changed during export")
+                cache_record = {"kind": "setup_cache", "logical_task_id": logical, "allowed_template_id": item["template_id"],
+                                "source_identity": source_record["source_identity"], "sha256": proof["sha256"], "size": proof["size"],
+                                "path": archive.relative_to(staged).as_posix(), "cache_format": 2, "wheel_files": wheels}
+                artifacts[key] = cache_record
+                atomic_json(audit / (key + ".downloads.json"), proof["files"])
+                vcs_provenance[logical] = guest_json(warm, "/opt/swe-gym-lite/task-provenance/" + logical + ".vcs.json")
+                task_inventories[logical] = {
+                    "repo_setup": guest_json(warm, "/opt/swe-gym-lite/task-provenance/" + logical + ".setup.json"),
+                    "eval_setup": guest_json(warm, "/opt/swe-gym-lite/task-provenance/" + logical + ".json")}
+                archive.chmod(0o444)
+                prepared_proofs[logical] = prepared_setup_proof(item, cache_record)
+                write_checkpoint(ckpt_name, {"logical_task_id": logical,
+                    "task_runtime_schema": TASK_RUNTIME_SCHEMA,
+                    "cache_record": cache_record, "vcs": vcs_provenance[logical],
+                    "inventories": task_inventories[logical],
+                    "prepared": prepared_proofs[logical]})
+                # Per-task scratch disks remain addressable and are never truncated.
+                # A later fetch can salvage interrupted setups without reinstallation.
+                shutil.rmtree(incoming)
+            if native_demands:
+                raise NativeResolutionRequired(native_demands)
+            report("Préparation des tâches", len(inputs["tasks"]), len(inputs["tasks"]), "tâches")
+            atomic_json(audit / "task-inventories.json", task_inventories)
+            atomic_json(audit / "vcs-provenance.json", vcs_provenance)
+            atomic_json(audit / "prepared-setups.json", prepared_proofs)
+
+            repos = staged / "repos"
+            repos.mkdir(exist_ok=True)
+            templates, isolations = {}, {"common": common_validation}
+            base_record = {"path": str(BASE), "sha256": digest(BASE)}
+            common_record = {"path": "common.qcow2", "sha256": digest(common)}
+            for repo_index, repo in enumerate(repos_set):
+                report("Templates des dépôts", repo_index, len(repos_set), "dépôts", repo)
+                image = repos / (repo.replace("/", "_") + ".qcow2")
+                repo_completion = {"schema": 1, "kind": "repository", "repo": repo,
+                    "template_abi": job["compatibility"]["template_abi"],
+                    "source_fingerprint": inputs["source_fingerprint"]}
+                ready = False
+                if image.exists():
+                    if image.is_symlink() or not image.is_file():
+                        raise RuntimeError("unsafe persistent repository image; preserved")
+                    info = json.loads(capture("qemu-img", "info", "--output=json", str(image)))
+                    backing_name = info.get("full-backing-filename") or info.get("backing-filename")
+                    backing_path = Path(backing_name) if backing_name and Path(backing_name).is_absolute() else image.parent / str(backing_name)
+                    if info.get("format") != "qcow2" or not backing_name or backing_path.resolve() != common.resolve():
+                        raise RuntimeError("existing repository volume has another backing; preserved; use make throw_volumes")
+                    legacy_repo_complete = False
+                    if generic_guest_complete(image):
+                        try:
+                            legacy_repo_complete = (
+                                guest_json(image, "/opt/swe-gym-lite/repo.json") ==
+                                    {"repo": repo, "template_id": "swe-gym-lite/" + repo.replace("/", "_")}
+                                and guest_json(image, "/opt/swe-gym-lite/isolation-validation.json") == common_validation)
+                        except (OSError, ValueError, subprocess.SubprocessError):
+                            legacy_repo_complete = False
+                    ready = completion_matches(image, REPO_COMPLETION, repo_completion) or legacy_repo_complete
+                if ready:
+                    refresh_overlay_runtime(image)
+                    subprocess.run(["qemu-img", "check", str(image)], check=True, timeout=_versioned_host_subprocess_timeout())
+                    print("reused verified repository image " + repo, flush=True)
+                else:
+                    if not image.exists():
+                        overlay(image, common)
+                    boot = "/usr/bin/python3 - <<'PY_GUEST'\nimport runpy,json\nmodule=runpy.run_path('/opt/swe-gym-lite/runtime.py')\n"
+                    boot += "module['build_repo']({}," + repr(repo) + ")\n"
+                    boot += "json.dump(module['validate_isolation'](),open('/opt/swe-gym-lite/isolation-validation.json','w'))\n"
+                    boot += "json.dump(" + repr(repo_completion) + ",open('" + REPO_COMPLETION + "','w'),sort_keys=True)\nPY_GUEST\n"
+                    provision(image, boot, network=False, completion=(REPO_COMPLETION, repo_completion),
+                              refresh_runtime=True)
+                image.chmod(0o444)
+                isolations[repo] = guest_json(image, "/opt/swe-gym-lite/isolation-validation.json")
+                if isolations[repo] != common_validation:
+                    raise RuntimeError("repository template leaked source or mirror state")
+                templates["swe-gym-lite/" + repo.replace("/", "_")] = {"chain": [
+                    {"path": image.relative_to(staged).as_posix(), "sha256": digest(image)}, common_record, base_record]}
+            report("Templates des dépôts", len(repos_set), len(repos_set), "dépôts")
+            report("Validation des templates")
+            sizes = {}
+            for image in [common, *sorted(repos.glob("*.qcow2"))]:
+                chain = json.loads(capture("qemu-img", "info", "--backing-chain", "--output=json", str(image)))
+                expected = [image, BASE] if image == common else [image, common, BASE]
+                if len(chain) != len(expected) or any(row.get("format") != "qcow2" or Path(row["filename"]).resolve() != path.resolve()
+                                                      for row, path in zip(chain, expected, strict=True)):
+                    raise RuntimeError("QCOW2 backing chain failed validation")
+                cmd("qemu-img", "check", str(image))
+                sizes[image.relative_to(staged).as_posix()] = {"virtual_bytes": chain[0]["virtual-size"], "physical_bytes": image.stat().st_blocks * 512}
+            for logical, item in inputs["tasks"].items():
+                record = artifacts[mapping[logical]["task_source"]]
+                tools.validate_artifact(item, staged / record["path"], record)
+            expected_tasks = len(inputs["tasks"]); expected_repos = len(repos_set); expected_envs = len(inputs["environments"])
+            if len(mapping) != expected_tasks or len(templates) != expected_repos or len(environments) != expected_envs or len(prepared_proofs) != expected_tasks:
+                raise RuntimeError("final task/template/environment/setup-cache coverage changed")
+
+            referenced_wheels = {}
+            wheel_reference_bytes = 0
+            for record in artifacts.values():
+                if record.get("kind") != "setup_cache" or record.get("cache_format", 1) != 2:
+                    continue
+                for wheel in checked_wheel_files(record.get("wheel_files")).values():
+                    sha, size = wheel["sha256"], wheel["size"]
+                    previous = referenced_wheels.setdefault(sha, size)
+                    if previous != size:
+                        raise RuntimeError("wheel SHA-256 size collision")
+                    wheel_reference_bytes += size
+            for path in list(wheel_cas.iterdir()):
+                if path.is_symlink() or not path.is_file() or re.fullmatch(r"[0-9a-f]{64}", path.name) is None:
+                    raise RuntimeError("unexpected wheel CAS entry")
+                if path.name not in referenced_wheels:
+                    path.unlink()
+            wheel_cas_manifest = {}
+            for sha, size in sorted(referenced_wheels.items()):
+                path = wheel_cas / sha
+                if not verify_wheel_object(path, sha, size):
+                    raise RuntimeError("final wheel CAS object differs")
+                path.chmod(0o444)
+                wheel_cas_manifest[sha] = {"path": path.relative_to(staged).as_posix(),
+                                           "sha256": sha, "size": size}
+
+            from workstation_broker.templates import SECURITY_CONTRACT, TemplateRegistry
+            resolved = {"schema_version": 2, "recipe_version": 2,
+                "template_abi": job["compatibility"]["template_abi"],
+                "task_runtime_schema": TASK_RUNTIME_SCHEMA, "pins": pins,
+                "source_fingerprint": inputs["source_fingerprint"], "security": SECURITY_CONTRACT,
+                "golden": {"sha256": base_record["sha256"], "provenance": json.loads(BASE.with_suffix('.provenance.json').read_text())},
+                "builder_sources": {path.relative_to(ROOT).as_posix(): digest(path) for path in
+                    [Path(__file__), GUEST, GUEST.with_name('task_sources.py'), GUEST.with_name('os_packages.py')]},
+                "host_git_version": capture('git','--version').decode().strip(),
+                "miniconda": {"installer": MINICONDA, "sha256": MINICONDA_SHA256},
+                "capacity": {"virtual_gib": args.virtual_gib, "free_space_gib": args.free_space_gib},
+                "resolved_os": os_manifest, "environments": environments,
+                "dependency_pool": {"inventory_sha256": publication["manifest_sha256"],
+                                     "operation_id": pool_record.get("operation_id"),
+                                     "objects": len(pool_record.get("objects", {}))},
+                "environment_downloads_sha256": digest(audit / 'environment-downloads.json'),
+                "task_inventories_sha256": digest(audit / 'task-inventories.json'),
+                "vcs_provenance_sha256": digest(audit / 'vcs-provenance.json'),
+                "cache_provenance": {path.name: digest(path) for path in sorted(audit.glob('*.downloads.json'))},
+                "artifacts": artifacts, "task_artifacts": mapping, "wheel_cas": wheel_cas_manifest,
+                "templates": templates, "isolation_validation": isolations,
+                "prepared_setups_sha256": digest(audit / 'prepared-setups.json')}
+            # All resolved input bytes AND final QCOW2 hashes are now known. Disk
+            # backings are relative, so the final directory name is not an input.
+            generation = generation_identity(resolved)
+            atomic_json(staged / "resolved-inputs.json", resolved)
+            shutil.rmtree(inputs_root)
+            (staged / 'firstboot.sh').unlink(missing_ok=True)
+            # Keep verified checkpoints; normal commands never erase persistent template progress.
+            summary = {"common_physical_bytes": common.stat().st_blocks * 512,
+                       "repo_templates_physical_bytes": physical_bytes(repos.glob('*.qcow2')),
+                       "task_sources_physical_bytes": physical_bytes(source_folder.glob('*.tar.gz')),
+                       "task_sources_logical_bytes": sum(p.stat().st_size for p in source_folder.glob('*.tar.gz')),
+                       "setup_caches_physical_bytes": physical_bytes(cache_folder.glob('*.tar.gz')),
+                       "setup_caches_logical_bytes": sum(p.stat().st_size for p in cache_folder.glob('*.tar.gz')),
+                       "wheel_cas_physical_bytes": physical_bytes(wheel_cas.glob('*')),
+                       "wheel_cas_unique_logical_bytes": sum(referenced_wheels.values()),
+                       "wheel_references_logical_bytes": wheel_reference_bytes}
+            manifest = {"schema_version": 2, "recipe_version": 2, "template_abi": job["compatibility"]["template_abi"],
+                "task_runtime_schema": TASK_RUNTIME_SCHEMA,
+                "generation": generation, "source_fingerprint": inputs["source_fingerprint"],
+                "pins": pins, "security": SECURITY_CONTRACT,
+                "resolved_inputs_sha256": digest(staged / 'resolved-inputs.json'),
+                "invariants": {"tasks": len(inputs["tasks"]), "repos": len(repos_set), "env_hashes": len(inputs["environments"]), "unmapped_tasks": 0, "missing_base_commits": 0},
+                "env_mapping": {key: value['stored_name'] for key, value in inputs['environments'].items()},
+                "templates": templates, "artifacts": artifacts, "task_artifacts": mapping,
+                "dependency_pool": resolved["dependency_pool"],
+                "wheel_cas": wheel_cas_manifest, "sizes": sizes,
+                "isolation_validation": isolations, "allocation": summary}
+
+            from gpt_trace_transport.local_templates import compatibility, seal_validation, activate
+            atomic_json(staged / "manifest.json", manifest)
+            seal_validation(staged, compatibility(BASE, ROOT))
+
+            checked_images = {}
+            def image_info(path):
+                from gpt_trace_transport.local_templates import file_signature
+                value = json.loads(capture("qemu-img", "info", "--output=json", str(path)))
+                signature = file_signature(path)
+                if checked_images.get(path) != signature:
+                    command("qemu-img", "check", str(path), timeout=_versioned_host_subprocess_timeout())
+                    checked_images[path] = signature
+                return value
+
+            def registry_factory(root, base):
+                return TemplateRegistry(root, base, image_info, source_root=ROOT)
+
+            def validate(final, selected_generation):
+                registry = registry_factory(TEMPLATES, BASE)
+                registry.validate_generation(selected_generation, complete=True, check_images=True)
+                for template_id in templates:
+                    record = registry.select(template_id, selected_generation)
+                    for logical, row in mapping.items():
+                        if row["template_id"] == template_id:
+                            registry.task_scope(record, logical)
+                if generation_identity(json.loads((final / "resolved-inputs.json").read_text())) != selected_generation:
+                    raise RuntimeError("local resolved-input identity mismatch")
+            final = install_generation(staged, target_root, manifest, validate)
+            # Persist the sealed result BEFORE activation: a worker interruption
+            # can finish verification/activation without repeating any VM build.
+            from workstation_broker.preparation import record_built_generation
+            record_built_generation(args.operation_id, generation)
+            activate(TEMPLATES, BASE, generation, registry_factory, ROOT)
+            summary['total_immutable_generation_physical_bytes'] = physical_bytes([final, *final.rglob('*')])
+            print(json.dumps({"generation": generation, "invariants": manifest['invariants'], "allocation": summary}, indent=2))
+            return final
+        except BaseException as exc:
+            # No normal failure is authorized to erase template volumes/checkpoints.
+            # Preserve the single stable stage so a later explicit fetch continues
+            # after a code/network/operator fix.  Only make throw_volumes can wipe it.
+            print("build stopped; persistent resumable state retained: " + str(staged), file=sys.stderr)
+            if isinstance(exc, (RecoverableBuildError, NativeResolutionRequired)):
+                raise
+            raise RecoverableBuildError(str(exc)) from exc
+
+
+def main():
+    raise SystemExit("Use make superbench-fetch ADAPTER=swe-gym-lite on the control host; this local builder is an internal worker recipe")
+
+
+if __name__ == "__main__":
+    main()
