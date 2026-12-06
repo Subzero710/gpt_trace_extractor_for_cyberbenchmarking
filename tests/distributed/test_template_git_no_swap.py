@@ -58,17 +58,19 @@ def test_warm_git_configuration_without_home(tmp_path, monkeypatch, with_vcs):
             assert len(subprocess.check_output(['git', 'config', '--global', '--get-regexp', 'insteadOf'], text=True).splitlines()) == 2
 
 
-@pytest.mark.parametrize('trim', [False, True])
+@pytest.mark.parametrize('memory_probe', [False, True])
 @pytest.mark.parametrize('shared', [False, True])
-def test_firstboot_never_allocates_or_enables_swap(trim, shared):
-    script = builder.firstboot('true', trim=trim, shared_warm_cache=shared)
+def test_firstboot_never_allocates_or_enables_swap(memory_probe, shared):
+    script = builder.firstboot('true', shared_warm_cache=shared, memory_probe=memory_probe)
     subprocess.run(['bash', '-n'], input=script, text=True, check=True)
     assert 'swapon' not in script
     assert 'mkswap' not in script
     assert 'fallocate' not in script
     assert 'swapoff -a' in script
     assert 'remove-legacy-swap rm --' in script
-    assert ('filesystem-trim fstrim -av' in script) is trim
+    trim = 'template_step filesystem-trim fstrim -av'
+    assert f'if [ "$rc" -eq 0 ] && ! {trim}; then' in script
+    assert script.index(trim) < script.index('template_step completion-proof sync')
     assert ('template_step cache-mount mount' in script) is shared
 
 
