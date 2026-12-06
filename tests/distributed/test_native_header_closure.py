@@ -636,7 +636,8 @@ def test_native_common_stage_requires_exact_incomplete_image_proof(tmp_path):
     manifest = stage/'os/swe-gym-os/manifest.json'
     manifest.parent.mkdir(parents=True)
     image = stage/'common.qcow2'; image.write_bytes(b'incomplete image fixture')
-    identity = {'nonapt_inputs_sha256': 'd'*64, 'pool_inputs_sha256': 'e'*64, 'apt_inputs_sha256':'f'*64}
+    identity = {'nonapt_inputs_sha256': 'd'*64, 'recipe_inputs_sha256': 'c'*64,
+                'pool_inputs_sha256': 'e'*64, 'apt_inputs_sha256':'f'*64}
     builder.atomic_json(stage/'build-identity.json', identity)
     builder.atomic_json(manifest, prior)
     receipt = {'schema':1,'pool_inputs_sha256': identity['pool_inputs_sha256'],
@@ -645,7 +646,14 @@ def test_native_common_stage_requires_exact_incomplete_image_proof(tmp_path):
     next_identity = {**identity, 'pool_inputs_sha256':'1'*64, 'apt_inputs_sha256':'2'*64}
     archives = {name: (tmp_path/name, record) for name,record in current['artifacts'].items()}
     assert builder.select_native_common_stage([stage],next_identity,current,archives) == (stage,identity,prior)
-    assert builder.select_native_common_stage([stage],{**next_identity,'nonapt_inputs_sha256':'3'*64},current,archives) is None
+    changed_plan = {**next_identity, 'nonapt_inputs_sha256': '3'*64}
+    assert builder.select_native_common_stage([stage],changed_plan,current,archives) == (stage,identity,prior)
+    changed_recipe = {**next_identity, 'recipe_inputs_sha256': '4'*64}
+    assert builder.select_native_common_stage([stage],changed_recipe,current,archives) is None
+    legacy_identity = {key: value for key, value in identity.items() if key != 'recipe_inputs_sha256'}
+    builder.atomic_json(stage/'build-identity.json', legacy_identity)
+    assert builder.select_native_common_stage([stage],next_identity,current,archives) is None
+    builder.atomic_json(stage/'build-identity.json', identity)
     (checkpoints/('task-v' + str(builder.TASK_RUNTIME_SCHEMA) + '-proof.json')).write_text('{}')
     with pytest.raises(RuntimeError, match='dependent task'):
         builder.select_native_common_stage([stage],next_identity,current,archives)
