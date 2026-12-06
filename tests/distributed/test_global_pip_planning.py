@@ -202,10 +202,10 @@ def test_scoped_recipe_proofs_scale_with_independent_closures():
     task_roots = {task: [task] for task in roots}
     proofs = pool.pip_recipe_options(candidates, task_roots, set())
     assert sum(map(len, proofs.values())) == 2 * len(roots)
-    catalog = {'candidates': candidates, 'artifacts': artifacts, 'cached': []}
+    catalog = {'candidates': candidates, 'artifacts': artifacts}
     seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), proofs)
     selected, receipts = pool.choose_certified_pip_assignment(
-        catalog, roots, candidates, task_roots, set(), proofs, seed=seed)
+        catalog, roots, candidates, task_roots, set(), proofs, seed=seed, available=set(), fixed_objects=set())
     assert selected == dict.fromkeys(roots, 1)
     assert all(proofs[task][scope] == {task + '.whl': task + '-1'} for task, scope in receipts.items())
 
@@ -347,7 +347,7 @@ def test_exploration_certifies_a_mixed_seed_when_both_original_starts_are_invali
         return {'status': 'planned', 'build_groups': [],
                 'packages': [{'filename': 'shared.whl', 'sha256': sha}]}
     candidates = {first: [option('a'), option('b')], second: [option('b'), option('a')]}
-    catalog = {'candidates': candidates, 'artifacts': {'a': {'size': 1}, 'b': {'size': 2}}, 'cached': []}
+    catalog = {'candidates': candidates, 'artifacts': {'a': {'size': 1}, 'b': {'size': 2}}}
     roots = list(candidates)
     task_roots = {'joint': roots}
     proofs = pool.pip_recipe_options(candidates, task_roots, set())
@@ -355,12 +355,12 @@ def test_exploration_certifies_a_mixed_seed_when_both_original_starts_are_invali
     seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), proofs)
     assert seed == {first: 0, second: 1}
     selected, receipts = pool.choose_certified_pip_assignment(
-        catalog, roots, candidates, task_roots, set(), proofs, seed=seed)
+        catalog, roots, candidates, task_roots, set(), proofs, seed=seed, available=set(), fixed_objects=set())
     assert selected == seed
     assert proofs['joint'][receipts['joint']] == {'shared.whl': 'a'}
     with pytest.raises(ValueError, match='seed is not admissible'):
         pool.choose_certified_pip_assignment(catalog, roots, candidates, task_roots, set(), proofs,
-                                            seed=dict.fromkeys(roots, 0))
+                                            seed=dict.fromkeys(roots, 0), available=set(), fixed_objects=set())
 
 
 def test_exploration_rejects_locally_proved_but_globally_inconsistent_choices():
@@ -384,10 +384,10 @@ def test_seed_includes_build_dependencies_of_metadata_only_roots():
     roots = ['root', 'recipe']
     task_roots = {'task': ['recipe']}
     proofs = pool.pip_recipe_options(candidates, task_roots, set())
-    catalog = {'candidates': candidates, 'artifacts': {}, 'cached': []}
+    catalog = {'candidates': candidates, 'artifacts': {}}
     seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), proofs)
     assert seed == {'root': 0, 'backend': 1, 'recipe': 0}
-    selected, _ = pool.choose_certified_pip_assignment(catalog, roots, candidates, task_roots, set(), proofs, seed=seed)
+    selected, _ = pool.choose_certified_pip_assignment(catalog, roots, candidates, task_roots, set(), proofs, seed=seed, available=set(), fixed_objects=set())
     assert selected == seed
     with pytest.raises(RuntimeError, match='no certified Pip assignment'):
         pool.certified_pip_seed(catalog, roots, candidates, task_roots, {'backend'}, proofs)
@@ -478,3 +478,35 @@ def test_recipe_identity_ignores_planner_only_changes_but_binds_visible_inputs()
     assert after['pool_inputs_sha256'] == before['pool_inputs_sha256']
     task['vcs'] = ['git+https://github.com/fixture/extra.git@' + 'b' * 40]
     assert builder.effective_pool_inputs(inventory, closure, {})['recipe_inputs_sha256'] != after['recipe_inputs_sha256']
+
+
+@pytest.mark.parametrize('available,fixed,expected', [
+    ({'large'}, set(), 'large'),
+    ({'large', 'small'}, set(), 'small'),
+    (set(), {'large'}, 'large'),
+    ({'large', 'small'}, {'large'}, 'large'),
+])
+def test_pip_cost_uses_current_cas_and_marginal_selected_bytes(available, fixed, expected):
+    choices = [{'status': 'planned', 'build_groups': [],
+                'packages': [{'sha256': sha, 'filename': sha + '.whl'}]}
+               for sha in ('large', 'small')]
+    candidates = {'root': choices}
+    roots = list(candidates)
+    task_roots = {'task': roots}
+    catalog = {'candidates': candidates, 'artifacts': {'large': {'size': 10}, 'small': {'size': 1}}}
+    certified = pool.pip_recipe_options(candidates, task_roots, set())
+    seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), certified)
+    selected, receipts = pool.choose_certified_pip_assignment(
+        catalog, roots, candidates, task_roots, set(), certified, seed=seed,
+        available=available, fixed_objects=fixed)
+    assert candidates['root'][selected['root']]['packages'][0]['sha256'] == expected
+    assert certified['task'][receipts['task']] == {expected + '.whl': expected}
+
+
+def test_fixed_pip_objects_are_derived_from_the_projected_provenance():
+    inventory = {'provenance': {'python': {'changing': ['old'], 'frozen': ['keep'], 'external': ['shared']},
+                                'python-source': {'changing': ['source']},
+                                'python-exploration': {'verified-cas': ['only-explored']},
+                                'conda': {'locked': ['system']}}}
+    catalog = {'groups': {'changing': {}, 'frozen': {}}}
+    assert pool.pip_fixed_objects(inventory, catalog, {'frozen'}) == {'keep', 'shared', 'system'}

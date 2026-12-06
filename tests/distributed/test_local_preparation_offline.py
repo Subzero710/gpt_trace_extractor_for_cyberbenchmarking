@@ -71,10 +71,10 @@ class PersistentBuilderPolicyTests(unittest.TestCase):
         self.assertEqual(self.builder.TASK_COMPLETION, "/opt/swe-gym-task/build-complete.json")
         self.assertEqual(self.builder.RESOLVER_COMPLETION, "/opt/swe-gym-os-resolver-complete.json")
 
-    def test_task_scratches_skip_trim_and_warm_cache_is_persistent_builder_only(self):
-        task_script = self.builder.firstboot("echo fixture", trim=False, shared_warm_cache=True)
-        permanent_script = self.builder.firstboot("echo fixture", trim=True, shared_warm_cache=False)
-        self.assertNotIn("fstrim -av", task_script)
+    def test_task_scratches_trim_free_blocks_and_warm_cache_is_persistent_builder_only(self):
+        task_script = self.builder.firstboot("echo fixture", shared_warm_cache=True)
+        permanent_script = self.builder.firstboot("echo fixture", shared_warm_cache=False)
+        self.assertIn("fstrim -av", task_script)
         self.assertIn("GPT_TRACE_SHARED_WARM_CACHE", task_script)
         self.assertIn("/dev/vdb", task_script)
         self.assertIn("fstrim -av", permanent_script)
@@ -86,7 +86,7 @@ class PersistentBuilderPolicyTests(unittest.TestCase):
         self.assertNotIn("module['replay_task'](item,artifact,cache)", source)
         self.assertIn('prepared_setup_proof(item, cache_record)', source)
         self.assertIn('audit / "prepared-setups.json"', source)
-        self.assertIn("cache_disk=warm_cache, trim=False", source)
+        self.assertIn("cache_disk=warm_cache, serial_log=warm_serial", source)
         self.assertIn("refresh_runtime=True", source)
 
     def test_final_manifest_propagates_template_abi(self):

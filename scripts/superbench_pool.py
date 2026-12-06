@@ -10038,22 +10038,6 @@ def _pip_build_groups(key, groups, choice, frontier):
     return sorted(children)
 
 
-def _pip_cache_before_exploration(pool):
-    relative = Path('metadata/pip-cache-before-exploration.json')
-    operation = getattr(pool, 'operation_id', None)
-    previous = _native_checkpoint(pool, relative) if operation is not None else None
-    if previous is not None and previous['operation_id'] == operation:
-        cached = previous['objects']
-        if not isinstance(cached, list) or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in cached):
-            raise RuntimeError('invalid pre-exploration Pip cache inventory')
-    else:
-        cached = sorted(path.name for path in pool.objects.glob('*/*')
-                        if SHA.fullmatch(path.name) and not path.is_symlink() and path.is_file())
-    if operation is not None and not (pool.stage / relative).is_file():
-        write_new(pool.stage / relative, json.dumps({'operation_id': operation, 'objects': cached}, sort_keys=True))
-    return cached
-
-
 def _discover_pip_alternatives(groups, baseline, edges, batch, variants):
     """Prove options independently, including any newly reachable build closures."""
     candidates = {key: [{**choice, 'build_groups': sorted(edges[key])}]
@@ -10102,9 +10086,8 @@ def _discover_pip_alternatives(groups, baseline, edges, batch, variants):
     return candidates
 
 
-def _write_pip_exploration(pool, roots, groups, candidates, cached, baseline, *, deferred=()):
+def _write_pip_exploration(pool, roots, groups, candidates, baseline, *, deferred=()):
     artifacts = {}
-    available = set()
     for alternatives in candidates.values():
         for choice in alternatives:
             for package in choice.get('packages', ()):
@@ -10119,12 +10102,11 @@ def _write_pip_exploration(pool, roots, groups, candidates, cached, baseline, *,
                 raise RuntimeError('verified local Pip size differs from exploration')
             row['size'] = size
             pool.reference(sha, 'python-exploration', 'verified-cas', size)
-            available.add(sha)
         if row['size'] is None:
             raise RuntimeError('Pip exploration lacks a verified archive size: ' + sha)
         row['urls'] = sorted(row['urls'])
-    record = {'schema': 1, 'operation_id': pool.operation_id, 'roots': sorted(roots), 'groups': groups,
-              'candidates': candidates, 'artifacts': artifacts, 'cached': sorted(set(cached) & available),
+    record = {'schema': 2, 'operation_id': pool.operation_id, 'roots': sorted(roots), 'groups': groups,
+              'candidates': candidates, 'artifacts': artifacts,
               'baseline': sorted(baseline), 'metadata_only': sorted(deferred),
               'native_inputs': getattr(pool, 'native_inputs', None)}
     write_new(pool.stage / 'metadata/pip-exploration.json', json.dumps(record, sort_keys=True))
@@ -10196,10 +10178,11 @@ def pip_exploration_assignments(catalog, roots, frozen):
             yield indexes
 
 
-def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed, admissible=None):
-    """Minimize the union of new archives using the original coordinate search."""
+def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed, admissible=None, fixed_objects=()):
+    """Minimize new transfer bytes, then selected unique bytes, by coordinate search."""
     roots = tuple(roots)
     keys = sorted(candidates)
+    fixed_objects = set(fixed_objects)
     if not set(roots) <= candidates.keys() or any(not choices for choices in candidates.values()):
         raise ValueError('incomplete verified Pip candidate graph')
     for alternatives in candidates.values():
@@ -10220,9 +10203,11 @@ def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed,
         effective = {key: indexes[key] if key in reachable else 0 for key in keys}
         if admissible is not None and not admissible(effective):
             return None
-        missing = {row['sha256'] for choice in reachable.values()
-                   for row in choice.get('packages', ())} - cached
-        return (sum(artifacts[sha]['size'] for sha in missing), len(missing)), reachable
+        selected = {row['sha256'] for choice in reachable.values()
+                    for row in choice.get('packages', ())} - fixed_objects
+        missing = selected - cached
+        return (sum(artifacts[sha]['size'] for sha in missing),
+                sum(artifacts[sha]['size'] for sha in selected), len(missing), len(selected)), reachable
 
     def improve(indexes, result):
         while True:
@@ -10275,10 +10260,9 @@ def _planned_json(value):
 
 def pip_exploration_roots(inventory, catalog, published_plans):
     groups, candidates = catalog['groups'], catalog['candidates']
-    cached = set(catalog['cached'])
-    if (catalog['schema'] != 1 or catalog['operation_id'] != inventory['operation_id']
+    if (catalog['schema'] != 2 or catalog['operation_id'] != inventory['operation_id']
             or groups.keys() != candidates.keys() or not set(catalog['roots']) <= groups.keys()
-            or not cached <= inventory['objects'].keys() or any(not choices for choices in candidates.values())
+            or any(not choices for choices in candidates.values())
             or any(not set(choice['build_groups']) <= groups.keys()
                    for choices in candidates.values() for choice in choices)):
         raise RuntimeError('Pip exploration catalog differs from the admitted inventory')
@@ -10466,7 +10450,7 @@ def certified_pip_seed(catalog, roots, candidates, task_roots, frozen, certified
     return seed
 
 
-def choose_certified_pip_assignment(catalog, roots, candidates, task_roots, frozen, certified, *, seed):
+def choose_certified_pip_assignment(catalog, roots, candidates, task_roots, frozen, certified, *, seed, available, fixed_objects):
     fixed = {key: 0 for key in candidates.keys() - catalog['candidates'].keys()}
     relevant = {task: sorted(key for key in _pip_scope_reach(candidates, keys)
                              if key not in frozen and len(candidates[key]) > 1)
@@ -10487,8 +10471,9 @@ def choose_certified_pip_assignment(catalog, roots, candidates, task_roots, froz
         return chosen
 
     choices = catalog['candidates']
-    selected = _global_pip_choose(choices, roots, catalog['artifacts'], set(catalog['cached']), frozen,
-                                  seed=seed, admissible=lambda indexes: recipe_proofs(indexes) is not None)
+    selected = _global_pip_choose(choices, roots, catalog['artifacts'], available, frozen,
+                                  seed=seed, fixed_objects=fixed_objects,
+                                  admissible=lambda indexes: recipe_proofs(indexes) is not None)
     indexes = {key: choices[key].index(choice) for key, choice in selected.items()}
     proofs = recipe_proofs({**dict.fromkeys(choices, 0), **indexes})
     if proofs is None:
@@ -10541,6 +10526,21 @@ def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen):
                         raise RuntimeError('explored Pip object differs from the sealed inventory')
 
 
+def _fixed_pip_provenance(inventory, groups, frozen):
+    provenance = {category: dict(entries) for category, entries in inventory['provenance'].items()
+                  if category != 'python-exploration'}
+    for category in ('python', 'python-source'):
+        entries = provenance.setdefault(category, {})
+        for key in groups.keys() - frozen:
+            entries.pop(key, None)
+    return provenance
+
+
+def pip_fixed_objects(inventory, catalog, frozen):
+    return {sha for entries in _fixed_pip_provenance(inventory, catalog['groups'], frozen).values()
+            for rows in entries.values() for sha in rows}
+
+
 def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
     """Construct an exact inventory for one explored assignment."""
     groups, candidates, artifacts = (catalog[field] for field in ('groups', 'candidates', 'artifacts'))
@@ -10551,12 +10551,9 @@ def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
     files = {row['path']: row for row in inventory['files'] if row['path'] not in replaced}
     objects = dict(inventory['objects'])
     origins = dict(inventory['url_index'])
-    provenance = {category: dict(entries) for category, entries in inventory['provenance'].items()}
-    python = provenance.setdefault('python', {})
-    sources = provenance.setdefault('python-source', {})
-    for key in groups.keys() - frozen:
-        python.pop(key, None)
-        sources.pop(key, None)
+    provenance = _fixed_pip_provenance(inventory, groups, frozen)
+    python = provenance['python']
+    sources = provenance['python-source']
     generated = {}
     proven = {}
     for layer in layers:
@@ -10593,7 +10590,6 @@ def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
                 entries = by_group.setdefault(key, [])
                 if sha not in entries:
                     entries.append(sha)
-    provenance.pop('python-exploration', None)
     retained = {sha for entries in provenance.values() for rows in entries.values() for sha in rows}
     retired = objects.keys() - retained
     for sha in retired:
@@ -10632,10 +10628,9 @@ def verify_recipe_archives(catalog, archives):
 def acquire_pip_groups(pool, groups, *, metadata_only=()):
     """Prove the baseline and its independent alternatives before acquiring the recipe baseline."""
     ordered = dict(sorted(groups.items()))
-    cached = _pip_cache_before_exploration(pool)
     if not ordered:
         if getattr(pool, 'operation_id', None) is not None:
-            _write_pip_exploration(pool, ordered, {}, {}, cached, ())
+            _write_pip_exploration(pool, ordered, {}, {}, ())
         return
     closure_workers, metadata_workers = _pip_worker_controls()
     if (type(closure_workers) is not int or closure_workers < 1
@@ -10732,7 +10727,7 @@ def acquire_pip_groups(pool, groups, *, metadata_only=()):
             candidates = _discover_pip_alternatives(all_groups, planned, edges, batch, variants)
             _compile_alternate_pip_sources(all_groups, planned, candidates, batch)
             if getattr(pool, 'operation_id', None) is not None:
-                _write_pip_exploration(pool, ordered, all_groups, candidates, cached, planned, deferred=deferred)
+                _write_pip_exploration(pool, ordered, all_groups, candidates, planned, deferred=deferred)
             done = 0
             for layer in layers:
                 layer = [key for key in layer if key not in deferred]

@@ -1031,15 +1031,9 @@ def memory_probe_arguments(path, *, controller):
     return result
 
 
-def firstboot(body, *, trim=True, shared_warm_cache=False, memory_probe=False):
-    # Task scratch overlays are truncated/recreated between tasks, so fstrim on
-    # every warm task only burns HDD time; permanent common/repo images still trim.
-    trim_step = r'''
-    if [ "$rc" -eq 0 ] && ! template_step filesystem-trim fstrim -av; then
-        echo 'failed to trim template filesystem'
-        rc=1
-    fi
-''' if trim else ""
+def firstboot(body, *, shared_warm_cache=False, memory_probe=False):
+    # Completed work images remain allocated; discard only unused filesystem
+    # blocks before committing the completion marker.
     cache_setup = r'''
 test -b /dev/vdb
 cache_type=$(blkid -o value -s TYPE /dev/vdb 2>/dev/null || true)
@@ -1089,7 +1083,11 @@ WARM_CACHE_MOUNT=
 finish() {
     rc=$?
     trap - EXIT
-""" + trim_step + """    if test -n "$WARM_CACHE_MOUNT" && mountpoint -q "$WARM_CACHE_MOUNT"; then
+    if [ "$rc" -eq 0 ] && ! template_step filesystem-trim fstrim -av; then
+        echo 'failed to trim template filesystem'
+        rc=1
+    fi
+    if test -n "$WARM_CACHE_MOUNT" && mountpoint -q "$WARM_CACHE_MOUNT"; then
         if ! template_step warm-cache-sync sync -f "$WARM_CACHE_MOUNT"; then
             rc=1
         fi
@@ -1175,6 +1173,32 @@ def physical_bytes(paths):
             seen.add(key)
             total += info.st_blocks * 512
     return total
+
+
+def select_task_scratch(path, *, matches, completed):
+    """Find completed work before considering any incomplete attempt."""
+    from gpt_trace_transport.local_templates import safe
+    path = Path(path)
+    attempts = [(0, path)]
+    for candidate in path.parent.glob(path.stem + '.retry-*' + path.suffix):
+        number = candidate.stem.removeprefix(path.stem + '.retry-')
+        if not number.isascii() or not number.isdecimal() or int(number) < 1 or str(int(number)) != number:
+            raise RuntimeError('invalid preserved task scratch attempt: ' + str(candidate))
+        attempts.append((int(number), candidate))
+    incomplete = None
+    for _, candidate in sorted(attempts, reverse=True):
+        if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+            raise RuntimeError('unsafe preserved task scratch attempt: ' + str(candidate))
+        if not candidate.exists():
+            continue
+        safe(candidate)
+        if not matches(candidate):
+            continue
+        if completed(candidate):
+            return candidate, True
+        if incomplete is None:
+            incomplete = candidate
+    return incomplete, False
 
 
 def make_immutable(folder):
@@ -1562,7 +1586,7 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
         template_bundle_uploads = None
 
         def provision(image, boot, payload=None, *, completion=None,
-                      cache_disk=None, trim=True, serial_log=None, refresh_runtime=False, extra_uploads=()):
+                      cache_disk=None, serial_log=None, refresh_runtime=False, extra_uploads=()):
             nonlocal template_bundle_uploads
             if template_bundle_uploads is None:
                 template_bundle_uploads = template_bundle_upload_arguments(
@@ -1572,7 +1596,7 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             token = hashlib.sha256((publication["manifest_sha256"] + uuid.uuid4().hex).encode()).hexdigest()
             boot = ("export GPT_TRACE_NATIVE_ROUND=" + shlex.quote(token) + "\n"
                     "rm -f /opt/swe-gym-lite/native-requirements.json\n" + boot)
-            boot_file.write_text(firstboot(boot, trim=trim, shared_warm_cache=cache_disk is not None, memory_probe=True))
+            boot_file.write_text(firstboot(boot, shared_warm_cache=cache_disk is not None, memory_probe=True))
             argv = ["virt-customize", "--no-network", "-a", str(image)]
             if payload is not None:
                 _inject_payload(image, payload, scratch_root, cmd)
@@ -1701,6 +1725,8 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                     ]
                 else:
                     lines += [
+                        "from pathlib import Path",
+                        "Path(" + repr(TASK_COMPLETION) + ").unlink(missing_ok=True)",
                         "reusable=module['warm_task_ready'](item)",
                         "json.dump({'reusable':bool(reusable)},open('/opt/swe-gym-task/recovery.json','w'),sort_keys=True)",
                         "if reusable:",
@@ -2388,10 +2414,8 @@ PY_APT_VALIDATE
             if common_validation != {"builder_mirrors": 0, "repo_mirrors": 0, "task_sources": 0, "checkouts": 0}:
                 raise RuntimeError("common image leaked source state")
 
-            # One pair of scratch QCOW2s is reused across all contract tasks and across
-            # retries.  They live outside the staged generation, so a successful
-            # publication never needs to delete a volume.  Migrate the historical
-            # in-stage scratch pair once if an interrupted old builder left it there.
+            # Preserve historical in-stage work volumes outside the generation.
+            # Current scratch paths identify a specific task and recipe scope.
             for scratch_name in ("task-warm.qcow2",):
                 legacy = staged / scratch_name
                 current_scratch = scratch_root / scratch_name
@@ -2639,8 +2663,7 @@ PY_APT_VALIDATE
                 report("Préparation des recettes", task_index, recipe_count, "recettes", logical)
                 free_space(staged, margin)
                 task_scratch = scratch_tasks_root / ("task-" + quote(logical, safe="-_.")) / scope
-                task_scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
-                warm = task_scratch / "warm.qcow2"
+                warm_path = task_scratch / "warm.qcow2"
                 source_record = artifacts[mapping[logical]["task_source"]]
                 ckpt_name = "task-v" + str(TASK_RUNTIME_SCHEMA) + "-" + variant_key + ".json"
                 downloads = variant_downloads / (variant_key + ".json")
@@ -2663,49 +2686,47 @@ PY_APT_VALIDATE
                     print("reused verified recipe: " + logical, flush=True)
                     continue
 
-                _discard(incoming)
-                incoming.mkdir(mode=0o700)
-                (incoming / "item.json").write_text(json.dumps(item))
-                os.link(staged / source_record["path"], incoming / "source.tar.gz")
-                stage_pinned_vcs(logical, incoming)
-                wheelhouse = incoming / "pip-index"
-                wheelhouse.mkdir()
-                injected = {}
-                for filename, sha in files.items():
-                    if not filename or filename != Path(filename).name or filename in (".", ".."):
-                        raise RuntimeError("invalid scoped Pip archive filename")
-                    archive = safe(recipe_archives[sha], immutable=True)
-                    os.link(archive, wheelhouse / filename)
-                    injected[filename] = {"sha256": sha, "size": archive.stat().st_size}
-                atomic_json(incoming / "pip-inputs.json", injected)
-
+                task_scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+                safe(task_scratch, directory=True)
                 warm_boot, warm_completion = task_boot(item, source_record, scope, mode="warm")
-                warm_matches_item = (scratch_uses_common(warm) and
-                                     guest_json_optional(warm, "/opt/swe-gym-task/item.json") == item)
-                warm_ready = (warm_matches_item and
-                              completion_matches(warm, TASK_COMPLETION, warm_completion))
+                warm, warm_ready = select_task_scratch(
+                    warm_path,
+                    matches=lambda image: (scratch_uses_common(image) and
+                        guest_json_optional(image, "/opt/swe-gym-task/item.json") == item),
+                    completed=lambda image: completion_matches(image, TASK_COMPLETION, warm_completion))
                 warm_serial = audit / ("task-" + variant_key + ".warm.serial.log")
                 try:
                     if warm_ready:
                         print("reused completed task warm scratch: " + logical, flush=True)
-                    else:
+                    elif warm is not None:
+                        recovery_boot, _ = task_boot(item, source_record, scope, mode="warm-recover")
+                        print("recovering completed work from interrupted task warm scratch: " + logical, flush=True)
+                        provision(warm, recovery_boot, serial_log=warm_serial, refresh_runtime=True)
+                        recovery = guest_json_optional(warm, "/opt/swe-gym-task/recovery.json")
+                        warm_ready = (recovery == {"reusable": True} and
+                                      completion_matches(warm, TASK_COMPLETION, warm_completion))
+                    if not warm_ready:
+                        _discard(incoming)
+                        incoming.mkdir(mode=0o700)
+                        (incoming / "item.json").write_text(json.dumps(item))
+                        os.link(staged / source_record["path"], incoming / "source.tar.gz")
+                        stage_pinned_vcs(logical, incoming)
+                        wheelhouse = incoming / "pip-index"
+                        wheelhouse.mkdir()
+                        injected = {}
+                        for filename, sha in files.items():
+                            if not filename or filename != Path(filename).name or filename in (".", ".."):
+                                raise RuntimeError("invalid scoped Pip archive filename")
+                            archive = safe(recipe_archives[sha], immutable=True)
+                            os.link(archive, wheelhouse / filename)
+                            injected[filename] = {"sha256": sha, "size": archive.stat().st_size}
+                        atomic_json(incoming / "pip-inputs.json", injected)
                         warm_cache = ensure_warm_cache_volume(variant_key)
                         cache_volumes.add(warm_cache)
-                        if warm_matches_item:
-                            recovery_boot, _ = task_boot(item, source_record, scope, mode="warm-recover")
-                            print("recovering completed work from interrupted task warm scratch: " + logical, flush=True)
-                            provision(warm, recovery_boot, incoming,
-                                      cache_disk=warm_cache, trim=False,
-                                      serial_log=warm_serial, refresh_runtime=True)
-                            recovery = guest_json_optional(warm, "/opt/swe-gym-task/recovery.json")
-                            warm_ready = (recovery == {"reusable": True} and
-                                          completion_matches(warm, TASK_COMPLETION, warm_completion))
-                        if not warm_ready:
-                            warm = reset_scratch_overlay(warm, common)
-                            provision(warm, warm_boot, incoming,
-                                      completion=(TASK_COMPLETION, warm_completion),
-                                      cache_disk=warm_cache, trim=False, serial_log=warm_serial,
-                                      refresh_runtime=True)
+                        warm = reset_scratch_overlay(warm_path, common)
+                        provision(warm, warm_boot, incoming,
+                                  completion=(TASK_COMPLETION, warm_completion),
+                                  cache_disk=warm_cache, serial_log=warm_serial, refresh_runtime=True)
                 except NativeResolutionRequired as demand:
                     requested = native_tools.native_requirement_paths(demand.requirements)
                     observe_native(variant_key, requested)
@@ -2746,7 +2767,7 @@ PY_APT_VALIDATE
                 record_recipe(logical, scope, done, downloads)
                 # Per-task scratch disks remain addressable and are never truncated.
                 # A later fetch can salvage interrupted setups without reinstallation.
-                shutil.rmtree(incoming)
+                _discard(incoming)
             print(f"recipe cache volumes used={len(cache_volumes)} "
                   f"physical_bytes={physical_bytes(cache_volumes)}", flush=True)
             if native_demands:

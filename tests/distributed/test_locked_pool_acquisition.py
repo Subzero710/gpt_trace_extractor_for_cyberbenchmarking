@@ -269,8 +269,8 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
     monkeypatch.setattr(broker, 'trusted_fetch_python', lambda: 'trusted')
     def compose(template_root, base, source_root, witness, recipes, proof, inventory):
         assert witness == baseline_generation
-        assert recipes['left'] == pool.pip_assignment_identity({row['filename']: row['sha256']
-                                                               for row in (common_one, left, small)})
+        chosen = (common_two, left, large) if scenario == 'missing-object' else (common_one, left, small)
+        assert recipes['left'] == pool.pip_assignment_identity({row['filename']: row['sha256'] for row in chosen})
         assert late['sha256'] in inventory['objects']
         events.append(('compose', None))
         return final_generation
@@ -359,8 +359,6 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         plan = json.loads(raw)
         phase = 'publication' if state.get('acquisition_plan') else 'exploration'
         expected = [small] if phase == 'exploration' else [metadata_only, late]
-        if phase == 'publication' and scenario == 'missing-object':
-            expected.append(small)
         records = {row['sha256']: row for row in expected}
         assert plan['remaining_bytes'] == sum(row['download_size'] for row in records.values())
 
@@ -406,7 +404,7 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
     monkeypatch.setattr(pool, '_pip_plan_data', no_graph_validation)
     monkeypatch.setattr(pool, '_validate_pip_plan_graph', no_graph_validation)
     if scenario == 'missing-object':
-        # A storage loss after proof sealing demands only the authenticated bytes.
+        # A storage loss before locking changes cost, never the set of certified solutions.
         for path in root.rglob(small['sha256']):
             path.unlink()
     if scenario == 'lock':
@@ -424,7 +422,7 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
     manifest = json.loads(lock_bytes)
     assert manifest['generation'] == final_generation
     expected_size = late['download_size'] + metadata_only['download_size']
-    assert manifest['remaining_bytes'] == expected_size + (small['download_size'] if scenario == 'missing-object' else 0)
+    assert manifest['remaining_bytes'] == expected_size
     assert manifest['proof_generation'] == certified['generation']
     def no_functional_work(*args, **kwargs):
         pytest.fail('functional work after acquisition lock')
@@ -443,17 +441,16 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         assert broker._locked_publication_matches(manager, state, root / 'ready')
     ready, proof = broker._publish_acquisition_plan(manager, state.copy(), root, account)
     assert proof['generation'] == final_generation
-    unused = large['sha256']
+    unused = small['sha256'] if scenario == 'missing-object' else large['sha256']
     assert unused not in json.loads((ready / 'inventory.json').read_bytes())['objects']
-    assert (stage / f'objects/sha256/{unused[:2]}/{unused}').read_bytes() == payloads[unused]
+    if scenario != 'missing-object':
+        assert (stage / f'objects/sha256/{unused[:2]}/{unused}').read_bytes() == payloads[unused]
     late_path = manifest['objects'][late['sha256']]['path']
     assert (ready / late_path).read_bytes() == payloads[late['sha256']]
     assert broker._publish_acquisition_plan(manager, state.copy(), root, account) == (ready, proof)
     assert broker._plan_file(manager, state).read_bytes() == lock_bytes
     expected = [('transfer', 'exploration'), ('recipes', None), ('optimize', None), ('compose', None),
                 ('transfer', 'publication'), ('transfer', 'publication')]
-    if scenario == 'missing-object':
-        expected.append(('transfer', 'publication'))
     if scenario == 'native-round':
         expected.insert(1, ('native', None))
         assert len([event for event in events if event[0] == 'resolve']) == 6

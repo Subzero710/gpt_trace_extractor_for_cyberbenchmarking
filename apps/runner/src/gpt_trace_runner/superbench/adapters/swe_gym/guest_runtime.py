@@ -2084,11 +2084,13 @@ def freeze_downloads():
 
 
 def common_environment_ready(prefix, inventory_file, recipe_file, expected_proof):
-    temporary_files = (inventory_file.with_suffix(".json.tmp"), recipe_file.with_suffix(".json.tmp"))
+    probe_files = (inventory_file.with_suffix(".elf.json"), inventory_file.with_suffix(".headers.json"))
+    temporary_files = tuple(path.with_suffix(path.suffix + ".tmp")
+                            for path in (inventory_file, recipe_file, *probe_files))
     if (prefix.parent.is_symlink() or prefix.is_symlink() or prefix.is_mount()
             or (prefix.exists() and not prefix.is_dir())
             or any(path.is_symlink() or (path.exists() and not path.is_file())
-                   for path in (inventory_file, recipe_file, *temporary_files))):
+                   for path in (inventory_file, recipe_file, *probe_files, *temporary_files))):
         raise RuntimeError("untrusted Conda checkpoint path: " + str(prefix))
     if recipe_file.exists():
         if (prefix.is_dir() and inventory_file.is_file()
@@ -2096,10 +2098,10 @@ def common_environment_ready(prefix, inventory_file, recipe_file, expected_proof
                 and json.loads(inventory_file.read_text()) == env_inventory(prefix)):
             return True
         raise RuntimeError("committed Conda checkpoint differs; preserving " + str(prefix))
-    if prefix.exists() or inventory_file.exists() or any(path.exists() for path in temporary_files):
+    if prefix.exists() or inventory_file.exists() or any(path.exists() for path in (*probe_files, *temporary_files)):
         print("SWE-Gym rebuilding uncommitted environment: " + str(prefix), flush=True)
         inventory_file.unlink(missing_ok=True)
-        for path in temporary_files:
+        for path in (*probe_files, *temporary_files):
             path.unlink(missing_ok=True)
     return False
 
@@ -2516,6 +2518,42 @@ def verify_native_python_headers(prefix):
     return _native_requests(prefix, {('header', name) for name in profile['missing']}, profile=profile)
 
 
+def common_native_identity(manifest):
+    return hashlib.sha256(json.dumps({key: manifest[key] for key in
+        ('artifacts', 'installed_before', 'installed_after')}, sort_keys=True,
+        separators=(',', ':')).encode()).hexdigest()
+
+
+def verify_common_native(prefix, env_hash, inventory, os_identity):
+    scope = _environment_native_scope(env_hash)
+    _private_os_tools()['install_private_activation'](prefix, scope)
+    proof = {'schema': 1, 'os_identity': os_identity, 'inventory': inventory}
+    directory = ROOT / 'environments'
+
+    def committed(path):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError('unsafe native probe checkpoint')
+        return path.is_file() and json.loads(path.read_bytes()) == proof
+
+    requests = {}
+    headers = directory / (env_hash + '.headers.json')
+    if not committed(headers):
+        requests = verify_native_python_headers(prefix)
+        if not requests:
+            _durable_json(headers, proof)
+    elf = directory / (env_hash + '.elf.json')
+    errors = []
+    if not committed(elf):
+        missing = verify_native_elf(prefix, scope=scope, relocation_errors=errors)
+        for key, paths in missing.items():
+            if key in requests and requests[key] != paths:
+                raise RuntimeError('conflicting native observation identity')
+            requests[key] = paths
+        if not missing and not errors:
+            _durable_json(elf, proof)
+    return requests, errors
+
+
 def build_common(inputs):
     for folder in ("environments", "logs", "task-provenance", "wheelhouse", "caches/pip", "caches/npm", "caches/pdm", "caches/pipx"):
         (ROOT / folder).mkdir(parents=True, exist_ok=True)
@@ -2539,25 +2577,9 @@ def build_common(inputs):
     runpy.run_path(str(ROOT / 'os_packages.py'))['require_build_tools'](ROOT)
     native_requests = {}
     relocation_errors = []
-    manifest = json.loads((ROOT / 'os-manifest.json').read_bytes())
-    os_identity = hashlib.sha256(json.dumps({key: manifest[key] for key in
-        ('artifacts', 'installed_before', 'installed_after')}, sort_keys=True,
-        separators=(',', ':')).encode()).hexdigest()
+    os_identity = common_native_identity(json.loads((ROOT / 'os-manifest.json').read_bytes()))
     def check_native(prefix, env_hash, inventory):
-        scope = _environment_native_scope(env_hash)
-        _private_os_tools()['install_private_activation'](prefix, scope)
-        requests = verify_native_python_headers(prefix)
-        # The ELF proof is independent of transient acquisition observations.
-        proof = {'schema': 1, 'os_identity': os_identity, 'inventory': inventory}
-        path = ROOT / 'environments' / (env_hash + '.elf.json')
-        if path.is_symlink():
-            raise RuntimeError('unsafe ELF checkpoint')
-        errors = []
-        if not path.is_file() or json.loads(path.read_bytes()) != proof:
-            missing = verify_native_elf(prefix, scope=scope, relocation_errors=errors)
-            requests.update(missing)
-            if not missing and not errors:
-                _durable_json(path, proof)
+        requests, errors = verify_common_native(prefix, env_hash, inventory, os_identity)
         for error in errors:
             relocation_errors.append(error)
             print('SWE-Gym ELF ABI conflict: ' + error, flush=True)
@@ -2612,10 +2634,10 @@ def build_common(inputs):
         # Persist proof only after all official commands and the exact installed
         # package inventory succeeded. Atomic rename avoids torn JSON checkpoints.
         inventory = env_inventory(prefix)
-        check_native(prefix, env_hash, inventory)
         run("sync", "-f", str(prefix))
         _durable_json(inventory_file, inventory)
         _durable_json(recipe_file, recipe_proof)
+        check_native(prefix, env_hash, inventory)
     # Missing libraries take precedence over the ABI decision, not over its
     # evidence. The broker acquires the signed closure and reruns the probes.
     # No complete template or ELF checkpoint is written for a rejected ABI.

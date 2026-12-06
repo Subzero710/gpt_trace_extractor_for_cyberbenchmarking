@@ -1536,6 +1536,30 @@ def _exploration_objects(root, state):
     return root / ('explored-objects-' + identifier(state['operation_id']))
 
 
+def _available_pip_objects(donor, inventory, catalog, retained):
+    """Measure admitted local bytes after the exploration, not before it."""
+    artifacts = catalog['artifacts']
+    available = set()
+    for row in inventory['files']:
+        sha = row['sha256']
+        if sha not in artifacts or not (row == inventory['objects'].get(sha)
+                                        or row['path'].startswith('downloads/')):
+            continue
+        path = donor / pool_relative(row['path'])
+        if path.exists() or path.is_symlink():
+            if safe(path, immutable=True).stat().st_size != artifacts[sha]['size']:
+                raise RuntimeError('explored Pip object size differs: ' + sha)
+            available.add(sha)
+    for sha, record in sorted(artifacts.items()):
+        identifier(sha)
+        path = retained / pool_relative(f'objects/sha256/{sha[:2]}/{sha}')
+        if path.exists() or path.is_symlink():
+            if safe(path, immutable=True).stat().st_size != record['size']:
+                raise RuntimeError('retained Pip object size differs: ' + sha)
+            available.add(sha)
+    return available
+
+
 def _stage_pip_assignment(state, root, candidate, donor, inventory, projected, generated):
     if projected is inventory:
         return candidate, donor, inventory
@@ -1559,9 +1583,19 @@ def _stage_pip_assignment(state, root, candidate, donor, inventory, projected, g
                 path.parent.mkdir(parents=True, exist_ok=True)
                 atomic_json(path, generated[name])
             elif name in files:
-                source = safe(donor / pool_relative(name), immutable=True)
-                if files[name] != row or source.stat().st_size != row['size']:
+                if files[name] != row:
                     raise RuntimeError('explored file differs from its retained input: ' + name)
+                source = donor / pool_relative(name)
+                if not (source.exists() or source.is_symlink()):
+                    # Only registered archive bytes can be absent from an
+                    # otherwise sealed inventory and acquired by the plan.
+                    obj = projected['objects'].get(row['sha256'])
+                    if (obj is not None and obj['size'] == row['size']
+                            and (obj == row or name.startswith('downloads/'))):
+                        continue
+                source = safe(source, immutable=True)
+                if source.stat().st_size != row['size']:
+                    raise RuntimeError('explored file size differs: ' + name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 os.link(source, path)
             elif projected['objects'].get(row['sha256']) != row:
@@ -1617,9 +1651,11 @@ def _lock_acquisition_plan(manager, state, root, migration):
         donor, inventory = _candidate_inventory(root, state, explored)
         sources, catalog, plans, roots, candidates, task_roots, frozen = _pip_exploration_inputs(
             manager, state, donor, inventory)
+        available_objects = _available_pip_objects(donor, inventory, catalog, _exploration_objects(root, state))
         indexes, recipes = sources.choose_certified_pip_assignment(
             catalog, roots, candidates, task_roots, frozen, certified['recipes'],
-            seed=certified['optimizer_seed'])
+            seed=certified['optimizer_seed'], available=available_objects,
+            fixed_objects=sources.pip_fixed_objects(inventory, catalog, frozen))
         projected, generated = sources.project_pip_inventory(inventory, catalog, plans, indexes, frozen)
         candidate, stage, projected = _stage_pip_assignment(
             state, root, explored, donor, inventory, projected, generated)

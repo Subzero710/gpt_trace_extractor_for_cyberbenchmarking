@@ -721,3 +721,77 @@ def test_completed_task_cache_uses_the_environment_native_scope():
     assert builder.compatible_task_native_inputs(previous, current, 'independent-env', packages)
     assert not builder.compatible_task_native_inputs(previous, current, 'blocked-env', packages)
     assert not builder.compatible_task_native_inputs(previous, base, 'independent-env', packages)
+
+
+def test_common_native_probes_are_independently_committed(tmp_path, monkeypatch):
+    runtime = load(ADAPTER / 'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', tmp_path)
+    (tmp_path / 'environments').mkdir()
+    prefix = tmp_path / 'prefix'
+    manifest, changed = _additive_manifest_fixture()
+    inventory = {'conda_explicit': 'fixture', 'pip_freeze': 'fixture'}
+    calls = []
+    monkeypatch.setattr(runtime, '_private_os_tools', lambda: {
+        'install_private_activation': lambda prefix, scope: None,
+        'native_scope': packages.native_scope})
+    missing = {'header:fixture.h': ['usr/include/fixture.h']}
+    def headers(_):
+        calls.append('headers')
+        return dict(missing)
+    def elf(_, **kwargs):
+        calls.append('elf')
+        return {}
+    monkeypatch.setattr(runtime, 'verify_native_python_headers', headers)
+    monkeypatch.setattr(runtime, 'verify_native_elf', elf)
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == (missing, [])
+    assert calls == ['headers', 'elf']
+    assert not (tmp_path / 'environments/env.headers.json').exists()
+    assert (tmp_path / 'environments/env.elf.json').is_file()
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == (missing, [])
+    assert calls == ['headers', 'elf', 'headers']
+    missing.clear()
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == ({}, [])
+    assert calls == ['headers', 'elf', 'headers', 'headers']
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == ({}, [])
+    assert calls == ['headers', 'elf', 'headers', 'headers']
+    # Provider observations alone do not alter any native package bytes.
+    observations = {**manifest, 'native_headers': {'fixture': {'paths': ['usr/include/fixture.h']}}}
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(observations)) == ({}, [])
+    assert len(calls) == 4
+    # New system inputs must not be certified by the old proof.
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(changed)) == ({}, [])
+    assert calls[-2:] == ['headers', 'elf']
+    assert len(calls) == 6
+
+
+def test_task_scratch_selection_recovers_completed_retry_before_newer_partial(tmp_path):
+    if os.geteuid() != 0:
+        pytest.skip('root-owned scratch fixture required')
+    builder = load(ROOT / 'scripts/build_local_templates.py')
+    initial = write(tmp_path / 'warm.qcow2', b'old inputs')
+    completed = write(tmp_path / 'warm.retry-1.qcow2', b'complete')
+    partial = write(tmp_path / 'warm.retry-2.qcow2', b'partial')
+    def matches(path):
+        return path != initial
+    def ready(path):
+        return path == completed
+    assert builder.select_task_scratch(initial, matches=matches, completed=ready) == (completed, True)
+    assert builder.select_task_scratch(initial, matches=matches, completed=lambda path: False) == (partial, False)
+    assert builder.select_task_scratch(initial, matches=lambda path: False, completed=ready) == (None, False)
+    assert initial.read_bytes() == b'old inputs'
+    assert completed.read_bytes() == b'complete'
+    assert partial.read_bytes() == b'partial'
+
+
+def test_uncommitted_conda_environment_cannot_reuse_native_probes(tmp_path):
+    runtime = load(ADAPTER / 'guest_runtime.py')
+    prefix = tmp_path / 'prefix'
+    prefix.mkdir()
+    inventory = tmp_path / 'env.json'
+    recipe = tmp_path / 'env.recipe.json'
+    probes = [inventory.with_suffix('.elf.json'), inventory.with_suffix('.headers.json')]
+    for path in (inventory, *probes):
+        path.write_text('{}')
+    assert not runtime.common_environment_ready(prefix, inventory, recipe, {})
+    assert prefix.is_dir()
+    assert not any(path.exists() for path in (inventory, *probes))
