@@ -770,6 +770,25 @@ def _environment_native_scope(env_hash):
     return _private_os_tools()['native_scope']('environment', env_hash)
 
 
+def install_recipe_wheelhouse():
+    source = TASK_INPUT_ROOT / 'pip-index'
+    manifest = TASK_INPUT_ROOT / 'pip-inputs.json'
+    destination = ROOT / 'caches/pip-index'
+    if (source.is_symlink() or not source.is_dir() or manifest.is_symlink()
+            or destination.is_symlink() or not destination.is_dir() or any(destination.iterdir())):
+        raise RuntimeError('invalid isolated recipe wheelhouse')
+    files = _wheel_files(json.loads(manifest.read_bytes()))
+    if {path.name for path in source.iterdir()} != files.keys():
+        raise RuntimeError('recipe wheelhouse differs from the admitted file population')
+    for filename, record in files.items():
+        path = source / filename
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size != record['size']
+                or stream_digest(path) != record['sha256']):
+            raise RuntimeError('recipe archive differs from its admitted bytes: ' + filename)
+    destination.rmdir()
+    os.rename(source, destination)
+
+
 def runtime_environment(item, *, offline):
     env = _private_os_tools()['private_library_environment'](
         _environment_native_scope(item['env_hash']), build_limits(),

@@ -159,3 +159,50 @@ def test_up_restarts_only_stale_broker(tmp_path, monkeypatch, stale):
     monkeypatch.setattr(dispatcher, '_broker_source_identity', lambda: expected)
     dispatcher._start_current_broker(cfg)
     assert commands.count('restart') == int(stale)
+
+
+def test_native_exploration_accumulates_requests_and_stops_on_repetition(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    state = {'operation_id': 'a' * 64, 'attempt': 1, 'phase': 'running'}
+    manager = SimpleNamespace(source_root=dispatcher.ROOT, lock=nullcontext,
+                              _containers=lambda state: [])
+    manager._read = lambda _: state.copy()
+    manager._write = state.update
+    monkeypatch.setattr(preparation.JobScope, 'members', lambda state: [])
+    first = {'header:first.h': ['usr/include/first.h']}
+    second = {'tool:other': ['usr/bin/other']}
+    retained = tmp_path / preparation._incoming_name(state)
+    state = preparation._record_native_exploration(
+        manager, state, preparation.NativeResolutionRequired(first), retained=retained)
+    state = preparation._record_native_exploration(
+        manager, state, preparation.NativeResolutionRequired(second))
+    assert state['native_requests'] == {**first, **second}
+    assert state['exploration_round'] == 2
+    assert state['exploration_retained'] == [retained.name]
+    with pytest.raises(RuntimeError, match='made no progress.*first'):
+        preparation._record_native_exploration(manager, state, preparation.NativeResolutionRequired(first))
+    assert 'exploration_proof' not in state
+    assert 'acquisition_plan' not in state
+
+
+def test_completed_exploration_cannot_be_reentered(tmp_path):
+    state = {'exploration_proof': 'a' * 64}
+    with pytest.raises(RuntimeError, match='cannot reopen completed exploration'):
+        preparation._explore_preparation(None, state, tmp_path, None, None)
+    with pytest.raises(RuntimeError, match='requires completed'):
+        preparation._lock_acquisition_plan(None, {}, tmp_path, None)
+
+
+def test_locked_plan_rejects_changed_manifest_before_publication(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    state = {'operation_id': 'a' * 64, 'acquisition_plan': 'b' * 64}
+    manager = SimpleNamespace(root=tmp_path)
+    path = preparation._plan_file(manager, state)
+    path.parent.mkdir()
+    preparation.atomic_json(path, {'schema': 1})
+    monkeypatch.setattr(preparation, 'safe', lambda path, **kwargs: path)
+    with pytest.raises(RuntimeError, match='locked acquisition plan identity differs'):
+        preparation._publish_acquisition_plan(manager, state, tmp_path / 'unused', None)

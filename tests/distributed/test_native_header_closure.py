@@ -545,20 +545,43 @@ def test_effective_pool_identity_excludes_progress_but_not_payload():
                  'files': [row, {'path': 'metadata/fetch-progress.json', 'sha256': sha, 'size': 7}]}
     closure = {'requested': ['fixture'], 'resolved': [{'package': 'fixture', 'architecture': 'all', 'version': '1', 'sha256': sha}],
                'golden_dpkg_status_sha256': sha, 'golden_package_inventory_sha256': sha}
-    first = builder.effective_pool_inputs(inventory, closure)
+    first = builder.effective_pool_inputs(inventory, closure, {})
     inventory['files'][-1]['size'] = 8
     closure['historical_suites'] = ['changed transfer metadata']
-    assert builder.effective_pool_inputs(inventory, closure) == first
+    assert builder.effective_pool_inputs(inventory, closure, {}) == first
     closure['native_discovery'] = {'providers': {'header:fixture.h': {'paths': ['usr/include/fixture.h']}}}
-    proof = builder.effective_pool_inputs(inventory, closure)
+    proof = builder.effective_pool_inputs(inventory, closure, {})
     assert proof['pool_inputs_sha256'] == first['pool_inputs_sha256']
     assert proof['apt_validation_sha256'] != first['apt_validation_sha256']
     closure['resolved'][0]['version'] = '2'
-    second = builder.effective_pool_inputs(inventory, closure)
+    second = builder.effective_pool_inputs(inventory, closure, {})
     assert second['nonapt_inputs_sha256'] == first['nonapt_inputs_sha256']
     assert second['pool_inputs_sha256'] != first['pool_inputs_sha256']
     inventory['task_plan']['fixture'] = {'repo': 'owner/repo'}
-    assert builder.effective_pool_inputs(inventory, closure)['nonapt_inputs_sha256'] != second['nonapt_inputs_sha256']
+    assert builder.effective_pool_inputs(inventory, closure, {})['nonapt_inputs_sha256'] != second['nonapt_inputs_sha256']
+
+
+def test_recipe_reuse_tracks_the_exact_wheelhouse_across_native_discovery():
+    builder = load(ROOT / 'scripts/build_local_templates.py')
+    kept = hashlib.sha256(b'wheel loaded by the guest').hexdigest()
+    cached = hashlib.sha256(b'explored wheel outside the guest').hexdigest()
+    objects = {sha: {'path': f'objects/sha256/{sha[:2]}/{sha}', 'sha256': sha, 'size': 30}
+               for sha in (kept, cached)}
+    plan = {'path': 'metadata/pip-plan-fixture.json', 'sha256': kept, 'size': 59}
+    inventory = {'provenance': {'python': {'fixture': [kept]}}, 'objects': objects,
+                 'url_index': {}, 'task_plan': {}, 'environment_plan': {}, 'git_plan': {},
+                 'conda_transactions': {}, 'conda_lock_sha256': kept, 'files': [plan]}
+    closure = {'requested': [], 'resolved': [], 'golden_dpkg_status_sha256': kept,
+               'golden_package_inventory_sha256': kept}
+    filename = 'fixture-1-py3-none-any.whl'
+    before = builder.effective_pool_inputs(inventory, closure, {filename: kept})
+    inventory['provenance']['python-exploration'] = {'verified-cas': [cached]}
+    plan['sha256'] = cached
+    after = builder.effective_pool_inputs(inventory, closure, {filename: kept})
+    assert before['nonapt_inputs_sha256'] != after['nonapt_inputs_sha256']
+    assert before['recipe_inputs_sha256'] == after['recipe_inputs_sha256']
+    replaced = builder.effective_pool_inputs(inventory, closure, {filename: cached})
+    assert replaced['recipe_inputs_sha256'] != after['recipe_inputs_sha256']
 
 
 def _additive_manifest_fixture():
@@ -676,3 +699,17 @@ def test_completed_common_donor_requires_unchanged_inputs_and_independent_copy(t
     with pytest.raises(RuntimeError, match='bytes differ'):
         builder._copy_completed_common(common,tmp_path/'bad.qcow2','0'*64,margin=0)
     assert not (tmp_path/'bad.qcow2').exists()
+
+
+def test_completed_task_cache_uses_the_environment_native_scope():
+    builder = load(ROOT / 'scripts/build_local_templates.py')
+    previous, base = _additive_manifest_fixture()
+    private_scope = packages.native_scope('environment', 'blocked-env')
+    private_key = 'soname:libfixture.so#' + private_scope
+    private_record = {'package': 'fixture-private', 'private_libraries': {private_key: {'sha256': 'd' * 64}}}
+    current = {**previous, 'artifacts': {**previous['artifacts'], 'private.deb': private_record},
+               'native_headers': {private_key: {'placement': 'isolated'}}}
+
+    assert builder.compatible_task_native_inputs(previous, current, 'independent-env', packages)
+    assert not builder.compatible_task_native_inputs(previous, current, 'blocked-env', packages)
+    assert not builder.compatible_task_native_inputs(previous, base, 'independent-env', packages)

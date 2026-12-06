@@ -29,6 +29,33 @@ pool = load(ROOT / 'scripts/superbench_pool.py')
 guest = load(ADAPTER / 'os_packages.py')
 
 
+def test_recipe_guest_sees_only_exact_admitted_archives(tmp_path, monkeypatch):
+    runtime = load(ADAPTER / 'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', tmp_path / 'guest')
+    monkeypatch.setattr(runtime, 'TASK_INPUT_ROOT', tmp_path / 'incoming')
+    input_dir = runtime.TASK_INPUT_ROOT / 'pip-index'
+    input_dir.mkdir(parents=True)
+    destination = runtime.ROOT / 'caches/pip-index'
+    destination.mkdir(parents=True)
+    payload = b'verified recipe archive'
+    archive = input_dir / 'fixture-1-py3-none-any.whl'
+    archive.write_bytes(payload)
+    receipt = {archive.name: {'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload)}}
+    (runtime.TASK_INPUT_ROOT / 'pip-inputs.json').write_text(json.dumps(receipt))
+    outside = input_dir / 'unrelated.whl'
+    outside.write_bytes(b'other recipe input')
+    with pytest.raises(RuntimeError, match='admitted file population'):
+        runtime.install_recipe_wheelhouse()
+    outside.unlink()
+    archive.write_bytes(b'x' * len(payload))
+    with pytest.raises(RuntimeError, match='admitted bytes'):
+        runtime.install_recipe_wheelhouse()
+    archive.write_bytes(payload)
+    runtime.install_recipe_wheelhouse()
+    assert {path.name: path.read_bytes() for path in destination.iterdir()} == {archive.name: payload}
+    assert not input_dir.exists()
+
+
 def test_pinned_base_and_environment_roots():
     pins = json.loads((ADAPTER / 'pins.json').read_bytes())
     contract = json.loads((ADAPTER / 'contract.json').read_bytes())
@@ -278,11 +305,11 @@ def test_shared_capture_invalidates_on_environment_and_context(tmp_path):
     assert first != runtime._capture_cache_identity('a'*64, req, {'pip_freeze':'a'}, {'CFLAGS':'-O0'})
 
 
-def test_native_repair_has_no_revision_allowlist():
+def test_artifact_donor_has_no_revision_allowlist():
     import ast
     path = ROOT/'apps/workstation-broker/src/workstation_broker/preparation.py'
     tree = ast.parse(path.read_text())
-    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_native_apt_repair_compatible')
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_metadata_artifact_compatible')
     assert not any(isinstance(item, ast.Constant) and isinstance(item.value, str)
                    and len(item.value) == 64 and all(char in '0123456789abcdef' for char in item.value)
                    for item in ast.walk(node))

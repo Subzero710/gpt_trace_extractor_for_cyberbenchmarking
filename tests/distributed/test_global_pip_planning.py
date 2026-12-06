@@ -54,17 +54,9 @@ def candidate(tmp_path):
     selected._pip_cache_context.cleanup()
 
 
-def test_global_minimizes_distinct_sha_without_mutating_requirements(candidate):
-    left0={'status':'planned','packages':[record('common','1'),record('left','1')]}
-    left1={'status':'planned','packages':[record('common','2'),record('left','1')]}
-    right={'status':'planned','packages':[record('common','2'),record('right','1')]}
-    chosen=pool._global_pip_choose(candidate,{'left':[left0,left1],'right':[right]})
-    assert chosen['left'] is left1
-    assert len(set().union(*(pool._global_pip_artifacts(x) for x in chosen.values()))) == 3
-    assert pool._global_pip_choose(candidate,{'left':[left0,left1],'right':[right]},locked={'left':left0})['left'] is left0
-
-
-def test_global_plans_all_before_materialization_and_coalesces_hashes(tmp_path, candidate):
+@pytest.mark.parametrize('variants', [1, 2])
+def test_exploration_proves_alternatives_and_acquires_only_the_baseline(tmp_path, candidate, variants):
+    candidate.operation_id = 'a' * 64
     env=target()
     (tmp_path/'metadata').mkdir()
     initial={'left':group(env,'left'),'right':group(env,'right')}
@@ -92,6 +84,7 @@ def test_global_plans_all_before_materialization_and_coalesces_hashes(tmp_path, 
             _pool.reference(row['sha256'],'python',key,len(blob))
         return rows
     with patch.object(pool,'_pip_worker_controls',return_value=(2,2)), \
+         patch.object(pool,'_global_pip_policy',return_value=variants), \
          patch.object(pool,'_native_resolve_registry',side_effect=resolve), \
          patch.object(pool,'_materialize_solution',side_effect=materialize), \
          patch.object(pool,'_resolver_runtime_identity',return_value={'test':'sealed'}):
@@ -99,9 +92,12 @@ def test_global_plans_all_before_materialization_and_coalesces_hashes(tmp_path, 
     assert sum(1 for event in events if event[0]=='download') == 2
     plans=[json.loads((tmp_path/'metadata'/('pip-plan-'+key+'.json')).read_text()) for key in initial]
     versions=[{row['name']:row['version'] for row in plan['packages']} for plan in plans]
-    assert versions[0]['common']==versions[1]['common']
-    assert len({row['sha256'] for plan in plans for row in plan['packages']}) == 3
-    assert len(list(candidate.objects.glob('*/*'))) == 3
+    assert [version['common'] for version in versions] == ['1', '2']
+    count = 4
+    assert len({row['sha256'] for plan in plans for row in plan['packages']}) == count
+    assert len(list(candidate.objects.glob('*/*'))) == count
+    catalog = json.loads((tmp_path/'metadata/pip-exploration.json').read_bytes())
+    assert any(len(options) > 1 for options in catalog['candidates'].values()) == (variants > 1)
 
 
 def test_failed_required_planning_publishes_nothing(tmp_path, candidate):
@@ -119,6 +115,99 @@ def test_failed_required_planning_publishes_nothing(tmp_path, candidate):
         pool.acquire_pip_groups(candidate,groups)
     assert not list((tmp_path/'metadata').glob('pip-plan-*.json'))
     assert not list(candidate.objects.glob('*/*'))
+
+
+def test_trial_preference_changes_the_real_registry_candidate_order(candidate, monkeypatch):
+    env = target()
+    active = group(env, 'demo')
+    planned = {
+        'first': {'status': 'planned', 'packages': [record('demo', '10')]},
+        'second': {'status': 'planned', 'packages': [record('demo', '2')]},
+        'third': {'status': 'planned', 'packages': [record('demo', '4')]},
+    }
+    Version = pool._packaging_symbols()[2]
+
+    def release_index(*args, **kwargs):
+        return [(Version(version), {'name': 'demo', 'kind': 'wheel', 'version': version,
+                                    'item': {'yanked': False}}) for version in ('2', '4', '10')]
+
+    monkeypatch.setattr(pool, '_registry_release_candidates', release_index)
+    roots = [pool._parse_registry_requirement('demo>=1')]
+    for variant, version in enumerate(('2', '4'), start=1):
+        preferences = pool._pip_trial_preferences('first', active, planned, variant)
+        assert preferences == {'demo': [version]}
+        ranked = pool._candidate_versions(candidate, 'demo', roots, [], env,
+                                          preferred_versions=preferences, include_all=True)
+        assert ranked[0]['version'] == version
+
+
+def test_optimizer_combines_independent_choices_and_counts_shared_archives_once():
+    def option(*names, children=()):
+        return {'status': 'planned', 'packages': [{'sha256': name} for name in names],
+                'build_groups': list(children)}
+
+    candidates = {
+        'first': [option('shared'), option('expensive')],
+        'second': [option('original'), option('new')],
+        'third': [option('original'), option('shared')],
+        'unused': [option('unrelated')],
+    }
+    sizes = {'shared': 3, 'expensive': 15, 'original': 8, 'new': 2, 'unrelated': 11}
+    artifacts = {sha: {'size': size} for sha, size in sizes.items()}
+    roots = ['first', 'second', 'third']
+    selected = pool._global_pip_choose(candidates, roots, artifacts, set(), seed=dict.fromkeys(candidates, 0))
+    assert selected == {'first': candidates['first'][0], 'second': candidates['second'][1],
+                        'third': candidates['third'][1]}
+    constrained = pool._global_pip_choose(candidates, roots, artifacts, set(), {'second'}, seed=dict.fromkeys(candidates, 0))
+    assert constrained['second'] == candidates['second'][0]
+    cyclic = {'first': [option('original'), option('new', children=['build'])],
+              'build': [option('shared', children=['first'])]}
+    assert pool._global_pip_choose(cyclic, ['first'], artifacts, set(), seed=dict.fromkeys(cyclic, 0)) == {'first': cyclic['first'][0]}
+
+
+def test_optimizer_only_considers_complete_recipe_proofs():
+    def option(sha, *, children=(), status='planned'):
+        return {'status': status, 'packages': [{'sha256': sha}] if sha else [], 'build_groups': list(children)}
+
+    candidates = {'left': [option('large'), option('shared', children=['backend'])],
+                  'right': [option('medium'), option('shared')],
+                  'backend': [option(None, status='optional-failed'), option('small'),
+                              option('small', children=['left'])],
+                  'unreachable': [option('medium'), option('large')]}
+    catalog = {'candidates': candidates}
+    roots = ['left', 'right']
+    assignments = list(pool.pip_exploration_assignments(catalog, roots, set()))
+    assert assignments == [{'left': 0, 'right': 0}, {'left': 0, 'right': 1},
+                           {'left': 1, 'backend': 1, 'right': 0}, {'left': 1, 'backend': 1, 'right': 1}]
+    assert list(pool.pip_exploration_assignments(catalog, roots, {'right'})) == assignments[::2]
+    artifacts = {sha: {'size': size} for sha, size in [('large', 12), ('medium', 8), ('shared', 4), ('small', 1)]}
+    certified = {pool.pip_assignment_identity(row) for row in assignments[:2]}
+    selected = pool._global_pip_choose(
+        candidates, roots, artifacts, set(), seed=dict.fromkeys(candidates, 0),
+        admissible=lambda indexes: pool.pip_assignment_identity({key: indexes[key] for key in roots}) in certified)
+    assert selected == {'left': candidates['left'][0], 'right': candidates['right'][1]}
+
+
+def test_scoped_recipe_proofs_scale_with_independent_closures():
+    roots = [str(index) for index in range(343)]
+    artifacts = {}
+    candidates = {}
+    for key in roots:
+        candidates[key] = []
+        for index in range(2):
+            sha = f'{key}-{index}'
+            artifacts[sha] = {'size': 2 - index}
+            candidates[key].append({'status': 'planned', 'build_groups': [],
+                                    'packages': [{'filename': key + '.whl', 'sha256': sha}]})
+    task_roots = {task: [task] for task in roots}
+    proofs = pool.pip_recipe_options(candidates, task_roots, set())
+    assert sum(map(len, proofs.values())) == 2 * len(roots)
+    catalog = {'candidates': candidates, 'artifacts': artifacts, 'cached': []}
+    seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), proofs)
+    selected, receipts = pool.choose_certified_pip_assignment(
+        catalog, roots, candidates, task_roots, set(), proofs, seed=seed)
+    assert selected == dict.fromkeys(roots, 1)
+    assert all(proofs[task][scope] == {task + '.whl': task + '-1'} for task, scope in receipts.items())
 
 
 def test_build_graph_cycle_refused_before_materialization():
@@ -146,16 +235,6 @@ def test_incompatible_literal_pin_has_empty_domain_without_pypi(candidate):
     with patch.object(pool,'_registry_release_candidates',side_effect=AssertionError('unexpected full PyPI index')), \
          patch.object(pool,'_registry_exact_release_candidate',side_effect=AssertionError('unexpected exact PyPI query')):
         assert pool._candidate_versions(candidate,'botocore',reqs,[],env)==[]
-
-
-def test_size_hint_breaks_equal_archive_count_ties(candidate):
-    small=record('shared','1'); small['download_size']=123
-    large=record('shared','2'); large['download_size']=5000
-    unique=record('unique','1'); unique['download_size']=100
-    choices={'left':[{'status':'planned','packages':[large]},
-                     {'status':'planned','packages':[small]}],
-             'right':[{'status':'planned','packages':[unique]}]}
-    assert pool._global_pip_choose(candidate,choices)['left']['packages'][0]['version']=='1'
 
 
 def test_recursive_build_dependency_resolved_before_parent_publication(tmp_path, candidate):
@@ -197,15 +276,6 @@ def test_recursive_build_dependency_resolved_before_parent_publication(tmp_path,
     assert (tmp_path/'metadata'/('pip-plan-'+child_key+'.json')).exists()
     parent=json.loads((tmp_path/'metadata/pip-plan-root.json').read_text())
     assert child_key in parent['build_plans']
-
-
-def test_total_bytes_precede_number_of_archives_when_sizes_verified(candidate):
-    huge=record('huge','1'); huge['download_size']=30000
-    little1=record('little1','1'); little1['download_size']=100
-    little2=record('little2','1'); little2['download_size']=200
-    alternatives={'one':[{'status':'planned','packages':[huge]},
-                         {'status':'planned','packages':[little1,little2]}]}
-    assert len(pool._global_pip_choose(candidate,alternatives)['one']['packages'])==2
 
 
 def test_phase_budget_rejects_before_any_materialization(tmp_path, candidate):
@@ -269,3 +339,142 @@ def test_missing_pypi_size_refuses_materialization(tmp_path, candidate):
     with pytest.raises(RuntimeError, match='size unavailable'):
         pool._publish_pip_materialization_plan(candidate, initial, selected, initial, {},
                                               pool._pip_plan_checkpoint(candidate, initial))
+
+
+def test_exploration_certifies_a_mixed_seed_when_both_original_starts_are_invalid():
+    first, second = 'first', 'second'
+    def option(sha):
+        return {'status': 'planned', 'build_groups': [],
+                'packages': [{'filename': 'shared.whl', 'sha256': sha}]}
+    candidates = {first: [option('a'), option('b')], second: [option('b'), option('a')]}
+    catalog = {'candidates': candidates, 'artifacts': {'a': {'size': 1}, 'b': {'size': 2}}, 'cached': []}
+    roots = list(candidates)
+    task_roots = {'joint': roots}
+    proofs = pool.pip_recipe_options(candidates, task_roots, set())
+    assert len(proofs['joint']) == 2
+    seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), proofs)
+    assert seed == {first: 0, second: 1}
+    selected, receipts = pool.choose_certified_pip_assignment(
+        catalog, roots, candidates, task_roots, set(), proofs, seed=seed)
+    assert selected == seed
+    assert proofs['joint'][receipts['joint']] == {'shared.whl': 'a'}
+    with pytest.raises(ValueError, match='seed is not admissible'):
+        pool.choose_certified_pip_assignment(catalog, roots, candidates, task_roots, set(), proofs,
+                                            seed=dict.fromkeys(roots, 0))
+
+
+def test_exploration_rejects_locally_proved_but_globally_inconsistent_choices():
+    def option(sha):
+        return {'status': 'planned', 'build_groups': [], 'packages': [{'filename': 'shared.whl', 'sha256': sha}]}
+    candidates = {'shared': [option('a'), option('b')]}
+    roots = list(candidates)
+    task_roots = {'left': roots, 'right': roots}
+    proofs = {'left': [pool.pip_assignment_identity({'shared.whl': 'a'})],
+              'right': [pool.pip_assignment_identity({'shared.whl': 'b'})]}
+    with pytest.raises(RuntimeError, match='no globally consistent'):
+        pool.certified_pip_seed({'candidates': candidates}, roots, candidates, task_roots, set(), proofs)
+
+
+def test_seed_includes_build_dependencies_of_metadata_only_roots():
+    def option(children=(), status='planned'):
+        return {'status': status, 'build_groups': list(children), 'packages': []}
+    candidates = {'root': [option(['backend'])],
+                  'backend': [option(status='optional-failed'), option(), option(['root'])],
+                  'recipe': [option()]}
+    roots = ['root', 'recipe']
+    task_roots = {'task': ['recipe']}
+    proofs = pool.pip_recipe_options(candidates, task_roots, set())
+    catalog = {'candidates': candidates, 'artifacts': {}, 'cached': []}
+    seed = pool.certified_pip_seed(catalog, roots, candidates, task_roots, set(), proofs)
+    assert seed == {'root': 0, 'backend': 1, 'recipe': 0}
+    selected, _ = pool.choose_certified_pip_assignment(catalog, roots, candidates, task_roots, set(), proofs, seed=seed)
+    assert selected == seed
+    with pytest.raises(RuntimeError, match='no certified Pip assignment'):
+        pool.certified_pip_seed(catalog, roots, candidates, task_roots, {'backend'}, proofs)
+
+
+def test_seed_constraint_join_matches_exhaustive_feasibility_on_small_graphs():
+    from itertools import product
+    from random import Random
+
+    random = Random(213)
+    for _ in range(160):
+        keys = ['a', 'b', 'c', 'd']
+        candidates = {key: [{'status': 'planned', 'build_groups': [],
+                            'packages': [{'filename': 'shared.whl', 'sha256': str(index ^ random.randrange(2))}]}
+                           for index in range(2)] for key in keys}
+        task_roots = {str(number): sorted(random.sample(keys, random.randint(1, len(keys))))
+                      for number in range(4)}
+        frozen = {key for key in keys if random.randrange(5) == 0}
+        proofs = {}
+        for task, roots in task_roots.items():
+            options = []
+            for row in pool.pip_exploration_assignments({'candidates': candidates}, roots, frozen):
+                files = pool._pip_recipe_wheelhouse(candidates, roots, row)
+                if files is not None and random.randrange(3):
+                    options.append(pool.pip_assignment_identity(files))
+            proofs[task] = options
+        expected = []
+        for values in product(*[(0,) if key in frozen else (0, 1) for key in keys]):
+            indexes = dict(zip(keys, values))
+            if all(pool._pip_recipe_proof(candidates, roots, indexes) in proofs[task]
+                   for task, roots in task_roots.items()):
+                expected.append(indexes)
+        if expected:
+            assert pool.certified_pip_seed({'candidates': candidates}, keys, candidates, task_roots, frozen, proofs) in expected
+        else:
+            with pytest.raises(RuntimeError, match='no certified Pip assignment|no globally consistent'):
+                pool.certified_pip_seed({'candidates': candidates}, keys, candidates, task_roots, frozen, proofs)
+
+
+def test_projection_of_baseline_removes_unused_exploration_objects_without_revalidating(monkeypatch):
+    env = target()
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'test': 'sealed'})
+    spec = group(env, 'demo')
+    key = pool.pip_group_key(env, spec['requirements'], spec['constraints'], False)
+    first, second = record('demo', '1'), record('demo', '2')
+    choices = [{'status': 'planned', 'packages': [row], 'build_groups': []} for row in (first, second)]
+    artifacts = {row['sha256']: {'size': row['download_size'], 'urls': [row['url']]} for row in (first, second)}
+    catalog = {'groups': {key: spec}, 'candidates': {key: choices}, 'artifacts': artifacts, 'native_inputs': None}
+    objects = {sha: {'path': f'objects/sha256/{sha[:2]}/{sha}', 'sha256': sha, 'size': row['size']}
+               for sha, row in artifacts.items()}
+    plan = pool._pip_plan_data(env, spec['requirements'], [first], constraints=[], no_deps=False,
+                               build_plans={}, preferred_versions=None, native_inputs=None)
+    raw = json.dumps(plan, indent=2).encode()
+    path = pool._pip_plan_path(Path('.'), key).as_posix()
+    receipt = {'path': path, 'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}
+    inventory = {'objects': objects, 'files': [*objects.values(), receipt],
+                 'url_index': {row['url']: row['sha256'] for row in (first, second)},
+                 'provenance': {'python': {key: [first['sha256']]},
+                                'python-exploration': {'verified-cas': list(objects)}}}
+    plans = {key: raw}
+    pool.verify_pip_projection_inputs(inventory, catalog, plans, set())
+    monkeypatch.setattr(pool, '_validate_pip_plan_graph', lambda *a, **k: pytest.fail('late logical validation'))
+    projected, generated = pool.project_pip_inventory(inventory, catalog, plans, {key: 0}, set())
+    assert projected['objects'] == {first['sha256']: objects[first['sha256']]}
+    assert receipt in projected['files']
+    assert generated == {}
+    assert 'python-exploration' in inventory['provenance']
+    assert second['sha256'] in inventory['objects']
+
+
+def test_recipe_identity_ignores_planner_only_changes_but_binds_visible_inputs():
+    builder_spec = importlib.util.spec_from_file_location('recipe_identity_under_test', ROOT / 'scripts/build_local_templates.py')
+    builder = importlib.util.module_from_spec(builder_spec)
+    builder_spec.loader.exec_module(builder)
+    sha = hashlib.sha256(b'fixture').hexdigest()
+    task = {'repo': 'fixture/repo', 'base_commit': 'a' * 40, 'env_hash': 'env', 'vcs': [],
+            'pip_steps': ['before']}
+    inventory = {'provenance': {}, 'objects': {}, 'url_index': {}, 'files': [],
+                 'task_plan': {'task': task}, 'environment_plan': {}, 'git_plan': {},
+                 'conda_transactions': {}, 'conda_lock_sha256': sha}
+    closure = {'requested': [], 'resolved': [], 'golden_dpkg_status_sha256': sha,
+               'golden_package_inventory_sha256': sha}
+    before = builder.effective_pool_inputs(inventory, closure, {})
+    task['pip_steps'] = ['after']
+    after = builder.effective_pool_inputs(inventory, closure, {})
+    assert after['nonapt_inputs_sha256'] != before['nonapt_inputs_sha256']
+    assert after['recipe_inputs_sha256'] == before['recipe_inputs_sha256']
+    assert after['pool_inputs_sha256'] == before['pool_inputs_sha256']
+    task['vcs'] = ['git+https://github.com/fixture/extra.git@' + 'b' * 40]
+    assert builder.effective_pool_inputs(inventory, closure, {})['recipe_inputs_sha256'] != after['recipe_inputs_sha256']

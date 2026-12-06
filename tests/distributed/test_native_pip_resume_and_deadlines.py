@@ -149,7 +149,7 @@ def test_seeded_wheel_is_selected_offline_with_original_pypi_provenance(tmp_path
     plan = {'packages': [{'kind': 'wheel', 'filename': wheel_name,
                           'sha256': sha, 'url': original_url, 'yanked': False}]}
     pool.write_new(stage / 'metadata' / 'pip-plan-fixture.json', '{}')
-    monkeypatch.setattr(pool, '_read_pip_plan_tree', lambda stage, key: {'fixture': plan})
+    monkeypatch.setattr(pool, '_read_pip_plan_tree', lambda stage, key, **kwargs: {'fixture': plan})
     runtime = {'root': tmp_path / 'runtime'}
     runtime['root'].mkdir()
     wheelhouse = pool._native_seed_wheelhouse(winner, runtime)

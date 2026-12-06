@@ -23,16 +23,17 @@ import subprocess
 import stat
 import struct
 import sys
+import tempfile
 import time
 import tomllib
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
 from gpt_trace_transport.operation_watch import host_operation
 from gpt_trace_transport.local_templates import (ROOT, SHA, atomic_json, canonical,
-    compatibility, file_signature, golden_dependency_identity, safe, source_contract,
-    verify_local_validation, verify_manifest, activate, FETCH_SOURCE_FILES, fetch_runtime_executables, fetch_runtime_build_identity_path,
+    file_signature, golden_dependency_identity, safe, activate, FETCH_SOURCE_FILES,
+    digest, relative as pool_relative, pool_acquisition,
+    fetch_runtime_executables, fetch_runtime_build_identity_path,
     verify_fetch_runtime_build_identity, pool_contract, seal,
     sync_directory, namespace_rx_bytes, namespace_rx_delta, fetch_download_limit, FETCH_BUDGET_EXIT_CODE, NATIVE_METADATA_EXIT_CODE)
 
@@ -93,21 +94,14 @@ def trusted_fetch_python():
     return interpreter
 
 
-def stage_fetch_sources(manager, pool_root, operation_id=None, attempt=None, golden_dependency=None, *, expected_sources=None, native_requests=None):
-    """Copy exact worker inputs plus the verified dependency target into a sealed snapshot."""
-    repository = manager.source_root.resolve(strict=True)
-    expected_sources = pool_contract(repository)['fetch_sources'] if expected_sources is None else expected_sources
+def _copy_fetch_sources(repository, snapshot, expected_sources):
     if set(expected_sources) != set(FETCH_SOURCE_FILES):
         raise RuntimeError('admitted fetch source contract is incomplete')
-    if operation_id is None or attempt is None:
-        snapshot = pool_root / "source"
-    else:
-        snapshot = pool_root / ("source-"+identifier(operation_id)+"-"+str(attempt))
     if snapshot.exists() or snapshot.is_symlink():
         raise RuntimeError("per-attempt source snapshot already exists; refusing overwrite: " + str(snapshot))
     snapshot.mkdir(mode=0o755)
     for relative in FETCH_SOURCE_FILES:
-        source = manager.source_root / relative
+        source = repository / relative
         if source.is_symlink() or not source.is_file():
             raise RuntimeError("missing/untrusted fetch source: " + relative)
         resolved = source.resolve(strict=True)
@@ -121,6 +115,17 @@ def stage_fetch_sources(manager, pool_root, operation_id=None, attempt=None, gol
         target.write_bytes(data)
         os.chown(target, 0, 0)
         target.chmod(0o444)
+
+
+def stage_fetch_sources(manager, pool_root, operation_id=None, attempt=None, golden_dependency=None, *, expected_sources=None, native_requests=None, exploration_round=0):
+    """Copy exact worker inputs plus the verified dependency target into a sealed snapshot."""
+    repository = manager.source_root.resolve(strict=True)
+    expected_sources = pool_contract(repository)['fetch_sources'] if expected_sources is None else expected_sources
+    if operation_id is None or attempt is None:
+        snapshot = pool_root / "source"
+    else:
+        snapshot = pool_root / ("source-" + identifier(operation_id) + "-" + str(attempt) + _exploration_suffix(exploration_round))
+    _copy_fetch_sources(repository, snapshot, expected_sources)
     # Fossil-only artifact and build attestation: neither is required on Acer.
     # Re-derive the source and executable digests in the installed tree.
     verify_fetch_runtime_build_identity(repository)
@@ -384,8 +389,9 @@ class _PreparationSnapshotEvents:
     _WATCH_MASK = (_MOVED_TO | _CREATE | _DELETE | _ATTRIB |
                    _DELETE_SELF | _MOVE_SELF)
 
-    def __init__(self, root, pool_root, operation_id, attempt):
-        stage_name = 'incoming-' + operation_id + '-' + str(attempt)
+    def __init__(self, root, pool_root, operation_id, attempt, *, exploration_round=0):
+        stage_name = _incoming_name({'operation_id': operation_id, 'attempt': attempt,
+                                     'exploration_round': exploration_round})
         stage = pool_root / stage_name
         self.paths = (
             (root / operation_id, b'state.json'),
@@ -598,7 +604,7 @@ class PreparationManager:
 
         if 'integration_progress' in state:
             return _validate_fetch_progress(state['integration_progress'], operation_id, reject)
-        stage = self.base.parent/'dependency-pool'/('incoming-'+identifier(operation_id)+'-'+str(attempt))
+        stage = self.base.parent / 'dependency-pool' / _incoming_name(state)
         metadata = stage/'metadata'
         if (not stage.is_dir() or stage.is_symlink()
                 or not metadata.is_dir() or metadata.is_symlink()):
@@ -744,13 +750,6 @@ class PreparationManager:
         # published result. Only its small inventory is rehashed; no downloads,
         # process restart or full CAS scan is performed by status.
         proof = state.get('publication_verified')
-        if state.get('native_publication') is not None:
-            # A recorded two-rename transition belongs to the next explicit
-            # attempt. Status cannot treat the old or new bytes as READY.
-            closed = JobScope.close({**state, 'phase': 'interrupted',
-                                     'error': 'verified native publication transition remains pending'})
-            self._write(closed)
-            return closed
         if state['phase'] in {'running', 'validating', 'interrupted', 'canceled'} and isinstance(proof, dict):
             ready = self.base.parent / 'dependency-pool' / 'ready'
             retired = _retired_pool(ready.parent,state['operation_id'])
@@ -846,8 +845,12 @@ class PreparationManager:
                 or type(read_timeout) is not int or read_timeout <= 1):
             raise RuntimeError('invalid versioned preparation observation controls')
         deadline = time.monotonic() + min(interval, read_timeout / 2)
+        with self.lock():
+            observed = self._read(operation_id)
+        round_number = (observed.get('exploration_round', 0)
+                        if observed and observed['attempt'] == after['attempt'] else 0)
         with _PreparationSnapshotEvents(self.root, self.base.parent / 'dependency-pool',
-                                        operation_id, after['attempt']) as events:
+                                        operation_id, after['attempt'], exploration_round=round_number) as events:
             while True:
                 latest = self._status_now(operation_id)
                 if (self._status_observation(latest) != after
@@ -883,8 +886,8 @@ class PreparationManager:
                         and previous.get('result') is None
                         and (previous.get('publication_verified') is None or pending_integration)
                         and (pending_integration or not (self.base.parent/'dependency-pool'/'ready').exists()
-                             or _apt_repair_source(self,self.base.parent/'dependency-pool',previous,
-                                                   compatible=_metadata_artifact_compatible) is not None)):
+                             or _locked_publication_matches(self, previous, self.base.parent/'dependency-pool'/'ready')
+                             or _apt_repair_source(self, self.base.parent / 'dependency-pool', previous) is not None)):
                     raise RuntimeError('explicit retry of failed/unpublished preparation required')
                 if JobScope.members(previous) or self._containers(previous):
                     raise RuntimeError("previous preparation process group remains; duplicate blocked")
@@ -917,10 +920,11 @@ class PreparationManager:
                     "worker": None, "result": None, "error": None,
                     "scope": JobScope.create(operation_id, attempt),
                     "publication_verified": previous.get("publication_verified") if previous else None,
-                    **({"publication_attempt": previous.get("publication_attempt", previous["attempt"])}
-                       if previous and previous.get("publication_verified") else {}),
                     "built_generation": previous.get("built_generation") if previous else None,
-                    **({key: previous[key] for key in ('native_requests', 'native_pending', 'native_publication', 'metadata_pending', 'metadata_resume')
+                    **({key: previous[key] for key in ('native_requests', 'exploration_round', 'exploration_retained',
+                                     'exploration_candidate', 'exploration_donor', 'exploration_proof',
+                                     'exploration_build', 'exploration_sealing', 'exploration_observations',
+                                     'acquisition_candidate', 'acquisition_plan', 'integration_progress')
                         if key in previous} if previous else {})}
                 self._write(state)
                 environment = dict(os.environ, GPT_TRACE_PREPARATION_ID=operation_id, LIBGUESTFS_BACKEND="direct")
@@ -1145,14 +1149,19 @@ def retained_dependency_stage(manager, pool_root, state, account, *, all_stages=
             histories.append(previous)
         for previous in histories:
             if (previous['phase'] not in TERMINAL or previous.get('result') is not None
-                    or previous.get('native_publication') is not None
-                    or (previous.get('publication_verified') and not previous.get('native_pending')) or
+                    or previous.get('publication_verified') is not None or
                     _salvage_identity(previous['compatibility']) != wanted):
                 continue
             if JobScope.members(previous) or manager._containers(previous):
                 raise RuntimeError('retained dependency stage has active owners')
             candidates.append((previous, pool_root / 'incoming'))
-            candidates.append((previous, pool_root / ('incoming-' + entry.name + '-' + str(previous['attempt']))))
+            stage_name = _incoming_name(previous)
+            sealed = [previous.get(key) or {} for key in
+                      ('exploration_candidate', 'exploration_donor', 'exploration_sealing')]
+            if stage_name not in {record.get('stage') for record in sealed}:
+                candidates.append((previous, pool_root / stage_name))
+            for stage_name in previous.get('exploration_retained', ()):
+                candidates.append((previous, _exploration_path(pool_root, previous, stage_name)))
     matches=[]
     for previous,path in candidates:
         if path.is_symlink():raise RuntimeError('unsafe retained dependency stage symlink')
@@ -1190,53 +1199,6 @@ def verify_published_inventory(folder, state, proof):
     return inventory
 
 
-def _native_apt_repair_compatible(previous, current):
-    """Reuse sealed non-APT plans within the same semantic pool contract.
-
-    Code hashes authorize an acquisition, not its reusable data format. Changes
-    to non-APT plan semantics require a new pool schema; changing a fetcher
-    implementation alone does not invalidate a verified publication.
-    """
-    if not isinstance(previous, dict) or not isinstance(current, dict) or previous == current:
-        return False
-    required = {'fetch_kind', 'pool_schema', 'pins', 'platform', 'coverage',
-                'conda_lock_sha256', 'golden_dependency', 'fetcher_sha256', 'fetch_sources'}
-    if set(previous) != required or set(current) != required:
-        return False
-    if any(previous[key] != current[key] for key in required - {'fetcher_sha256', 'fetch_sources'}):
-        return False
-    if current['fetch_kind'] != 'download-only-pool-v4' or current['pool_schema'] != 4:
-        return False
-    if not isinstance(current['golden_dependency'], dict) or not isinstance(current['pins'], dict):
-        return False
-    if not isinstance(current['coverage'], dict) or set(current['coverage']) != {'tasks', 'repos', 'conda_recipes'}:
-        return False
-    if any(type(value) is not int or value <= 0 for value in current['coverage'].values()):
-        return False
-    if not isinstance(current['platform'], str) or not current['platform'] or not SHA.fullmatch(str(current['conda_lock_sha256'])):
-        return False
-    old_sources, new_sources = previous['fetch_sources'], current['fetch_sources']
-    fetcher = 'scripts/superbench_pool.py'
-    for record, sources in ((previous, old_sources), (current, new_sources)):
-        if (not isinstance(sources, dict) or record['fetcher_sha256'] != sources.get(fetcher)
-                or any(not isinstance(name, str) or not isinstance(sha, str) or SHA.fullmatch(sha) is None
-                       for name, sha in sources.items())):
-            return False
-    adapter = 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/'
-    apt_inputs = {'infra/workstation/image/apt_downloads.py', 'scripts/native_requirements.py',
-                  adapter + 'upstream/dockerfiles.py', adapter + 'os_packages.py'}
-    implementation = {fetcher, 'shared/gpt_trace_transport/local_templates.py'}
-    # Non-APT solver inputs and policies must still match exactly. A historical
-    # schema-4 publication predating native discovery lacks the two added files.
-    if set(new_sources) != set(FETCH_SOURCE_FILES):
-        return False
-    if set(old_sources) not in (set(new_sources), set(new_sources) - {
-            'scripts/native_requirements.py', adapter + 'upstream/dockerfiles.py'}):
-        return False
-    stable = set(new_sources) - apt_inputs - implementation
-    return all(old_sources[name] == new_sources[name] for name in stable)
-
-
 def _retired_pool(root, operation_id):
     return root / ('retired-'+identifier(operation_id))
 
@@ -1251,34 +1213,7 @@ def _metadata_artifact_compatible(previous, current):
             and all(previous[key] == current[key] for key in keys))
 
 
-def _metadata_retained_stage(root, state, account):
-    record = state.get('metadata_resume')
-    if record is None:
-        return None
-    if (not isinstance(record, dict) or set(record) != {'attempt', 'requests_sha256'}
-            or type(record['attempt']) is not int or not 1 <= record['attempt'] <= state['attempt']):
-        raise RuntimeError('invalid target metadata recovery record')
-    operation = identifier(state['operation_id'])
-    attempt = str(record['attempt'])
-    name = 'metadata-retained-' + operation + '-' + attempt + '-' + identifier(record['requests_sha256'])
-    retained = root / name
-    original = root / ('incoming-' + operation + '-' + attempt)
-    if not retained.exists():
-        if retained.is_symlink() or original.is_symlink() or not original.is_dir():
-            raise RuntimeError('target metadata recovery source is unavailable')
-        if (original.stat().st_uid != account.pw_uid or original.stat().st_mode & 0o077
-                or not (original/'STAGING').is_file() or (original/'STAGING').is_symlink()):
-            raise RuntimeError('unsafe target metadata recovery source')
-        os.rename(original, retained)
-        sync_directory(root)
-    if (retained.is_symlink() or not retained.is_dir() or retained.stat().st_uid != account.pw_uid
-            or retained.stat().st_mode & 0o077 or not (retained/'STAGING').is_file()
-            or (retained/'STAGING').is_symlink()):
-        raise RuntimeError('unsafe target metadata retained stage')
-    return retained
-
-
-def _apt_repair_source(manager, root, state, *, compatible=_native_apt_repair_compatible):
+def _apt_repair_source(manager, root, state):
     ready = root/'ready'
     candidates = []
     if ready.exists() or ready.is_symlink():
@@ -1297,7 +1232,7 @@ def _apt_repair_source(manager, root, state, *, compatible=_native_apt_repair_co
         prior = manager._read(prior_id)
         if prior is None or prior['operation_id'] != prior_id:
             raise RuntimeError('published pool has no authenticated preparation owner')
-        if not compatible(prior['compatibility'], state['compatibility']):
+        if not _metadata_artifact_compatible(prior['compatibility'], state['compatibility']):
             continue
         proof = prior.get('publication_verified')
         if prior['phase'] not in TERMINAL or not isinstance(proof, dict):
@@ -1330,50 +1265,6 @@ def _apt_repair_source(manager, root, state, *, compatible=_native_apt_repair_co
     return candidates[0] if candidates else None
 
 
-def _link_apt_repair_files(stage, inventory, migration):
-    donor,prior,previous=migration
-    # The worker cannot make hardlinks to protected root-owned inodes. Only
-    # the broker links the exact immutable entries authorized by the old proof.
-    original={row['path']:row for row in previous['files']}
-    for item in stage.rglob('*'):
-        if item.is_symlink() or item.is_mount() or not (item.is_file() or item.is_dir()):
-            raise RuntimeError('unsafe APT repair candidate entry: '+str(item))
-    verified_inodes={}
-    for row in inventory['files']:
-        relative=row['path']
-        if (not isinstance(relative,str) or not relative or Path(relative).is_absolute()
-                or '..' in Path(relative).parts):
-            raise RuntimeError('unsafe APT repair inventory path')
-        target=stage/relative
-        if target.exists() or target.is_symlink():
-            continue
-        if (row!=original.get(relative) or relative.startswith('apt/')
-                or relative in ('metadata/apt-closure.json','metadata/apt-policy.json','metadata/native-pip-inspection.json','metadata/fetch-progress.json')):
-            raise RuntimeError('APT repair attempted to import an unapproved file')
-        source=safe(donor/relative,immutable=True)
-        if source.stat().st_size!=row['size']:
-            raise RuntimeError('retained APT repair input size differs')
-        # Candidate paths are exclusively broker-owned after the downloader exits.
-        for ancestor in (target.parent,*target.parent.parents):
-            if ancestor.is_symlink():raise RuntimeError('unsafe APT repair destination')
-            if ancestor==stage:break
-        target.parent.mkdir(parents=True,exist_ok=True)
-        os.link(source,target)
-        info=target.stat()
-        verified_inodes[(info.st_dev,info.st_ino)]=row['sha256']
-    # All old non-APT logical decisions must remain byte-for-byte identical.
-    for key in ('task_plan','environment_plan','git_plan','conda_transactions','conda_lock_sha256'):
-        if inventory[key]!=previous[key]:raise RuntimeError('APT repair changed non-APT plan: '+key)
-    if {k:v for k,v in inventory['provenance'].items() if k!='apt'}!={k:v for k,v in previous['provenance'].items() if k!='apt'}:
-        raise RuntimeError('APT repair changed non-APT provenance')
-    retained={sha for category,groups in previous['provenance'].items() if category!='apt'
-              for hashes in groups.values() for sha in hashes}
-    for sha in retained:
-        if inventory['objects'].get(sha)!=previous['objects'][sha]:
-            raise RuntimeError('APT repair changed non-APT CAS identity')
-    return verified_inodes
-
-
 def _published_progress(ready, state, proof):
     inventory = verify_published_inventory(ready, state, proof)
     relative = 'metadata/fetch-progress.json'
@@ -1404,9 +1295,10 @@ def _integration_progress(prior, stage, completed=None, total=None, unit='', det
 
 
 class NativeResolutionRequired(RuntimeError):
-    def __init__(self, requirements):
-        super().__init__('target native requirements require another signed acquisition round')
+    def __init__(self, requirements, *, retained=None):
+        super().__init__('exploration observed unsatisfied native requirements')
         self.requirements = requirements
+        self.retained = retained
 
 
 def _native_requirements(manager, requirements):
@@ -1415,115 +1307,555 @@ def _native_requirements(manager, requirements):
     return runpy.run_path(str(adapter/'os_packages.py'))['native_requirement_paths'](requirements)
 
 
-def _native_retired(root, state, proof):
-    return root / ('native-retired-' + identifier(state['operation_id']) + '-' + identifier(proof['manifest_sha256']))
+def _exploration_suffix(round_number):
+    if type(round_number) is not int or round_number < 0:
+        raise RuntimeError('invalid native exploration round')
+    return '-round-' + str(round_number) if round_number else ''
 
 
-def _finish_native_publication(manager, state, ready):
-    """Replay the two renames from an fsynced journal, including interrupted rounds."""
-    pending = state['native_publication']
-    if not isinstance(pending, dict) or set(pending) != {'proof', 'attempt'}:
-        raise RuntimeError('invalid native publication journal')
-    old = state['publication_verified']
-    new = pending['proof']
-    attempt = pending['attempt']
-    if type(attempt) is not int or not 1 <= attempt <= state['attempt']:
-        raise RuntimeError('invalid native acquisition publication attempt')
-    stage = ready.parent / ('incoming-' + identifier(state['operation_id']) + '-' + str(attempt))
-    retired = _native_retired(ready.parent, state, old)
-    if retired.is_symlink() or stage.is_symlink() or ready.is_symlink():
-        raise RuntimeError('unsafe native publication path')
-    if not retired.exists():
-        verify_published_inventory(ready, state, old)
-        verify_published_inventory(stage, state, new)
-        os.rename(ready, retired)
-        sync_directory(ready.parent)
-    else:
-        verify_published_inventory(retired, state, old)
-    if stage.exists():
-        if ready.exists() or ready.is_symlink():
-            raise RuntimeError('native acquisition publication has two candidates')
-        verify_published_inventory(stage, state, new)
-        os.rename(stage, ready)
-        sync_directory(ready.parent)
-    verify_published_inventory(ready, state, new)
-    updated = {**state, 'phase': 'validating', 'publication_verified': new,
-               'publication_attempt': attempt, 'native_pending': False}
-    updated.pop('native_publication')
-    manager._write(updated)
-    return updated
+def _incoming_name(state):
+    return ('incoming-' + identifier(state['operation_id']) + '-' + str(state['attempt'])
+            + _exploration_suffix(state.get('exploration_round', 0)))
 
 
-def _integrate_published_pool(manager, state, ready, result):
-    """Build/validate templates from an already sealed pool after a crash."""
-    operation_id = state['operation_id']
+def _exploration_path(root, state, name):
+    prefix = 'incoming-' + identifier(state['operation_id']) + '-'
+    if not isinstance(name, str) or not name.startswith(prefix):
+        raise RuntimeError('invalid exploration stage')
+    attempt, separator, round_number = name[len(prefix):].partition('-round-')
+    if (not attempt.isascii() or not attempt.isdecimal() or not 1 <= int(attempt) <= state['attempt']
+            or separator and (not round_number.isascii() or not round_number.isdecimal()
+                              or not 1 <= int(round_number) <= state.get('exploration_round', 0))):
+        raise RuntimeError('invalid exploration stage attempt or round')
+    return root / name
+
+
+def _candidate_path(root, state, candidate):
+    if candidate['stage'] == _optimized_pool_name(state, candidate['proof']['manifest_sha256']):
+        return root / candidate['stage']
+    return _exploration_path(root, state, candidate['stage'])
+
+
+def _candidate_inventory(root, state, candidate):
+    proof = candidate['proof']
+    stage = _candidate_path(root, state, candidate)
+    if proof['pool_directory'] != str(stage):
+        raise RuntimeError('exploration candidate path differs from its proof')
+    return stage, verify_published_inventory(stage, state, proof)
+
+
+def _record_native_exploration(manager, state, demand, *, retained=None):
+    if any(member['pid'] != os.getpid() for member in JobScope.members(state)) or manager._containers(state):
+        raise RuntimeError('native exploration requires all guest descendants to be stopped')
+    discovered = _native_requirements(manager, demand.requirements)
     with manager.lock():
-        state = manager._read(operation_id)
-        progress = _published_progress(ready, state, result)
-        state = {**state, 'phase': 'validating', 'integration_progress':
-                 _integration_progress(progress, 'Construction des templates')}
+        current = manager._read(state['operation_id'])
+        if (current['attempt'] != state['attempt'] or current.get('acquisition_plan') is not None
+                or current.get('exploration_proof') is not None):
+            raise RuntimeError('native requirement belongs to a closed exploration')
+        prior = _native_requirements(manager, current.get('native_requests', {}))
+        if any(key in prior and prior[key] != paths for key, paths in discovered.items()):
+            raise RuntimeError('target native observation changed an existing lookup') from demand
+        merged = {**prior, **discovered}
+        if merged == prior:
+            raise RuntimeError('native exploration made no progress: ' + ', '.join(sorted(discovered))) from demand
+        updated = {**current, 'phase': 'running', 'native_requests': merged,
+                   'exploration_round': current.get('exploration_round', 0) + 1}
+        candidate = updated.pop('exploration_candidate', None)
+        if candidate is not None:
+            updated['exploration_donor'] = candidate
+        if retained is not None:
+            updated['exploration_retained'] = [*current.get('exploration_retained', ()), retained.name]
+        updated.pop('integration_progress', None)
+        updated.pop('exploration_build', None)
+        updated.pop('exploration_observations', None)
+        updated.pop('built_generation', None)
+        manager._write(updated)
+        return updated
+
+
+def _template_registry(manager):
+    from workstation_broker.templates import TemplateRegistry
+    limit = _preparation_timeout(manager.source_root, 'timeout_seconds')
+    checked = {}
+
+    def image_info(path):
+        value = json.loads(subprocess.check_output(
+            ['qemu-img', 'info', '--output=json', str(path)], timeout=limit))
+        signature = file_signature(path)
+        if checked.get(path) != signature:
+            subprocess.run(['qemu-img', 'check', str(path)], check=True, timeout=limit)
+            checked[path] = signature
+        return value
+
+    return TemplateRegistry(manager.template_root, manager.base, image_info, source_root=manager.source_root)
+
+
+def _check_explored_generation(manager, generation, proof, operation_id):
+    registry = _template_registry(manager)
+    manifest = registry.validate_generation(generation, complete=True, check_images=True)
+    identity = manifest['dependency_pool']
+    if (identity['inventory_sha256'] != proof['manifest_sha256']
+            or identity['operation_id'] != operation_id):
+        raise RuntimeError('template generation belongs to another exploration candidate')
+    for template_id in manifest['templates']:
+        record = registry.select(template_id, generation)
+        for logical, row in manifest['task_artifacts'].items():
+            if row['template_id'] == template_id:
+                registry.task_scope(record, logical)
+
+
+def _build_proved_templates(manager, state, stage, candidate, recipes, archives):
+    operation_id = state['operation_id']
+    proof = candidate['proof']
+    with manager.lock():
+        current = manager._read(operation_id)
+        if (current['attempt'] != state['attempt'] or current.get('acquisition_plan') is not None
+                or current.get('exploration_proof') is not None
+                or current.get('exploration_build') not in (None, candidate)):
+            raise RuntimeError('template construction requires an active exploration assignment')
+        progress = _published_progress(stage, current, proof)
+        progress['stage_epoch'] = max(progress['stage_epoch'], current['integration_progress']['stage_epoch'])
+        state = {**current, 'exploration_build': candidate, 'integration_progress':
+                 _integration_progress(progress, 'Exploration des recettes')}
         manager._write(state)
+
+    def active(current):
+        return (current['attempt'] == state['attempt'] and current.get('exploration_build') == candidate
+                and current.get('exploration_proof') is None and current.get('acquisition_plan') is None)
 
     def report(stage, completed=None, total=None, unit='', details=''):
         with manager.lock():
             current = manager._read(operation_id)
-            if current['attempt'] != state['attempt'] or current['phase'] not in {'running', 'validating'}:
-                raise RuntimeError('template progress no longer belongs to the active preparation')
+            if not active(current):
+                raise RuntimeError('template progress no longer belongs to the active build')
             prior = current['integration_progress']
             updated = _integration_progress(prior, stage, completed, total, unit, details)
             if updated != prior:
                 manager._write({**current, 'integration_progress': updated})
 
-    builder_path = manager.source_root / "scripts/build_local_templates.py"
-    spec = importlib.util.spec_from_file_location("swegym_integrated_builder", builder_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("integrated template builder is unavailable")
-    builder = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = builder
-    spec.loader.exec_module(builder)
-    args = types.SimpleNamespace(
-        operation_id=operation_id, virtual_gib=builder.VIRTUAL_GIB,
-        free_space_gib=builder.FREE_SPACE_GIB,
-    )
-    try:
-        final = builder.build(args, progress=report)
-    except NativeResolutionRequired as demand:
-        discovered = _native_requirements(manager, demand.requirements)
+    def observe_native(logical, requirements):
+        requirements = _native_requirements(manager, requirements)
         with manager.lock():
             current = manager._read(operation_id)
-            if current['attempt'] != state['attempt'] or current['publication_verified'] != result:
-                raise RuntimeError('native requirement belongs to a different publication') from demand
-            if any(member['pid'] != os.getpid() for member in JobScope.members(current)) or manager._containers(current):
-                raise RuntimeError('native resolution requires a stopped guest and no remaining build descendants') from demand
-            prior = _native_requirements(manager, current.get('native_requests', {}))
-            merged = {**prior, **discovered}
-            if not discovered or merged == prior:
-                raise RuntimeError('target native resolution cannot progress: ' + ', '.join(sorted(discovered))) from demand
-            updated = {**current, 'phase': 'running', 'native_pending': True,
-                       'native_requests': merged}
-            updated.pop('integration_progress', None)
-            manager._write(updated)
-        return None
-    generation = Path(final).name
-    integrated = {**result, "runtime_integrated": True, "generation": generation,
-                  "prepared_setups": True, "pool_directory": str(ready)}
+            if not active(current):
+                raise RuntimeError('task native evidence belongs to a different exploration')
+            observed = current.get('exploration_observations', {})
+            if logical in observed and observed[logical] != requirements:
+                raise RuntimeError('conflicting native observations for ' + logical)
+            manager._write({**current, 'exploration_observations': {**observed, logical: requirements}})
+
+    builder = _preparation_source_module(manager, 'build_local_templates.py')
+    generation = state.get('built_generation')
+    if generation is not None:
+        final = manager.template_root / 'swe-gym-lite' / 'generations' / identifier(generation)
+        if final.exists() or final.is_symlink():
+            safe(final, directory=True)
+            if final.stat().st_mode & 0o222:
+                # The generation identity was journaled before rename. Resume
+                # the top-level seal before verifying the complete byte inventory.
+                final.chmod(0o555)
+                sync_directory(final)
+                sync_directory(final.parent)
+            _check_explored_generation(manager, generation, proof, operation_id)
+            return generation
+    args = SimpleNamespace(operation_id=operation_id, virtual_gib=builder.VIRTUAL_GIB,
+                           free_space_gib=builder.FREE_SPACE_GIB)
+    return Path(builder.build(args, progress=report, observe_native=observe_native,
+                              recipe_options=recipes, recipe_archives=archives)).name
+
+
+def _preparation_source_module(manager, filename, expected=None):
+    source = manager.source_root / 'scripts' / filename
+    raw = source.read_bytes()
+    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+        raise RuntimeError('preparation source changed after admission: ' + filename)
+    name = Path(filename).stem
+    spec = importlib.util.spec_from_file_location('swegym_' + name, source)
+    if spec is None or spec.loader is None:
+        raise RuntimeError('preparation source module is unavailable: ' + filename)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    exec(compile(raw, str(source), 'exec'), module.__dict__)
+    return module
+
+
+def _plan_file(manager, state):
+    return manager.root / identifier(state['operation_id']) / 'acquisition-plan.json'
+
+
+def _available_candidate_files(stage, inventory, retained):
+    available = set()
+    for row in inventory['files']:
+        name = row['path']
+        relative = pool_relative(name)
+        try:
+            path = safe(stage / relative, immutable=True)
+        except FileNotFoundError:
+            if inventory['objects'].get(row['sha256']) != row:
+                continue
+            try:
+                source = safe(retained / relative, immutable=True)
+            except FileNotFoundError:
+                continue
+            if source.stat().st_size != row['size']:
+                raise RuntimeError('retained exploration archive size differs: ' + name)
+            path = stage / relative
+            _make_pool_parent(path, stage)
+            os.link(source, path)
+            sync_directory(path.parent)
+        if path.stat().st_size != row['size']:
+            raise RuntimeError('explored artifact size differs from its inventory: ' + name)
+        available.add(name)
+    return available
+
+
+def _optimized_pool_name(state, manifest_sha):
+    return 'planned-' + identifier(state['operation_id']) + '-' + identifier(manifest_sha)
+
+
+def _pip_exploration_inputs(manager, state, donor, inventory):
+    expected = state['compatibility']['fetch_sources']['scripts/superbench_pool.py']
+    sources = _preparation_source_module(manager, 'superbench_pool.py', expected)
+    files = {row['path']: row for row in inventory['files']}
+    def pip_evidence(name):
+        receipt = files[name]
+        raw = safe(donor / pool_relative(name), immutable=True).read_bytes()
+        if len(raw) != receipt['size'] or hashlib.sha256(raw).hexdigest() != receipt['sha256']:
+            raise RuntimeError('sealed Pip exploration evidence changed: ' + name)
+        return raw
+    plans = {Path(name).stem.removeprefix('pip-plan-'): pip_evidence(name)
+             for name in files if Path(name).parent == Path('metadata') and Path(name).match('pip-plan-*.json')}
+    catalog = json.loads(pip_evidence('metadata/pip-exploration.json'))
+    roots, frozen = sources.pip_exploration_roots(inventory, catalog, plans)
+    candidates, task_roots, frozen = sources.pip_recipe_scopes(inventory, catalog, plans, roots, frozen)
+    return sources, catalog, plans, roots, candidates, task_roots, frozen
+
+
+def _exploration_objects(root, state):
+    return root / ('explored-objects-' + identifier(state['operation_id']))
+
+
+def _stage_pip_assignment(state, root, candidate, donor, inventory, projected, generated):
+    if projected is inventory:
+        return candidate, donor, inventory
+
+    files = {row['path']: row for row in inventory['files']}
+    manifest_sha = hashlib.sha256(canonical(projected) + b"\n").hexdigest()
+    folder = root / _optimized_pool_name(state, manifest_sha)
+    proof = {**candidate['proof'], 'manifest_sha256': manifest_sha, 'pool_directory': str(folder),
+             'file_count': len(projected['files'])}
+    optimized = {'stage': folder.name, 'proof': proof}
+    if folder.exists() or folder.is_symlink():
+        verify_published_inventory(folder, state, proof)
+        return optimized, folder, projected
+
+    with tempfile.TemporaryDirectory(prefix='.planned-pool-', dir=root) as temporary:
+        stage = Path(temporary)
+        for row in projected['files']:
+            name = row['path']
+            path = stage / pool_relative(name)
+            if name in generated:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_json(path, generated[name])
+            elif name in files:
+                source = safe(donor / pool_relative(name), immutable=True)
+                if files[name] != row or source.stat().st_size != row['size']:
+                    raise RuntimeError('explored file differs from its retained input: ' + name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                os.link(source, path)
+            elif projected['objects'].get(row['sha256']) != row:
+                raise RuntimeError('projected file lacks an acquisition identity: ' + name)
+        atomic_json(stage / 'inventory.json', projected)
+        for directory in sorted((path for path in stage.rglob('*') if path.is_dir()), reverse=True):
+            directory.chmod(0o555)
+            sync_directory(directory)
+        stage.chmod(0o555)
+        sync_directory(stage)
+        os.rename(stage, folder)
+        sync_directory(root)
+    return optimized, folder, projected
+
+
+def _exploration_journal(manager, state):
+    baseline = state['exploration_candidate']['proof']['manifest_sha256']
+    return _plan_file(manager, state).parent / ('exploration-' + identifier(baseline))
+
+
+def _read_exploration_proof(manager, state):
+    path = _exploration_journal(manager, state) / 'complete.json'
+    raw = safe(path, immutable=True).read_bytes()
+    proof = json.loads(raw)
+    if (hashlib.sha256(raw).hexdigest() != state['exploration_proof'] or proof['schema'] != 2
+            or not isinstance(proof.get('optimizer_seed'), dict)
+            or proof['exploration'] != state['exploration_candidate'] or not proof['recipes']):
+        raise RuntimeError('completed exploration proof differs from its sealed journal')
+    identifier(proof['generation'])
+    return proof
+
+
+def _lock_acquisition_plan(manager, state, root, migration):
+    if state.get('exploration_proof') is None or state.get('acquisition_plan') is not None:
+        raise RuntimeError('optimization requires completed, unlocked exploration')
+    predecessor = (None if migration is None or migration[0] != root / 'ready' else
+                   {'operation_id': migration[1]['operation_id'],
+                    'proof': migration[1]['publication_verified']})
+    explored = state['exploration_candidate']
+    proof_identity = state['exploration_proof']
+    certified = _read_exploration_proof(manager, state)
+    path = _plan_file(manager, state)
+    if path.exists() or path.is_symlink():
+        encoded = safe(path, immutable=True).read_bytes()
+        plan = json.loads(encoded)
+        if (plan.get('schema') != 2 or plan['predecessor'] != predecessor or plan['exploration'] != explored
+                or plan['exploration_proof'] != proof_identity
+                or plan['proof_generation'] != certified['generation']
+                or plan['recipe_proofs'].keys() != certified['recipes'].keys()
+                or any(identity not in certified['recipes'][task] for task, identity in plan['recipe_proofs'].items())):
+            raise RuntimeError('persisted acquisition plan differs from validated exploration')
+    else:
+        donor, inventory = _candidate_inventory(root, state, explored)
+        sources, catalog, plans, roots, candidates, task_roots, frozen = _pip_exploration_inputs(
+            manager, state, donor, inventory)
+        indexes, recipes = sources.choose_certified_pip_assignment(
+            catalog, roots, candidates, task_roots, frozen, certified['recipes'],
+            seed=certified['optimizer_seed'])
+        projected, generated = sources.project_pip_inventory(inventory, catalog, plans, indexes, frozen)
+        candidate, stage, projected = _stage_pip_assignment(
+            state, root, explored, donor, inventory, projected, generated)
+        builder = _preparation_source_module(manager, 'build_local_templates.py')
+        generation = builder.compose_generation(manager.template_root, manager.base, manager.source_root,
+                                                certified['generation'], recipes, candidate['proof'], projected)
+        available = _available_candidate_files(stage, projected, _exploration_objects(root, state))
+        plan = {**pool_acquisition(projected, available),
+                'schema': 2, 'candidate': candidate, 'generation': identifier(generation),
+                'exploration': explored, 'exploration_proof': proof_identity,
+                'proof_generation': certified['generation'], 'recipe_proofs': recipes, 'predecessor': predecessor}
+        encoded = canonical(plan) + b"\n"
+        atomic_json(path, plan)
     with manager.lock():
-        current = manager._read(operation_id)
-        manager._write({**current, "phase": "validating", "publication_verified": integrated,
-                        "built_generation": generation, 'integration_progress':
-                        _integration_progress(current['integration_progress'], 'Templates intégrés')})
+        current = manager._read(state['operation_id'])
+        if (current.get('exploration_candidate') != explored or current.get('exploration_proof') != proof_identity
+                or current.get('acquisition_plan') is not None or current['attempt'] != state['attempt']):
+            raise RuntimeError('exploration changed before plan locking')
+        current = {**current, 'acquisition_plan': hashlib.sha256(encoded).hexdigest(),
+                   'acquisition_candidate': plan['candidate'], 'built_generation': identifier(plan['generation']),
+                   'integration_progress': _integration_progress(
+                       current['integration_progress'], 'Plan d’acquisition verrouillé',
+                       0, plan['remaining_bytes'], 'bytes')}
+        manager._write(current)
+        return current
+
+
+def _acquire_plan_transfers(manager, state, root, account, plan, path, candidate_stage):
+    """Acquire frozen objects as the dedicated fetch account, outside the resolver."""
+    manifest = safe(path, immutable=True)
+    plan_sha = hashlib.sha256(canonical(plan) + b'\n').hexdigest()
+    if digest(manifest) != plan_sha:
+        raise RuntimeError('acquisition transfer plan differs from its manifest')
+    staging = root / ('transfer-' + identifier(state['operation_id']) + '-' + plan_sha)
+    if not staging.exists() and not staging.is_symlink():
+        staging.mkdir(mode=0o700)
+    info = staging.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or staging.is_mount():
+        raise RuntimeError('invalid locked transfer stage')
+    if info.st_uid == 0 and account.pw_uid != 0 and not any(staging.iterdir()):
+        # A previous attempt can stop after mkdir, before assigning the stage.
+        os.chown(staging, account.pw_uid, account.pw_gid)
+        sync_directory(staging)
+        sync_directory(root)
+    if staging.stat().st_uid != account.pw_uid:
+        raise RuntimeError('invalid locked transfer stage')
+
+    def transferred(sha):
+        return staging / 'objects' / 'sha256' / sha[:2] / sha
+
+    # The unprivileged transfer worker may be interrupted between atomic writes.
+    # Fully received objects remain available even before publication.
+    if any(not transferred(sha).exists() for sha in plan['transfers']):
+        snapshot = root / ('transfer-source-' + identifier(state['operation_id']) + '-' + str(state['attempt']))
+        _copy_fetch_sources(manager.source_root.resolve(strict=True), snapshot, state['compatibility']['fetch_sources'])
+        for directory in sorted((path for path in snapshot.rglob('*') if path.is_dir()), reverse=True):
+            directory.chmod(0o555)
+        snapshot.chmod(0o555)
+        with manifest.open('rb') as stream:
+            descriptor = stream.fileno()
+            status = _run_fetch_worker(manager, state, root, account, trusted_fetch_python(),
+                                       snapshot, snapshot / 'scripts/superbench_pool.py', staging, [
+                '--execute-acquisition', '--plan-fd', str(descriptor),
+                '--plan-sha256', plan_sha, '--stage', str(staging),
+            ], extra_fds=(descriptor,))
+        if status != 0 or any(member['pid'] != os.getpid() for member in JobScope.members(state)):
+            _kill_verified_fetch_descendants(state, _broker_cleanup_timeout(manager.source_root),
+                                             _preparation_timeout(manager.source_root, 'progress_interval_seconds'))
+            raise RuntimeError('locked acquisition did not complete cleanly, status ' + str(status))
+        remove_fetch_sources(snapshot)
+
+    for sha, row in plan['transfers'].items():
+        target = candidate_stage / pool_relative(plan['objects'][sha]['path'])
+        if target.exists() or target.is_symlink():
+            if safe(target, immutable=True).stat().st_size != row['size'] or digest(target) != sha:
+                raise RuntimeError('retained locked artifact differs: ' + sha)
+            continue
+        received = transferred(sha)
+        for directory in received.parents:
+            if directory == staging:
+                break
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid
+                    or info.st_mode & 0o077 or directory.is_mount()):
+                raise RuntimeError('unsafe locked acquisition directory')
+        info = received.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        admitted = mode == 0o444 if info.st_uid == 0 else info.st_uid == account.pw_uid and mode in (0o444, 0o600)
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != row['size'] or info.st_nlink != 1
+                or not admitted or digest(received) != sha):
+            raise RuntimeError('locked acquisition bytes differ: ' + sha)
+        _make_pool_parent(target, candidate_stage)
+        received.chmod(0o444)
+        os.chown(received, 0, 0)
+        os.link(received, target)
+        sync_directory(target.parent)
+
+
+def _make_pool_parent(path, stage):
+    for directory in reversed(path.parent.relative_to(stage).parents):
+        if directory != Path('.'):
+            entry = stage / directory
+            if not entry.exists():
+                entry.mkdir(mode=0o555)
+                sync_directory(entry.parent)
+            safe(entry, immutable=True, directory=True)
+    if not path.parent.exists():
+        path.parent.mkdir(mode=0o555)
+        sync_directory(path.parent.parent)
+    safe(path.parent, immutable=True, directory=True)
+
+
+def _read_locked_acquisition(manager, state):
+    raw = safe(_plan_file(manager, state), immutable=True).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != state['acquisition_plan']:
+        raise RuntimeError('locked acquisition plan identity differs')
+    plan = json.loads(raw)
+    if (plan.get('schema') != 2
+            or plan['candidate'] != state['acquisition_candidate']
+            or plan['exploration'] != state['exploration_candidate']
+            or plan['exploration_proof'] != state['exploration_proof']
+            or identifier(plan['generation']) != state['built_generation']):
+        raise RuntimeError('locked acquisition plan identity differs')
+    return plan
+
+
+def _locked_publication_matches(manager, state, ready):
+    if state.get('acquisition_plan') is None:
+        return False
+    plan = _read_locked_acquisition(manager, state)
+    proof = plan['candidate']['proof']
+    raw = safe(ready / 'inventory.json', immutable=True).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != proof['manifest_sha256']:
+        return False
+    verify_published_inventory(ready, state, proof)
+    return True
+
+
+def _publish_acquisition_plan(manager, state, root, account):
+    """Finish the locked plan and publish its verified pool."""
+    plan = _read_locked_acquisition(manager, state)
+    candidate = plan['candidate']
+    stage = _candidate_path(root, state, candidate)
+    proof = candidate['proof']
+    ready = root / 'ready'
+    if stage.exists() or stage.is_symlink():
+        _candidate_inventory(root, state, candidate)
+        if plan['transfers']:
+            _acquire_plan_transfers(manager, state, root, account, plan, _plan_file(manager, state), stage)
+        references = {}
+        for sha, row in plan['objects'].items():
+            reference = safe(stage / pool_relative(row['path']), immutable=True)
+            if reference.stat().st_size != row['size']:
+                raise RuntimeError('acquisition plan file size differs')
+            references[sha] = reference
+        for row in plan['aliases']:
+            current = stage / pool_relative(row['path'])
+            sha = row['sha256']
+            reference = references[sha]
+            if current.exists() or current.is_symlink():
+                safe(current, immutable=True)
+                if current.stat().st_size != plan['objects'][sha]['size']:
+                    raise RuntimeError('acquisition alias size differs')
+                if current.samefile(reference):
+                    continue
+            else:
+                _make_pool_parent(current, stage)
+            temporary = current.with_name('.acquisition-' + hashlib.sha256(
+                row['path'].encode()).hexdigest())
+            if temporary.exists() or temporary.is_symlink():
+                safe(temporary, immutable=True)
+                if not temporary.samefile(reference):
+                    raise RuntimeError('incomplete acquisition link differs from locked plan')
+            else:
+                os.link(reference, temporary)
+            os.replace(temporary, current)
+            sync_directory(current.parent)
+        predecessor = plan['predecessor']
+        if predecessor is not None:
+            retired = _retired_pool(root, predecessor['operation_id'])
+            if retired.exists() or retired.is_symlink():
+                verify_published_inventory(retired, predecessor, predecessor['proof'])
+                if ready.exists() or ready.is_symlink():
+                    raise RuntimeError('acquisition has two predecessor publications')
+            else:
+                verify_published_inventory(ready, predecessor, predecessor['proof'])
+                os.rename(ready, retired)
+                sync_directory(root)
+        elif ready.exists() or ready.is_symlink():
+            raise RuntimeError('acquisition would replace an unplanned pool')
+        os.rename(stage, ready)
+        sync_directory(root)
+    result = {**proof, 'pool_directory': str(ready), 'generation': plan['generation']}
+    verify_published_inventory(ready, state, result)
+    with manager.lock():
+        current = manager._read(state['operation_id'])
+        if current.get('acquisition_plan') != state['acquisition_plan'] or current['attempt'] != state['attempt']:
+            raise RuntimeError('locked plan changed during publication')
+        manager._write({**current, 'phase': 'validating', 'publication_verified': result,
+                        'integration_progress': _integration_progress(
+                            current['integration_progress'], 'Pool publié',
+                            plan['remaining_bytes'], plan['remaining_bytes'], 'bytes')})
+    return ready, result
+
+
+def _materialize_templates(manager, state, ready, result):
+    generation = result['generation']
+    registry = _template_registry(manager)
+    try:
+        activate(manager.template_root, manager.base, generation, lambda root, base: registry,
+                 manager.source_root)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError('materialization violated the sealed exploration contract: ' + str(exc)) from exc
+    integrated = {**result, 'runtime_integrated': True, 'generation': generation,
+                  'prepared_setups': True, 'pool_directory': str(ready)}
+    with manager.lock():
+        current = manager._read(state['operation_id'])
+        manager._write({**current, 'phase': 'validating', 'publication_verified': integrated,
+                        'integration_progress': _integration_progress(
+                            current['integration_progress'], 'Templates intégrés')})
     return integrated
 
 
-def _broker_cleanup_timeout(source_root):
+def _preparation_timeout(source_root, key):
     source = Path(source_root) / 'config/preparation.toml'
     if source.is_symlink() or not source.is_file():
-        raise RuntimeError('missing versioned broker cleanup timeout')
+        raise RuntimeError('missing versioned preparation timeouts')
     with source.open('rb') as stream:
-        seconds = tomllib.load(stream)['acquisition']['broker_read_timeout_seconds']
-    if type(seconds) is not int or seconds < 1:
-        raise RuntimeError('invalid versioned broker cleanup timeout')
+        seconds = tomllib.load(stream)['acquisition'][key]
+    if type(seconds) is not int or not 1 <= seconds <= 180:
+        raise RuntimeError('invalid versioned preparation timeout for ' + key)
     return seconds
+
+
+def _broker_cleanup_timeout(source_root):
+    return _preparation_timeout(source_root, 'broker_read_timeout_seconds')
 
 
 def _kill_verified_fetch_descendants(state, timeout, cadence):
@@ -1634,9 +1966,7 @@ class _FetchOperationWatch:
 
 
 def _prepare(manager, state):
-    # Host acquisition plus broker-owned, offline target metadata execution.
     import pwd
-    import grp
 
     name = "gpttrace-fetch"
     try:
@@ -1658,50 +1988,142 @@ def _prepare(manager, state):
     # Sticky root-owned directory: workers can create a new stage, but cannot
     # delete/replace root-owned sealed pool files from a previous fetch.
     root.chmod(0o1770)
-    ready = root / "ready"
-    stage = root / ('incoming-'+state['operation_id']+'-'+str(state['attempt']))
-    pending = state.get("publication_verified")
-    if state.get('native_publication') is not None:
-        with manager.lock():
-            state = _finish_native_publication(manager, state, ready)
-        return _integrate_published_pool(manager, state, ready, state['publication_verified'])
-    native_round = state.get('native_pending') is True
-    if isinstance(pending, dict) and pending.get("runtime_integrated") != True and not native_round and not state.get('metadata_pending'):
-        if not ready.exists() and not ready.is_symlink():
-            acquisition_attempt = state.get('publication_attempt', state['attempt'])
-            if type(acquisition_attempt) is not int or not 1 <= acquisition_attempt <= state['attempt']:
-                raise RuntimeError('invalid original publication attempt')
-            sealed = root / ('incoming-'+state['operation_id']+'-'+str(acquisition_attempt))
-            verify_published_inventory(sealed, state, pending)
-            os.rename(sealed, ready)
-            sync_directory(root)
-        verify_published_inventory(ready, state, pending)
-        return _integrate_published_pool(manager, state, ready, pending)
-    if native_round:
-        previous = verify_published_inventory(ready, state, pending)
-        migration = (ready, state, previous)
+    if state.get('acquisition_plan') is None:
+        migration = _apt_repair_source(manager, root, state)
+        ready = root / 'ready'
+        if (ready.exists() or ready.is_symlink()) and (migration is None or migration[0] != ready):
+            raise RuntimeError('published pool is incompatible with the admitted preparation')
+        if state.get('exploration_proof') is None:
+            state = _explore_preparation(manager, state, root, account, migration)
+        state = _lock_acquisition_plan(manager, state, root, migration)
+    ready, result = _publish_acquisition_plan(manager, state, root, account)
+    return _materialize_templates(manager, state, ready, result)
+
+
+def _acquire_recipe_archives(manager, state, root, account, donor, inventory, catalog, options, path):
+    storage = _exploration_objects(root, state)
+    storage.mkdir(mode=0o755, exist_ok=True)
+    safe(storage, directory=True)
+    objects = {}
+    origins = {}
+    available = set()
+    archives = {}
+    required = {sha for profiles in options.values() for files in profiles.values() for sha in files.values()}
+    for sha in sorted(required):
+        identifier(sha)
+        name = f'objects/sha256/{sha[:2]}/{sha}'
+        relative = pool_relative(name)
+        if sha in inventory['objects']:
+            record = inventory['objects'][sha]
+        else:
+            artifact = catalog['artifacts'][sha]
+            record = {'path': name, 'sha256': sha, 'size': artifact['size']}
+            for url in artifact['urls']:
+                if origins.setdefault(url, sha) != sha:
+                    raise RuntimeError('conflicting scoped Pip archive origin')
+        if record['path'] != name or record['sha256'] != sha:
+            raise RuntimeError('invalid scoped Pip archive identity')
+        objects[sha] = record
+        target = storage / relative
+        if not (target.exists() or target.is_symlink()) and sha in inventory['objects']:
+            source = safe(donor / relative, immutable=True)
+            if source.stat().st_size != record['size']:
+                raise RuntimeError('retained Pip archive size differs')
+            _make_pool_parent(target, storage)
+            os.link(source, target)
+            sync_directory(target.parent)
+        if target.exists() or target.is_symlink():
+            if safe(target, immutable=True).stat().st_size != record['size']:
+                raise RuntimeError('scoped Pip archive size differs')
+            available.add(name)
+        archives[sha] = target
+    sync_directory(root)
+    if path.exists() or path.is_symlink():
+        plan = json.loads(safe(path, immutable=True).read_bytes())
+    elif len(available) != len(objects):
+        scoped = {'objects': objects, 'files': list(objects.values()), 'url_index': origins}
+        plan = {'schema': 2, **pool_acquisition(scoped, available)}
+        atomic_json(path, plan)
     else:
-        migration = _apt_repair_source(manager,root,state, compatible=_metadata_artifact_compatible)
-    if migration is not None and not native_round:
-        # The old operation may have observed native requirements which never
-        # reached its next acquisition. Its admitted target/lock are identical.
-        prior_requests = _native_requirements(manager, migration[1].get('native_requests', {}))
-        current_requests = _native_requirements(manager, state.get('native_requests', {}))
-        if any(key in current_requests and current_requests[key] != paths for key, paths in prior_requests.items()):
-            raise RuntimeError('retained native observation conflicts with current preparation')
-        merged = {**prior_requests, **current_requests}
-        if merged != current_requests:
+        return archives
+    _acquire_plan_transfers(manager, state, root, account, plan, path, storage)
+    return archives
+
+
+def _prove_explored_recipes(manager, state, root, account):
+    baseline = state['exploration_candidate']
+    donor, inventory = _candidate_inventory(root, state, baseline)
+    sources, catalog, plans, roots, candidates, task_roots, frozen = _pip_exploration_inputs(manager, state, donor, inventory)
+    sources.verify_pip_projection_inputs(inventory, catalog, plans, frozen)
+    recipes = sources.pip_recipe_options(candidates, task_roots, frozen)
+    seed = sources.certified_pip_seed(catalog, roots, candidates, task_roots, frozen, recipes)
+    # Establish projectability while exploration is still open. The recipe
+    # options become certified only after the actual builder has completed.
+    selected = sources._reachable_pip_choices(catalog['candidates'], roots, seed)
+    sources.project_pip_inventory(inventory, catalog, plans,
+                                  {key: seed[key] for key in selected}, frozen)
+    journal = _exploration_journal(manager, state)
+    journal.mkdir(mode=0o700, exist_ok=True)
+    safe(journal, directory=True)
+    sync_directory(journal.parent)
+    archives = _acquire_recipe_archives(manager, state, root, account, donor, inventory, catalog, recipes,
+                                       journal / 'recipe-transfers.json')
+    sources.verify_recipe_archives(catalog, archives)
+    generation = identifier(_build_proved_templates(manager, state, donor, baseline, recipes, archives))
+    complete = journal / 'complete.json'
+    atomic_json(complete, {'schema': 2, 'exploration': baseline, 'generation': generation,
+                           'optimizer_seed': seed, 'recipes': {task: sorted(options) for task, options in recipes.items()}})
+    with manager.lock():
+        current = manager._read(state['operation_id'])
+        if (current['attempt'] != state['attempt'] or current['exploration_candidate'] != baseline
+                or current.get('exploration_build') not in (None, baseline) or current.get('acquisition_plan') is not None):
+            raise RuntimeError('exploration changed before sealing its proof')
+        current = {**current, 'exploration_proof': digest(complete)}
+        for key in ('exploration_build', 'exploration_observations'):
+            current.pop(key, None)
+        manager._write(current)
+        return current
+
+
+def _explore_preparation(manager, state, root, account, migration):
+    if state.get('exploration_proof') is not None or state.get('acquisition_plan') is not None:
+        raise RuntimeError('cannot reopen completed exploration')
+    if migration is not None and not state.get('native_requests'):
+        prior = _native_requirements(manager, migration[1].get('native_requests', {}))
+        if prior:
             with manager.lock():
-                state = {**manager._read(state['operation_id']), 'native_requests': merged}
+                state = {**manager._read(state['operation_id']), 'native_requests': prior}
                 manager._write(state)
-    if (ready.exists() or ready.is_symlink()) and (migration is None or migration[0]!=ready):
-        raise RuntimeError("dependency pool already published; manual version migration required")
-    metadata_retained = _metadata_retained_stage(root, state, account)
+    while True:
+        try:
+            candidate = state.get('exploration_candidate')
+            if candidate is None:
+                if state.get('exploration_sealing') is None:
+                    state = _acquire_exploration_candidate(manager, state, root, account, migration)
+                state = _seal_exploration_candidate(manager, state, root)
+            return _prove_explored_recipes(manager, state, root, account)
+        except NativeResolutionRequired as demand:
+            previous = _exploration_path(root, state, demand.retained) if demand.retained else None
+            state = _record_native_exploration(manager, state, demand, retained=previous)
+
+
+def _acquire_exploration_candidate(manager, state, root, account, migration):
+    stage = root / _incoming_name(state)
     if stage.exists() or stage.is_symlink():
-        raise RuntimeError('candidate stage already exists; preserve for manual reconciliation')
-    retained = retained_dependency_stage(manager, root, state, account, all_stages=True)
-    if metadata_retained is not None:
-        retained = tuple(sorted(set(retained) | {metadata_retained}))
+        raise RuntimeError('exploration candidate stage already exists; preserve for reconciliation')
+    donor = migration
+    if state.get('exploration_donor') is not None:
+        previous, inventory = _candidate_inventory(root, state, state['exploration_donor'])
+        donor = previous, state, inventory
+    previous_stages = tuple(_exploration_path(root, state, name)
+                            for name in state.get('exploration_retained', ()))
+    for previous in previous_stages:
+        if (previous.is_symlink() or not previous.is_dir() or previous.stat().st_uid != account.pw_uid
+                or previous.stat().st_mode & 0o077 or (previous / 'STAGING').is_symlink()
+                or not (previous / 'STAGING').is_file()):
+            raise RuntimeError('invalid retained metadata exploration stage')
+    retained = tuple(sorted(set(retained_dependency_stage(manager, root, state, account, all_stages=True))
+                            | set(previous_stages)))
     reuse = max(retained, key=_retained_stage_score) if retained else None
     source_program = manager.source_root / "scripts/superbench_pool.py"
     if source_program.is_symlink() or not source_program.is_file():
@@ -1716,126 +2138,28 @@ def _prepare(manager, state):
         source_root, program = stage_fetch_sources(
             manager, root, state['operation_id'], state['attempt'],
             state['compatibility']['golden_dependency'], expected_sources=current['fetch_sources'],
-            native_requests=_native_requirements(manager, state.get('native_requests', {})))
+            native_requests=_native_requirements(manager, state.get('native_requests', {})),
+            exploration_round=state.get('exploration_round', 0))
     except BaseException:
         controls = tomllib.loads((manager.source_root / 'config/preparation.toml').read_text())['acquisition']
         _kill_verified_fetch_descendants(state, _broker_cleanup_timeout(manager.source_root),
                                          controls['progress_interval_seconds'])
         raise
-    # Strict allowlist: administrative bearer tokens, service credentials,
-    # cloud tunnel configuration and deployment secrets must never reach the
-    # unprivileged downloader or any of its subprocesses. No proxy/auth env.
-    env = {
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME": str(root),
-        "XDG_CACHE_HOME": str(stage / "metadata"),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "PIP_CONFIG_FILE": "/dev/null",
-        "PIP_NO_CACHE_DIR": "1",
-        "NPM_CONFIG_USERCONFIG": "/dev/null",
-        "NPM_CONFIG_GLOBALCONFIG": "/dev/null",
-    }
-
-    # Use only the local audited worker file, with fixed validated arguments.
-    # The broker owns the offline metadata VM; the acquisition worker owns no host VM.
-    policy = manager.source_root / 'config/preparation.toml'
-    if policy.is_symlink() or not policy.is_file():
-        raise RuntimeError('missing versioned preparation watchdog policy')
-    with policy.open('rb') as stream:
-        acquisition = tomllib.load(stream)['acquisition']
-    cadence = acquisition['progress_interval_seconds']
-    idle_limit = acquisition['unregistered_work_timeout_seconds']
-    elementary_limit = acquisition['timeout_seconds']
-    cleanup_timeout = _broker_cleanup_timeout(manager.source_root)
-    if (type(cadence) is not int or type(idle_limit) is not int or not 1 <= cadence < idle_limit <= 180
-            or type(elementary_limit) is not int or not 1 <= elementary_limit <= 180):
-        raise RuntimeError('invalid versioned preparation watchdog controls')
-    from workstation_broker.fetch_egress import FETCH_WORKER_UMASK, fetch_worker_command, source_network
-    download_limit = fetch_download_limit(acquisition)
-    def received():
-        with host_operation('read-fetch-namespace-rx'):
-            result = subprocess.run(['ip', 'netns', 'exec', source_network(), 'cat', '/proc/net/dev'],
-                                    capture_output=True, text=True, check=True, timeout=cleanup_timeout)
-        return namespace_rx_bytes(result.stdout)
-    baseline = state.get('native_rx_baseline')
-    if baseline is None:
-        baseline = received()
-        with manager.lock():
-            state = {**manager._read(state['operation_id']), 'native_rx_baseline': baseline}
-            manager._write(state)
-    def enforce_download_limit():
-        amount = namespace_rx_delta(baseline, received())
-        if amount >= download_limit:
-            raise RuntimeError('fetch download budget reached: %.3f/%.3f GiB received in fetch namespace' %
-                               (amount / 1024 ** 3, download_limit / 1024 ** 3))
     guest_path = source_root / 'scripts/native_guest_broker.py'
     guest_spec = importlib.util.spec_from_file_location('metadata_guest_broker', guest_path)
     guest_broker = importlib.util.module_from_spec(guest_spec)
     guest_spec.loader.exec_module(guest_broker)
-    with guest_broker.metadata_guest(manager, stage, source_root, account, donor=migration, reuse=reuse, retained=retained) as guest_env:
-        env.update(guest_env)
-        read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
-        try:
-            try:
-                child = subprocess.Popen(fetch_worker_command(account, interpreter,
-                                [str(program), "--repo-root", str(source_root), "--stage", str(stage),
-                                 "--operation-id", state["operation_id"], "--operation-events-fd", str(write_fd),
-                                 "--network-rx-baseline", json.dumps(baseline, sort_keys=True),
-                                 *(["--reuse-from", str(reuse)] if reuse is not None else []),
-                                 *(value for retained_stage in retained for value in ("--reuse-apt-from", str(retained_stage)))]),
-                               cwd=source_root, env=env, pass_fds=(write_fd,),
-                               stdin=subprocess.DEVNULL, start_new_session=True,
-                               umask=FETCH_WORKER_UMASK)
-            finally:
-                os.close(write_fd)
-            watch = _FetchOperationWatch(child.pid, elementary_limit, cleanup_timeout)
-            last_observation = None
-            next_check = time.monotonic() + cadence
-            try:
-                while True:
-                    check_at = watch.next_deadline(next_check)
-                    readable, _, _ = select.select([read_fd], [], [], max(0, check_at - time.monotonic()))
-                    if readable:
-                        chunk = os.read(read_fd, 65536)
-                        if chunk:
-                            watch.feed(chunk)
-                        else:
-                            exitcode = child.wait(timeout=cleanup_timeout)
-                            enforce_download_limit()
-                            if exitcode == 0 and (watch.active or watch.pending):
-                                raise RuntimeError('acquisition worker exited with unresolved operation records')
-                            break
-                    if time.monotonic() < watch.next_deadline(next_check):
-                        continue
-                    enforce_download_limit()
-                    progress = manager._progress(state)
-                    if progress is not None:
-                        observation = (progress['stage'], progress['completed'],
-                                       progress['network_bytes'], progress['pip_bytes'])
-                        if observation != last_observation:
-                            last_observation = observation
-                            watch.last_transition = time.monotonic()
-                    descendants = {stamp['pid'] for stamp in JobScope.members(state)}
-                    watch.inspect(idle_limit=idle_limit, descendants=descendants)
-                    next_check = time.monotonic() + cadence
-            except BaseException:
-                if child.poll() is None:
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                try:
-                    child.wait(timeout=cleanup_timeout)
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError('download worker remained unreaped after group SIGKILL; stage preserved') from exc
-                _kill_verified_fetch_descendants(state, cleanup_timeout, cadence)
-                raise
-        finally:
-            os.close(read_fd)
+    retained_cas = (*retained, _exploration_objects(root, state))
+    with guest_broker.metadata_guest(manager, stage, source_root, account,
+                                     donor=donor, reuse=reuse, retained=retained_cas) as guest_env:
+        exitcode = _run_fetch_worker(manager, state, root, account, interpreter, source_root, program, stage, [
+            '--repo-root', str(source_root), '--stage', str(stage), '--operation-id', state['operation_id'],
+            *(['--reuse-from', str(reuse)] if reuse is not None else []),
+            *(['--reuse-sealed-from', str(donor[0])] if donor is not None else []),
+            *(value for retained_stage in retained for value in ('--reuse-apt-from', str(retained_stage))),
+        ], guest_env=guest_env)
+    cleanup_timeout = _broker_cleanup_timeout(manager.source_root)
+    cadence = _preparation_timeout(manager.source_root, 'progress_interval_seconds')
     if exitcode != 0:
         _kill_verified_fetch_descendants(state, cleanup_timeout, cadence)
         if exitcode == NATIVE_METADATA_EXIT_CODE:
@@ -1844,32 +2168,9 @@ def _prepare(manager, state):
                     or report_path.stat().st_uid != account.pw_uid or report_path.stat().st_size > 1048576):
                 raise RuntimeError('missing or unsafe target metadata native requirement report')
             requested = _native_requirements(manager, json.loads(report_path.read_bytes()))
-            with manager.lock():
-                current = manager._read(state['operation_id'])
-                prior = _native_requirements(manager, current.get('native_requests', {}))
-                if not requested or any(key in prior and prior[key] != paths for key, paths in requested.items()):
-                    raise RuntimeError('invalid target metadata native requirement transition')
-                merged = {**prior, **requested}
-                if merged == prior:
-                    raise RuntimeError('target metadata native resolution made no progress')
-                updated = {**current, 'phase': 'running', 'metadata_pending': True,
-                           'native_requests': merged, 'metadata_resume': {'attempt': state['attempt'],
-                               'requests_sha256': hashlib.sha256(canonical(merged)).hexdigest()}}
-                manager._write(updated)
-                _metadata_retained_stage(root, updated, account)
             remove_fetch_sources(source_root)
-            return None
-        if exitcode == FETCH_BUDGET_EXIT_CODE:
-            progress = manager._progress(state)
-            if (progress is None or progress['unit'] != 'bytes' or progress['total'] is None
-                    or progress['completed'] is None):
-                raise RuntimeError('download budget refusal lacks measured archive volume')
-            remaining = progress['total'] - progress['completed']
-            amount = namespace_rx_delta(baseline, received())
-            raise RuntimeError('planned archive download exceeds fetch budget: %.3f GiB received + '
-                               '%.3f GiB remaining > %.3f GiB limit' %
-                               (amount / 1024**3, remaining / 1024**3, download_limit / 1024**3))
-        raise subprocess.CalledProcessError(exitcode, child.args)
+            raise NativeResolutionRequired(requested, retained=stage.name)
+        raise subprocess.CalledProcessError(exitcode, (str(program),))
     # Package build backends may spawn children. A successful downloader exit
     # cannot authorize publication while any descendant can still write bytes.
     if any(member['pid'] != os.getpid() for member in JobScope.members(state)):
@@ -1931,6 +2232,11 @@ def _prepare(manager, state):
     if actual_files != expected | {"inventory.json"}:
         raise RuntimeError("unlisted/missing pool artifacts: " +
                            str(sorted(actual_files ^ (expected | {"inventory.json"}))[:12]))
+    result = {'kind': 'download-only-pool', 'complete': True,
+              'tasks': task_count, 'repos': repo_count, 'conda_recipes': env_count,
+              'python_versions': inventory['python_versions'],
+              'file_count': len(inventory['files']), 'manifest_sha256': hashlib.sha256(raw).hexdigest(),
+              'pool_directory': str(stage), 'runtime_integrated': 'pending'}
     # Status reads hold the same lock. Stop reading worker-owned metadata before
     # any ownership, mode or inode changes during deduplication and sealing.
     with manager.lock():
@@ -1940,33 +2246,147 @@ def _prepare(manager, state):
                 or final_progress.get('volume', {}).get('complete') is not True):
             raise RuntimeError('completed fetch lacks its final measured progress')
         state = {**state, 'integration_progress':
-                 _integration_progress(final_progress, 'Publication du pool')}
+                 _integration_progress(final_progress, 'Vérification du pool exploratoire')}
+        state['exploration_sealing'] = {'stage': stage.name, 'proof': result}
         manager._write(state)
-    # Canonicalize equal bytes into one inode while this stage is still new.
-    # Only this uncommitted candidate is touched; no prior ready/zombie data.
-    import secrets
-    canonical_by_sha = {}
-    for entry in inventory["files"]:
-        path = stage / entry["path"]
-        sha = entry["sha256"]
-        reference = canonical_by_sha.setdefault(sha, path)
-        if path == reference or path.samefile(reference):
-            continue
-        temporary = path.parent / (".dedup-" + secrets.token_hex(16))
-        os.link(reference, temporary)
+    return state
+
+
+def _run_fetch_worker(manager, state, root, account, interpreter, source_root, program, stage,
+                      argv, *, guest_env=None, extra_fds=()):
+    # Strict allowlist: administrative bearer tokens, service credentials,
+    # cloud tunnel configuration and deployment secrets must never reach the
+    # unprivileged downloader or any of its subprocesses. No proxy/auth env.
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": str(root),
+        "XDG_CACHE_HOME": str(stage / "metadata"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "PIP_CONFIG_FILE": "/dev/null",
+        "PIP_NO_CACHE_DIR": "1",
+        "NPM_CONFIG_USERCONFIG": "/dev/null",
+        "NPM_CONFIG_GLOBALCONFIG": "/dev/null",
+    }
+
+    # Use only the local audited worker file, with fixed validated arguments.
+    # The broker owns the offline metadata VM; the acquisition worker owns no host VM.
+    policy = manager.source_root / 'config/preparation.toml'
+    if policy.is_symlink() or not policy.is_file():
+        raise RuntimeError('missing versioned preparation watchdog policy')
+    with policy.open('rb') as stream:
+        acquisition = tomllib.load(stream)['acquisition']
+    cadence = acquisition['progress_interval_seconds']
+    idle_limit = acquisition['unregistered_work_timeout_seconds']
+    elementary_limit = acquisition['timeout_seconds']
+    cleanup_timeout = _broker_cleanup_timeout(manager.source_root)
+    if (type(cadence) is not int or type(idle_limit) is not int or not 1 <= cadence < idle_limit <= 180
+            or type(elementary_limit) is not int or not 1 <= elementary_limit <= 180):
+        raise RuntimeError('invalid versioned preparation watchdog controls')
+    from workstation_broker.fetch_egress import FETCH_WORKER_UMASK, fetch_worker_command, source_network
+    download_limit = fetch_download_limit(acquisition)
+    def received():
+        with host_operation('read-fetch-namespace-rx'):
+            result = subprocess.run(['ip', 'netns', 'exec', source_network(), 'cat', '/proc/net/dev'],
+                                    capture_output=True, text=True, check=True, timeout=cleanup_timeout)
+        return namespace_rx_bytes(result.stdout)
+    baseline = state.get('native_rx_baseline')
+    if baseline is None:
+        baseline = received()
+        with manager.lock():
+            state = {**manager._read(state['operation_id']), 'native_rx_baseline': baseline}
+            manager._write(state)
+    def enforce_download_limit():
+        amount = namespace_rx_delta(baseline, received())
+        if amount >= download_limit:
+            raise RuntimeError('fetch download budget reached: %.3f/%.3f GiB received in fetch namespace' %
+                               (amount / 1024 ** 3, download_limit / 1024 ** 3))
+    if guest_env is not None:
+        env.update(guest_env)
+    read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
+    try:
         try:
-            os.replace(temporary, path)
+            child = subprocess.Popen(fetch_worker_command(account, interpreter,
+                        [str(program), *argv, '--operation-events-fd', str(write_fd),
+                         *(['--network-rx-baseline', json.dumps(baseline, sort_keys=True)] if guest_env is not None else [])]),
+                           cwd=source_root, env=env, pass_fds=(write_fd, *extra_fds),
+                           stdin=subprocess.DEVNULL, start_new_session=True,
+                           umask=FETCH_WORKER_UMASK)
         finally:
-            if temporary.exists():
-                temporary.unlink()
+            os.close(write_fd)
+        watch = _FetchOperationWatch(child.pid, elementary_limit, cleanup_timeout)
+        last_observation = None
+        next_check = time.monotonic() + cadence
+        try:
+            while True:
+                check_at = watch.next_deadline(next_check)
+                readable, _, _ = select.select([read_fd], [], [], max(0, check_at - time.monotonic()))
+                if readable:
+                    chunk = os.read(read_fd, 65536)
+                    if chunk:
+                        watch.feed(chunk)
+                    else:
+                        exitcode = child.wait(timeout=cleanup_timeout)
+                        enforce_download_limit()
+                        if exitcode == 0 and (watch.active or watch.pending):
+                            raise RuntimeError('acquisition worker exited with unresolved operation records')
+                        break
+                if time.monotonic() < watch.next_deadline(next_check):
+                    continue
+                enforce_download_limit()
+                progress = manager._progress(state)
+                if progress is not None:
+                    observation = (progress['stage'], progress['completed'],
+                                   progress['network_bytes'], progress['pip_bytes'])
+                    if observation != last_observation:
+                        last_observation = observation
+                        watch.last_transition = time.monotonic()
+                descendants = {stamp['pid'] for stamp in JobScope.members(state)}
+                watch.inspect(idle_limit=idle_limit, descendants=descendants)
+                next_check = time.monotonic() + cadence
+        except BaseException:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                child.wait(timeout=cleanup_timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError('download worker remained unreaped after group SIGKILL; stage preserved') from exc
+            _kill_verified_fetch_descendants(state, cleanup_timeout, cadence)
+            raise
+    finally:
+        os.close(read_fd)
+    if exitcode == FETCH_BUDGET_EXIT_CODE:
+        _kill_verified_fetch_descendants(state, cleanup_timeout, cadence)
+        progress = manager._progress(state)
+        if (progress is None or progress['unit'] != 'bytes' or progress['total'] is None
+                or progress['completed'] is None):
+            raise RuntimeError('download budget refusal lacks measured archive volume')
+        remaining = progress['total'] - progress['completed']
+        amount = namespace_rx_delta(baseline, received())
+        raise RuntimeError('planned archive download exceeds fetch budget: %.3f GiB received + '
+                           '%.3f GiB remaining > %.3f GiB limit' %
+                           (amount / 1024**3, remaining / 1024**3, download_limit / 1024**3))
+    return exitcode
+
+
+def _seal_exploration_candidate(manager, state, root):
+    candidate = state['exploration_sealing']
+    stage = _exploration_path(root, state, candidate['stage'])
+    path = stage / 'inventory.json'
+    if (stage.is_symlink() or stage.is_mount() or path.is_symlink() or not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != candidate['proof']['manifest_sha256']):
+        raise RuntimeError('exploration candidate changed before sealing')
     # Seal as root. The unprivileged worker is not allowed to publish/mutate a
     # ready pool: it only downloads into an append-only staging namespace.
     for item in sorted(stage.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if item.is_symlink():
-            if os.path.isabs(os.readlink(item)) or not (item.parent / os.readlink(item)).resolve().is_relative_to(stage.resolve()):
-                raise RuntimeError("escaping pool symlink: " + str(item))
-            os.chown(item, 0, 0, follow_symlinks=False)
-            continue
+        if item.is_symlink() or item.is_mount() or not (item.is_dir() or item.is_file()):
+            raise RuntimeError("unsafe exploration candidate entry: " + str(item))
         mode=0o555 if item.is_dir() else 0o444
         info=item.stat()
         if (info.st_uid,info.st_gid)!=(0,0):
@@ -1978,38 +2398,13 @@ def _prepare(manager, state):
     # File contents, directory entries and permission changes must all be
     # durable before a state record can authorize recovery of this generation.
     seal(stage)
-    # Write a durable verified-publication record BEFORE the atomic rename.
-    # If the process dies after rename, reconciliation can acknowledge the
-    # ALREADY VERIFIED immutable result without retrying or rehashing files.
-    result = {"kind": "download-only-pool", "complete": True,
-              "tasks": task_count, "repos": repo_count, "conda_recipes": env_count,
-              "python_versions": inventory["python_versions"],
-              "file_count": len(inventory["files"]),
-              "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-              "pool_directory": str(ready), "runtime_integrated": "pending"}
-    state = {**state, "publication_attempt": state['attempt'], "metadata_pending": False}
-    state.pop("metadata_resume", None)
+    _candidate_inventory(root, state, candidate)
     with manager.lock():
-        if native_round:
-            state = {**state, 'native_publication': {'proof': result, 'attempt': state['attempt']}}
-            manager._write(state)
-            state = _finish_native_publication(manager, state, ready)
-        elif migration is not None and migration[0]==ready:
-            retired=_retired_pool(root,migration[1]['operation_id'])
-            if retired.exists() or retired.is_symlink():
-                raise RuntimeError('APT repair predecessor archive already exists')
-            os.rename(ready,retired)
-            sync_directory(root)
-        if not native_round:
-            manager._write({**state, "phase": "validating", "publication_verified": result})
-            os.rename(stage, ready)
-    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try: os.fsync(descriptor)
-    finally: os.close(descriptor)
-    # A dependency pool is an internal checkpoint, never a user-visible READY
-    # state. Continue in the same authenticated job through template creation
-    # and fresh offline replay before returning success.
-    return _integrate_published_pool(manager, state, ready, result)
+        updated = {**manager._read(state['operation_id']), 'exploration_candidate': candidate}
+        if updated.pop('exploration_sealing') != candidate:
+            raise RuntimeError('exploration candidate sealing identity changed')
+        manager._write(updated)
+        return updated
 
 
 def worker(operation_id, slot_fd):
@@ -2049,11 +2444,6 @@ def worker(operation_id, slot_fd):
     try:
         state = verify_worker_claim(operation_id)
         result = _prepare(manager, state)
-        while result is None:
-            state = verify_worker_claim(operation_id)
-            if state.get('native_pending') is not True and state.get('metadata_pending') is not True:
-                raise RuntimeError('native resolution iteration lacks its durable request')
-            result = _prepare(manager, state)
         state = verify_worker_claim(operation_id)
         manager._write({**state, "phase": "ready", "result": result, "error": None})
     except BaseException as exc:

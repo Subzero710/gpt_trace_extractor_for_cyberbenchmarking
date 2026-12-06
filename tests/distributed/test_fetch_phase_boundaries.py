@@ -107,3 +107,229 @@ def test_static_subprocess_timeout_consumes_shared_recipe_budget(monkeypatch):
                                        lambda item: (time.sleep(0.04), pool._static_recipe_timeout(0.1))) as results:
         (_ignored, remaining), = list(results)
     assert 0 < remaining < 0.1
+
+
+def test_wheel_checkpoint_survives_apt_changes_without_resolving(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    target = pool._target_environment_module().capture_current()
+    old = tmp_path / 'old'
+    stage = tmp_path / 'new'
+    candidate = pool.Pool(stage)
+    candidate.native_inputs = 'b' * 64
+    payload = b'wheel bytes'
+    sha = hashlib.sha256(payload).hexdigest()
+    archive = candidate.objects / sha[:2] / sha
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(payload)
+    requests = ['fixture==1.0']
+    package = {'kind': 'wheel', 'name': 'fixture', 'version': '1.0',
+               'filename': 'fixture-1.0-py3-none-any.whl', 'requirements': [],
+               'provides_extra': [], 'sha256': sha,
+               'url': 'https://files.pythonhosted.org/packages/fixture-1.0-py3-none-any.whl'}
+    previous_runtime = {**pool._resolver_runtime_identity(), 'target_metadata_os_sha256': 'a' * 64}
+    old_key = pool._pip_group_key(target, requests, (), False, None, previous_runtime)
+    key = pool.pip_group_key(target, requests)
+    assert key != old_key
+    plan = {'artifact_model': pool.PIP_ARTIFACT_MODEL, 'plan_schema': pool.PIP_PLAN_SCHEMA,
+            'target': target.as_dict(), 'requested': requests, 'constraints': [], 'no_deps': False,
+            'packages': [package], 'files': [{'filename': package['filename'], 'sha256': sha}],
+            'source_archives': [], 'build_plans': {},
+            'resolver_policy': {'schema': pool.PIP_PLAN_SCHEMA, 'name': pool.PIP_RESOLVER_POLICY,
+                'target_fingerprint': pool._target_fingerprint(target), 'runtime': previous_runtime}}
+    pool.write_new(pool._pip_plan_path(old, old_key), json.dumps(plan))
+    monkeypatch.setattr(pool, '_native_resolve_registry', lambda *args, **kwargs: pytest.fail('resolver called'))
+    pool.salvage_pip_plans(old, stage, {sha}, native_inputs=candidate.native_inputs)
+    assert pool.reuse_pip_plan(candidate, target, requests, key)
+    assert not pool._pip_plan_path(stage, old_key).exists()
+    assert json.loads(pool._pip_plan_path(old, old_key).read_bytes()) == plan
+
+    source_row = {**package, 'kind': 'sdist', 'filename': 'fixture-1.0.tar.gz',
+                  'url': 'https://files.pythonhosted.org/packages/fixture-1.0.tar.gz'}
+    source_plan = {**plan, 'packages': [source_row], 'files': [], 'source_archives': [source_row]}
+    with pytest.raises(ValueError, match='runtime differs'):
+        pool._pip_plan_artifact_shas(source_plan, native_inputs=candidate.native_inputs, migrate=True)
+
+
+def test_pip_exploration_drains_independent_jobs_and_recovers_their_graphs(tmp_path, monkeypatch):
+    target = pool._target_environment_module().capture_current()
+    old = pool.Pool(tmp_path / 'previous')
+    old.operation_id = 'c' * 64
+    old.native_inputs = 'a' * 64
+    group = {'target': target.as_dict(), 'constraints': [], 'no_deps': False, 'required': True,
+             'tasks': [], 'steps': []}
+    groups = {name: {**group, 'requirements': [name]} for name in ('blocked', 'independent')}
+    demands = pool._native_guest_module().NativeGuestRequired
+    request = {'header:fixture.h': ['usr/include/fixture.h']}
+    calls = []
+
+    def resolve(_, __, requirements, constraints, key, **options):
+        calls.append(key)
+        if key == 'blocked':
+            raise demands(request)
+        return [{'kind': 'wheel', 'name': key, 'version': '1', 'requirements': [],
+                 'sha256': 'd' * 64, 'filename': key + '-1-py3-none-any.whl',
+                 'url': 'https://files.pythonhosted.org/packages/' + key + '-1-py3-none-any.whl'}]
+
+    monkeypatch.setattr(pool, '_native_resolve_registry', resolve)
+    with pytest.raises(demands) as caught:
+        pool.acquire_pip_groups(old, groups)
+    assert caught.value.requirements == request
+    assert sorted(calls) == ['blocked', 'independent']
+    assert len(list((old.stage / 'metadata/native-observations').glob('*.json'))) == 1
+
+    new = pool.Pool(tmp_path / 'new')
+    new.operation_id = old.operation_id
+    new.native_inputs = 'e' * 64
+    new.checkpoint_sources = (old.stage,)
+    assert pool.acquire_pip_group(new, 'independent', groups['independent'], phase='plan')['status'] == 'planned'
+    assert sorted(calls) == ['blocked', 'independent']
+
+
+def test_static_sdist_graph_restart_keeps_verified_resolution_after_apt_change(tmp_path, monkeypatch):
+    target = pool._target_environment_module().capture_current()
+    before = pool.Pool(tmp_path / 'old')
+    after = pool.Pool(tmp_path / 'new')
+    before.operation_id = after.operation_id = 'a' * 64
+    before.native_inputs, after.native_inputs = 'b' * 64, 'c' * 64
+    after.checkpoint_sources = (before.stage,)
+    package = {'name': 'demo', 'kind': 'sdist', 'version': '1.0', 'sha256': 'd' * 64,
+               'url': 'https://files.pythonhosted.org/packages/demo-1.0.tar.gz',
+               'filename': 'demo-1.0.tar.gz', 'requirements': [],
+               'provides_extra': [], '_verified_static_sdist': True}
+    group = {'target': target.as_dict(), 'requirements': ['demo==1.0'],
+             'constraints': [], 'no_deps': False}
+    monkeypatch.setattr(pool, '_native_resolve_registry', lambda *args, **kwargs: [package])
+    assert pool._explore_pip_selection(before, target, 'demo', group, None) == [package]
+    monkeypatch.setattr(pool, '_native_resolve_registry', lambda *args, **kwargs: pytest.fail('resolver called'))
+    assert pool._explore_pip_selection(after, target, 'demo', group, None) == [package]
+    assert pool._pip_runtime([package], before.native_inputs) != pool._pip_runtime([package], after.native_inputs)
+
+
+@pytest.mark.parametrize('metadata_changed', [False, True])
+def test_apt_change_rechecks_dynamic_metadata_before_resolving_its_graph(tmp_path, monkeypatch, metadata_changed):
+    target = pool._target_environment_module().capture_current()
+    before = pool.Pool(tmp_path / 'old')
+    after = pool.Pool(tmp_path / 'new')
+    before.operation_id = after.operation_id = 'a' * 64
+    before.native_inputs, after.native_inputs = 'b' * 64, 'c' * 64
+    after.checkpoint_sources = (before.stage,)
+    package = {'name': 'demo', 'kind': 'sdist', 'version': '1.0', 'sha256': 'd' * 64,
+               'url': 'https://files.pythonhosted.org/packages/demo-1.0.tar.gz',
+               'filename': 'demo-1.0.tar.gz', 'requirements': [],
+               'provides_extra': [], 'build_requirements': [['builder==1']]}
+    selected = {'name': 'demo', 'kind': 'wheel', 'version': '1.0', 'sha256': 'e' * 64,
+                'url': 'https://files.pythonhosted.org/packages/demo-1.0-py3-none-any.whl',
+                'filename': 'demo-1.0-py3-none-any.whl', 'requirements': [], 'provides_extra': []}
+    group = {'target': target.as_dict(), 'requirements': ['demo==1.0'],
+             'constraints': [], 'no_deps': False}
+    solves, probes = [], []
+
+    def solve(candidate, *args, **kwargs):
+        solves.append(candidate.stage)
+        return [package] if candidate is before else [selected]
+
+    def probe(candidate, locked, *args):
+        assert candidate is after
+        assert pool._candidate_artifact_identity(locked) == (package['sha256'], package['url'])
+        probes.append(locked)
+        return {**package, 'requirements': ['new-dependency==2'] if metadata_changed else [],
+                'build_requirements': [['builder==2']]}
+
+    monkeypatch.setattr(pool, '_native_resolve_registry', solve)
+    monkeypatch.setattr(pool, '_verified_pip_source_metadata', probe)
+    assert pool._explore_pip_selection(before, target, 'demo', group, None) == [package]
+    current = pool._explore_pip_selection(after, target, 'demo', group, None)
+    assert current == ([selected] if metadata_changed else [{**package, 'build_requirements': [['builder==2']]}])
+    assert solves == ([before.stage, after.stage] if metadata_changed else [before.stage])
+    assert len(probes) == 1
+    assert pool._explore_pip_selection(after, target, 'demo', group, None) == current
+    assert len(probes) == 1
+
+
+def test_apt_digest_retains_only_the_activated_private_provider_records():
+    scope, unrelated = 'a' * 64, 'b' * 64
+    active_key, inactive_key = ('soname:libfixture.so#' + key for key in (scope, unrelated))
+    system = {'package': 'build-tools', 'architecture': 'all', 'version': '1', 'sha256': 'c' * 64}
+    closure = {'golden_dpkg_status_sha256': 'd' * 64, 'resolved': [system]}
+    private = {'package': 'legacy-libraries', 'architecture': 'amd64', 'version': '1',
+               'sha256': 'e' * 64, 'private_libraries': {active_key: {}, inactive_key: {}}}
+    active = {**closure, 'resolved': [system, private],
+              'native_discovery': {'providers': {key: {'placement': 'isolated'}
+                                                 for key in private['private_libraries']}}}
+    source_scope = 'f' * 64
+    assert pool._scoped_metadata_apt_identity(closure, source_scope) == pool._scoped_metadata_apt_identity(active, source_scope)
+    assert pool._scoped_metadata_apt_identity(closure, scope) != pool._scoped_metadata_apt_identity(active, scope)
+    modified = {**closure, 'resolved': [{**system, 'sha256': '0' * 64}]}
+    assert pool._scoped_metadata_apt_identity(closure, source_scope) != pool._scoped_metadata_apt_identity(modified, source_scope)
+
+
+def test_alternate_source_compilation_reuses_only_an_identical_target_proof(tmp_path, monkeypatch):
+    target = pool._target_environment_module().capture_current()
+    before = pool.Pool(tmp_path / 'old')
+    same = pool.Pool(tmp_path / 'same')
+    changed = pool.Pool(tmp_path / 'changed')
+    for candidate in (before, same, changed):
+        candidate.operation_id = 'a' * 64
+        candidate.native_inputs = 'b' * 64
+    same.checkpoint_sources = changed.checkpoint_sources = (before.stage,)
+    changed.native_inputs = 'c' * 64
+    compiled = []
+    def compile_source(candidate, target, runtime, record):
+        compiled.append(candidate.stage)
+        return tmp_path / 'proven.whl', 'd' * 64
+    monkeypatch.setattr(pool, '_native_pool_runtime', lambda *args: {})
+    monkeypatch.setattr(pool, '_native_source_wheel', compile_source)
+    record = {'kind': 'sdist', 'sha256': 'e' * 64}
+    for candidate in (before, same, changed):
+        pool._prove_pip_source_compilation(candidate, target, record)
+    assert compiled == [before.stage, changed.stage]
+
+
+def test_signed_apt_candidate_reuses_exact_unchanged_transaction(tmp_path):
+    import hashlib
+    import json
+
+    before = tmp_path / 'first-trial'
+    after = pool.Pool(tmp_path / 'next-trial')
+    after.operation_id = 'c' * 64
+    archive = b'fixture archive'
+    sha = hashlib.sha256(archive).hexdigest()
+    path = after.objects / sha[:2] / sha
+    path.parent.mkdir(parents=True)
+    path.write_bytes(archive)
+    evidence = {'declared': ['fixture']}
+    files = []
+    for name, payload in (
+        ('metadata/apt-exploration-inputs.json', json.dumps(evidence).encode()),
+        ('metadata/apt-closure.json', json.dumps({'resolved': [{'sha256': sha}]}).encode()),
+        ('apt/archives/fixture.deb', archive),
+    ):
+        pool.write_new(before / name, payload)
+        files.append({'path': name, 'size': len(payload), 'sha256': hashlib.sha256(payload).hexdigest()})
+    uri = 'https://fixture.invalid/fixture.deb'
+    pool.write_new(before / 'inventory.json', json.dumps({
+        'operation_id': after.operation_id, 'complete': True, 'files': files,
+        'provenance': {'apt': {'fixture': [sha]}}, 'url_index': {uri: sha},
+    }))
+    assert not pool._restore_explored_apt(after, before, {'declared': ['modified']})
+    assert pool._restore_explored_apt(after, before, evidence)
+    assert (after.stage / 'apt/archives/fixture.deb').read_bytes() == archive
+    assert after.by_url == {uri: sha}
+    assert after.provenance['apt'] == {'fixture': [sha]}
+
+
+def test_frozen_git_refs_are_verified_locally(tmp_path, monkeypatch):
+    refs = {'refs/tags/v1': 'a' * 40, 'refs/tags/v1^{}': 'b' * 40}
+
+    def show(argv, **kwargs):
+        assert argv[-3:] == ['show-ref', '--tags', '-d']
+        return ''.join(f'{sha} {name}\n' for name, sha in refs.items())
+
+    monkeypatch.setattr(pool, 'invoke', show)
+    monkeypatch.setattr(pool, '_git_fetch', lambda *args, **kwargs: pytest.fail('Git fetch called'))
+    assert pool.ensure_version_refs(tmp_path, 'fixture/source', ['c' * 40], retained=refs) == refs
+    with pytest.raises(RuntimeError, match='retained Git version refs differ'):
+        pool.ensure_version_refs(tmp_path, 'fixture/source', ['c' * 40],
+                                 retained={**refs, 'refs/tags/v2': 'd' * 40})

@@ -219,6 +219,109 @@ def relative(name):
     return path
 
 
+def pool_acquisition(inventory, available):
+    """Plan physical placement of a verified exploration inventory."""
+    objects = inventory['objects']
+    files = {}
+    groups = {}
+    aliases = []
+    for row in inventory['files']:
+        name = str(relative(row['path']))
+        size, sha = row['size'], row['sha256']
+        if (name in files or type(size) is not int or size < 0
+                or not isinstance(sha, str) or SHA.fullmatch(sha) is None):
+            raise ValueError('invalid complete exploration file inventory')
+        files[name] = sha
+        group = groups.setdefault(sha, {'size': size, 'paths': []})
+        if group['size'] != size:
+            raise ValueError('conflicting sizes for one exploration object')
+        group['paths'].append(name)
+    if not available <= files.keys():
+        raise ValueError('available files are outside the exploration inventory')
+
+    for sha, row in objects.items():
+        name = str(relative(row['path']))
+        if (row['sha256'] != sha or files.get(name) != sha
+                or name != f'objects/sha256/{sha[:2]}/{sha}' or row['size'] != groups[sha]['size']):
+            raise ValueError('CAS record differs from its inventory')
+
+    origins = {}
+    for url, sha in sorted(inventory['url_index'].items()):
+        if sha not in objects:
+            raise ValueError('download origin lacks an authenticated CAS identity')
+        origins.setdefault(sha, url)
+
+    locations = {}
+    transfers = {}
+    for sha, group in sorted(groups.items()):
+        paths = sorted(group['paths'])
+        present = sorted(available.intersection(paths))
+        cas = objects.get(sha, {}).get('path')
+        if present:
+            source = cas if cas in present else present[0]
+        else:
+            if cas is None or sha not in origins:
+                raise ValueError('unavailable file has no frozen acquisition: ' + paths[0])
+            source = cas
+            transfers[sha] = {'url': origins[sha], 'size': group['size']}
+        locations[sha] = {'path': source, 'size': group['size']}
+        aliases.extend({'path': name, 'sha256': sha} for name in paths if name != source)
+    return {
+        'objects': locations,
+        'aliases': aliases,
+        'transfers': transfers,
+        'unique_bytes': sum(group['size'] for group in groups.values()),
+        'remaining_bytes': sum(row['size'] for row in transfers.values()),
+    }
+
+
+def acquire_locked_objects(plan, stage, transfer):
+    """Fill the existing CAS using only exact authenticated transfer records."""
+    rows = plan['transfers']
+    for sha, row in rows.items():
+        if (not isinstance(sha, str) or SHA.fullmatch(sha) is None
+                or not isinstance(row, dict) or set(row) != {'size', 'url'}
+                or type(row['size']) is not int or row['size'] < 0
+                or not isinstance(row['url'], str) or not row['url']):
+            raise ValueError('invalid locked artifact transfer')
+    remaining = plan['remaining_bytes']
+    if type(remaining) is not int or sum(row['size'] for row in rows.values()) != remaining:
+        raise ValueError('locked transfer sizes differ from the planned volume')
+
+    stage = Path(stage)
+    for sha, row in sorted(rows.items()):
+        target = stage / 'objects' / 'sha256' / sha[:2] / sha
+        for parent in (target.parent, *target.parent.parents):
+            if parent.is_symlink():
+                raise ValueError('unsafe locked acquisition path')
+        if target.is_symlink():
+            raise ValueError('unsafe completed acquisition path')
+        size = row['size']
+        if target.exists():
+            if target.stat().st_size != size or digest(target) != sha:
+                raise ValueError('completed acquisition differs from locked artifact')
+            continue
+        for directory in reversed(target.parent.relative_to(stage).parents):
+            if directory != Path('.'):
+                (stage / directory).mkdir(mode=0o700, exist_ok=True)
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        partial = target.with_name(sha + '.part')
+        if partial.is_symlink() or partial.exists() and not partial.is_file():
+            raise ValueError('unsafe partial acquisition')
+        if not partial.exists() or partial.stat().st_size != size:
+            transfer(row['url'], partial, sha=sha, limit=size)
+        if partial.stat().st_size != size or digest(partial) != sha:
+            partial.unlink()
+            sync_directory(partial.parent)
+            raise ValueError('acquisition differs from locked artifact')
+        with partial.open('rb') as stream:
+            os.fsync(stream.fileno())
+        os.replace(partial, target)
+        for directory in target.parents:
+            sync_directory(directory)
+            if directory == stage:
+                break
+
 def wheel_files(value):
     if not isinstance(value, dict) or len(value) > 4096:
         raise ValueError("invalid task wheel manifest")
@@ -630,6 +733,25 @@ def verify_manifest(folder, expected, *, source_root=ROOT):
     vcs = json.loads((folder / "audit/vcs-provenance.json").read_bytes())
     if set(inventories) != set(contract["tasks"]) or set(vcs) != set(contract["tasks"]):
         raise ValueError("local per-task package/VCS inventory coverage differs")
+    if "recipe_proofs_sha256" in resolved:
+        scoped_proofs = folder / "audit/recipe-proofs.json"
+        raw = scoped_proofs.read_bytes()
+        evidence = json.loads(raw)
+        if hashlib.sha256(raw).hexdigest() != resolved["recipe_proofs_sha256"] or evidence.keys() != contract["tasks"].keys():
+            raise ValueError("verified recipe scope evidence differs")
+        if "selected_recipe_scopes" in resolved:
+            selected = resolved["selected_recipe_scopes"]
+            if selected.keys() != evidence.keys():
+                raise ValueError("selected recipe scope coverage differs")
+            for logical, scope in selected.items():
+                if not SHA.fullmatch(scope) or set(evidence[logical]) != {scope}:
+                    raise ValueError("selected recipe scope differs")
+                row = evidence[logical][scope]
+                key = manifest["task_artifacts"][logical]["setup_cache"]
+                if (row["cache_record"] != manifest["artifacts"][key] or row["prepared"] != proof[logical]
+                        or row["inventories"] != inventories[logical] or row["vcs"] != vcs[logical]
+                        or row["downloads"] != "audit/" + key + ".downloads.json"):
+                    raise ValueError("selected recipe bytes differ from the scoped evidence")
     caches = resolved.get("cache_provenance")
     if not isinstance(caches, dict) or len(caches) != coverage["tasks"]:
         raise ValueError("local setup-cache download coverage differs")

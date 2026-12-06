@@ -82,7 +82,9 @@ def test_task_boot_preserves_native_stderr():
                  'identity': {'pool_inputs_sha256': pool_inputs},
                  'digest': builder.digest, 'GUEST': builder.GUEST}
     exec(compile(ast.Module(body=[node], type_ignores=[]), '<task_boot>', 'exec'), namespace)
-    script, _ = namespace['task_boot']({'instance_id': 'sample'}, {}, mode='warm')
+    script, completion = namespace['task_boot']({'instance_id': 'sample'}, {}, pool_inputs, mode='warm')
+    assert completion['scope'] == pool_inputs
+    assert script.index("module['install_recipe_wheelhouse']()") < script.index("module['warm_task'](")
     python = script.split("<<'PY_GUEST'\n", 1)[1].rsplit('\nPY_GUEST', 1)[0]
     compile(python, '<guest>', 'exec')
     warm_calls = [call for call in ast.walk(ast.parse(python)) if isinstance(call, ast.Call)

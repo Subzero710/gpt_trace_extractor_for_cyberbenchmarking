@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import subprocess
@@ -110,18 +109,16 @@ def compatibility(old):
             'golden_dependency': {'apt_package_manifest_sha256': sha('golden')}}
 
 
-def test_repair_uses_semantic_contract_not_fetcher_revision():
+def test_artifact_donor_uses_semantic_contract():
     old, new = compatibility(True), compatibility(False)
-    assert broker._native_apt_repair_compatible(old, new)
-    assert not broker._native_apt_repair_compatible(new, new)
-    assert not broker._native_apt_repair_compatible(old, {**new, 'pool_schema': 5})
-    assert not broker._native_apt_repair_compatible(old, {**new, 'pins': {'different': True}})
-    assert not broker._native_apt_repair_compatible(old, {**new, 'golden_dependency': {}})
-    assert not broker._native_apt_repair_compatible(old, {**new, 'fetch_sources': {**new['fetch_sources'], 'config/preparation.toml': 'e' * 64}})
-    assert not broker._native_apt_repair_compatible(old, {**new, 'fetcher_sha256': 'f' * 64})
+    assert broker._metadata_artifact_compatible(old, new)
+    assert not broker._metadata_artifact_compatible(new, new)
+    assert not broker._metadata_artifact_compatible(old, {**new, 'pool_schema': 5})
+    assert not broker._metadata_artifact_compatible(old, {**new, 'pins': {'different': True}})
+    assert not broker._metadata_artifact_compatible(old, {**new, 'golden_dependency': {}})
     later = {**new, 'fetcher_sha256': 'f' * 64, 'fetch_sources': {**new['fetch_sources'], 'scripts/superbench_pool.py': 'f' * 64}}
-    assert broker._native_apt_repair_compatible(new, later)
-    assert broker._native_apt_repair_compatible(old, later)
+    assert broker._metadata_artifact_compatible(new, later)
+    assert broker._metadata_artifact_compatible(old, later)
 
 
 def put(folder, relative, data):
@@ -129,56 +126,6 @@ def put(folder, relative, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return {'path': relative, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
-
-
-def test_apt_repair_reuses_exact_nonapt_inodes_and_replaces_closure(tmp_path, monkeypatch):
-    if os.geteuid() != 0:
-        pytest.skip('root-owned sealed publication required')
-    donor, stage = tmp_path / 'ready', tmp_path / 'incoming'
-    donor.mkdir(); stage.mkdir()
-    payload = b'unchanged dependency'
-    sha = hashlib.sha256(payload).hexdigest()
-    path = 'objects/sha256/' + sha[:2] + '/' + sha
-    old_data = put(donor, path, payload)
-    old_data_path = donor / path
-    old_data_path.chmod(0o444)
-    old_apt = put(donor, 'metadata/apt-closure.json', b'old closure')
-    old_native = put(donor, 'metadata/native-pip-inspection.json', b'old report')
-    old_deb = put(donor, 'apt/archives/old.deb', b'old archive')
-    old_sha = old_deb['sha256']
-    old_cas = put(donor, 'objects/sha256/' + old_sha[:2] + '/' + old_sha, b'old archive')
-    old = {'schema': 2, 'complete': True, 'issues': [], 'operation_id': 'a'*64,
-           'objects': {sha: old_data, old_sha: old_cas},
-           'provenance': {'pip': {'x': [sha]}, 'apt': {'old': [old_sha]}},
-           'url_index': {'https://example.invalid/pip': sha, 'https://example.invalid/apt': old_sha},
-           'files': [old_data, old_apt, old_deb, old_cas, old_native],
-           'task_plan': {'task': {}}, 'environment_plan': {}, 'git_plan': {},
-           'conda_transactions': {}, 'conda_lock_sha256': 'b'*64}
-    candidate = pool.Pool(stage)
-    new_archive = stage / 'apt/archives/new.deb'
-    new_archive.parent.mkdir(parents=True)
-    new_archive.write_bytes(b'new archive')
-    new_sha = candidate.put(new_archive, 'apt', 'new')
-    put(stage, 'metadata/apt-closure.json', b'new closure')
-    put(stage, 'metadata/native-pip-inspection.json', b'new report')
-    progress = pool._PoolProgress(io.StringIO(), tty=False, progress_path=stage/'metadata/fetch-progress.json', operation_id='c'*64)
-    monkeypatch.setattr(pool, '_POOL_PROGRESS', progress)
-    pool._apt_repair_inventory(candidate, old, 'c'*64)
-    inventory = json.loads((stage/'inventory.json').read_bytes())
-    broker._link_apt_repair_files(stage, inventory, (donor, {}, old))
-    assert (stage/path).samefile(old_data_path)
-    assert (stage/'metadata/native-pip-inspection.json').read_bytes() == b'new report'
-    assert (donor/'metadata/native-pip-inspection.json').read_bytes() == b'old report'
-    assert set(inventory['objects']) == {sha, new_sha}
-    assert not (stage/'apt/archives/old.deb').exists()
-    assert inventory['task_plan'] == old['task_plan']
-    assert inventory['provenance']['pip'] == old['provenance']['pip']
-    assert (donor/'metadata/apt-closure.json').read_bytes() == b'old closure'
-    snapshot = json.loads((stage/'metadata/fetch-progress.json').read_bytes())
-    assert snapshot['volume']['complete'] is True
-    assert snapshot['volume']['identified_bytes'] == len(payload) + len(b'new archive')
-    for record in inventory['files']:
-        assert hashlib.sha256((stage/record['path']).read_bytes()).hexdigest() == record['sha256']
 
 
 @pytest.mark.parametrize('native', [False, True])

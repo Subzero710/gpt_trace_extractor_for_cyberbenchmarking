@@ -2543,24 +2543,9 @@ class TestVerifiedPoolResume(unittest.TestCase):
                 self.assertEqual(pool.mirror_commits(root,repo,{commit}),folder)
 
     def test_broker_selects_only_a_quiescent_matching_legacy_stage(self):
-        import ast
-        import re
-        import stat
-        import types
-        source=(ROOT/'apps/workstation-broker/src/workstation_broker/preparation.py').read_text()
-        tree=ast.parse(source)
-        names={'_salvage_identity','_retained_stage_score','retained_dependency_stage'}
-        methods=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in names]
-        self.assertEqual({x.name for x in methods},names)
-        class Scope:
-            members=staticmethod(lambda state: [])
-        namespace={'Path':Path,'SHA':re.compile(r'[0-9a-f]{64}\Z'),
-                   'TERMINAL':{'interrupted','canceled','failed','ready'},
-                   'JobScope':Scope,'hashlib':hashlib,'RuntimeError':RuntimeError,
-                   'ValueError':ValueError,'stat':stat}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=methods,type_ignores=[])),
-                     '<retained-stage>', 'exec'),namespace)
-        select=namespace['retained_dependency_stage']
+        from types import SimpleNamespace
+        from workstation_broker import preparation
+        select = preparation.retained_dependency_stage
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);poolroot=root/'pool';poolroot.mkdir()
             legacy=poolroot/'incoming';legacy.mkdir(mode=0o700)
@@ -2580,13 +2565,14 @@ class TestVerifiedPoolResume(unittest.TestCase):
                 root=jobs
                 def _read(self,op):return previous
                 def _containers(self,state):return []
-            account=types.SimpleNamespace(pw_uid=os.getuid())
-            self.assertEqual(select(Manager(),poolroot,active,account),legacy)
-            previous['phase']='running'
-            self.assertIsNone(select(Manager(),poolroot,active,account))
-            previous['phase']='interrupted'
-            active['compatibility']['pool_schema']=5
-            self.assertIsNone(select(Manager(),poolroot,active,account))
+            with patch.object(preparation.JobScope, 'members', return_value=[]):
+                account=SimpleNamespace(pw_uid=os.getuid())
+                self.assertEqual(select(Manager(),poolroot,active,account),legacy)
+                previous['phase']='running'
+                self.assertIsNone(select(Manager(),poolroot,active,account))
+                previous['phase']='interrupted'
+                active['compatibility']['pool_schema']=5
+                self.assertIsNone(select(Manager(),poolroot,active,account))
 
     def test_retained_symlink_is_rejected_without_modification(self):
         with tempfile.TemporaryDirectory() as tmp:

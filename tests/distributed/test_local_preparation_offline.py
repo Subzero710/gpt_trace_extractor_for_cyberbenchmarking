@@ -91,8 +91,9 @@ class PersistentBuilderPolicyTests(unittest.TestCase):
 
     def test_final_manifest_propagates_template_abi(self):
         tree = ast.parse((ROOT / "scripts/build_local_templates.py").read_bytes())
+        build = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "build")
         candidates = []
-        for node in ast.walk(tree):
+        for node in ast.walk(build):
             if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Dict):
                 continue
             if not any(isinstance(target, ast.Name) and target.id == "manifest" for target in node.targets):
@@ -621,10 +622,10 @@ finally:
         name = 'scripts/native_guest_broker.py'
         previous['fetch_sources'][name] = hashlib.sha256(b'earlier broker implementation').hexdigest()
         self.assertTrue(jobs._metadata_artifact_compatible(previous, current))
-        def donor(manager, root, state, *, compatible=jobs._native_apt_repair_compatible):
+        def donor(manager, root, state):
             self.assertIs(manager, self.manager)
             self.assertEqual(root, ready.parent)
-            return (ready, {}, {}) if compatible(previous, state['compatibility']) else None
+            return (ready, {}, {}) if jobs._metadata_artifact_compatible(previous, state['compatibility']) else None
         original_lock = self.manager._lock_file
         def lock(name):
             if name == 'build-slot.lock':
