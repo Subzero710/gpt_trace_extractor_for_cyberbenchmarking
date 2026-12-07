@@ -2131,48 +2131,50 @@ def commit_common_inputs(checkpoint):
     _durable_json(ROOT / names[checkpoint["kind"]], checkpoint)
 
 
-def _native_profile(prefix, *, loader_needed=False, pkgconfig_needed=False, interpreter=None, environment=None):
+def _native_profile(prefix, *, loader_needed=False, pkgconfig_needed=False, compiler_needed=True,
+                    interpreter=None, environment=None):
     """Read the real activated interpreter's build configuration in the guest."""
     code = r'''import json, os, sys, sysconfig, shlex, subprocess, shutil, re
 from pathlib import Path
-cc = shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "")
-if not cc or not shutil.which(cc[0]):
-    raise RuntimeError("configured target compiler is unavailable: " + repr(cc))
-flags = shlex.split(sysconfig.get_config_var("CFLAGS") or "")
-flags += shlex.split(os.environ.get("CFLAGS", "")) + shlex.split(os.environ.get("CPPFLAGS", ""))
-paths = list(dict.fromkeys(sysconfig.get_path(k) for k in ("include", "platinclude")))
-if not paths or not all(isinstance(p, str) and Path(p).is_dir() for p in paths):
-    raise RuntimeError("invalid target interpreter include paths")
-args = cc + flags + [arg for p in paths for arg in ("-I", p)]
 env = dict(os.environ, LC_ALL="C")
-search = subprocess.run(args + ["-E", "-v", "-x", "c", "-"], input="", text=True, env=env, capture_output=True, check=True)
-roots = []
-active = False
-for line in search.stderr.splitlines():
-    if line == "#include <...> search starts here:":
-        active = True
-    elif line == "End of search list.":
-        active = False
-    elif active and line.startswith(" "):
-        path = line.strip().split(" (framework directory)", 1)[0]
-        if not Path(path).is_absolute():
-            raise RuntimeError("nonabsolute target include directory")
-        roots.append(path)
-if not roots:
-    raise RuntimeError("target compiler did not report its include search list")
-libs = subprocess.check_output(cc + flags + ["-print-search-dirs"], text=True, env=env)
-libraries = [line.split("=", 1)[1].split(os.pathsep) for line in libs.splitlines() if line.startswith("libraries: =")]
-if len(libraries) != 1:
-    raise RuntimeError("target compiler did not report its library search list")
-probe = subprocess.run(args + ["-M", "-MG", "-MT", "native_probe", "-x", "c", "-"],
-    input="#include <Python.h>\n", capture_output=True, text=True, env=env, check=True)
-raw = probe.stdout.replace("\\\n", " ")
-if not raw.startswith("native_probe:"):
-    raise RuntimeError("invalid target compiler dependency output")
-missing = []
-for token in shlex.split(raw.split(":", 1)[1]):
-    if not Path(token).is_absolute() and not Path(token).is_file():
-        missing.append(token)
+roots, library_paths, missing = [], [], []
+if sys.argv[3] == "compiler":
+    cc = shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "")
+    if not cc or not shutil.which(cc[0]):
+        raise RuntimeError("configured target compiler is unavailable: " + repr(cc))
+    flags = shlex.split(sysconfig.get_config_var("CFLAGS") or "")
+    flags += shlex.split(os.environ.get("CFLAGS", "")) + shlex.split(os.environ.get("CPPFLAGS", ""))
+    paths = list(dict.fromkeys(sysconfig.get_path(k) for k in ("include", "platinclude")))
+    if not paths or not all(isinstance(p, str) and Path(p).is_dir() for p in paths):
+        raise RuntimeError("invalid target interpreter include paths")
+    args = cc + flags + [arg for p in paths for arg in ("-I", p)]
+    search = subprocess.run(args + ["-E", "-v", "-x", "c", "-"], input="", text=True, env=env, capture_output=True, check=True)
+    active = False
+    for line in search.stderr.splitlines():
+        if line == "#include <...> search starts here:":
+            active = True
+        elif line == "End of search list.":
+            active = False
+        elif active and line.startswith(" "):
+            path = line.strip().split(" (framework directory)", 1)[0]
+            if not Path(path).is_absolute():
+                raise RuntimeError("nonabsolute target include directory")
+            roots.append(path)
+    if not roots:
+        raise RuntimeError("target compiler did not report its include search list")
+    libs = subprocess.check_output(cc + flags + ["-print-search-dirs"], text=True, env=env)
+    libraries = [line.split("=", 1)[1].split(os.pathsep) for line in libs.splitlines() if line.startswith("libraries: =")]
+    if len(libraries) != 1:
+        raise RuntimeError("target compiler did not report its library search list")
+    library_paths = libraries[0]
+    probe = subprocess.run(args + ["-M", "-MG", "-MT", "native_probe", "-x", "c", "-"],
+        input="#include <Python.h>\n", capture_output=True, text=True, env=env, check=True)
+    raw = probe.stdout.replace("\\\n", " ")
+    if not raw.startswith("native_probe:"):
+        raise RuntimeError("invalid target compiler dependency output")
+    for token in shlex.split(raw.split(":", 1)[1]):
+        if not Path(token).is_absolute() and not Path(token).is_file():
+            missing.append(token)
 loader_paths = []
 if sys.argv[1] == "loader":
     program = subprocess.check_output(["readelf", "-lW", sys.executable], text=True, env=env)
@@ -2206,8 +2208,9 @@ if sys.argv[2] == "pkgconfig":
         (os.environ.get("PKG_CONFIG_PATH", "") + os.pathsep + defaults).split(os.pathsep) if path))
     if not pkgconfig_paths or any(not Path(path).is_absolute() for path in pkgconfig_paths):
         raise RuntimeError("target pkg-config has no absolute search path population")
-print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": libraries[0],
-    "loader": loader_paths, "pkgconfig": pkgconfig_paths, "missing": sorted(set(missing))}))
+print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": library_paths,
+    "loader": loader_paths, "pkgconfig": pkgconfig_paths,
+    "tools": os.environ["PATH"].split(os.pathsep), "missing": sorted(set(missing))}))
 '''
     if interpreter is None:
         command = (str(CONDA), 'run', '--prefix', str(prefix), '--no-capture-output', str(Path(prefix) / 'bin/python'))
@@ -2217,8 +2220,9 @@ print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": li
         if environment is None:
             raise RuntimeError('native profile needs the active metadata environment')
     output = run(*command, '-I', '-c', code,
-                 'loader' if loader_needed else 'compiler',
-                 'pkgconfig' if pkgconfig_needed else 'none', env=environment).decode()
+                 'loader' if loader_needed else 'none',
+                 'pkgconfig' if pkgconfig_needed else 'none',
+                 'compiler' if compiler_needed else 'none', env=environment).decode()
     marker = 'GPTTRACE_NATIVE_PROFILE '
     rows = [line[len(marker):] for line in output.splitlines() if line.startswith(marker)]
     if len(rows) != 1:
@@ -2269,17 +2273,26 @@ def _native_diagnostics(text):
             r"^\s*No package '([A-Za-z0-9_.+-]+)' found\s*$",
             r"^\s*Package '([A-Za-z0-9_.+-]+)', required by '[^'\n]+', not found\s*$"):
         observed.update(('pkgconfig', name) for name in re.findall(expression, text, re.M))
+    # Shell lookup errors are executable identities, not APT package names.
+    for expression in (
+            r"^[ \t]*(?:(?:/usr)?/bin/)?(?:sh|dash): [0-9]+: ([A-Za-z0-9_][A-Za-z0-9_.+-]*): not found[ \t]*$",
+            r"^[ \t]*(?:(?:/usr)?/bin/)?bash: (?:line [0-9]+: )?([A-Za-z0-9_][A-Za-z0-9_.+-]*): command not found[ \t]*$"):
+        observed.update(('tool', name) for name in re.findall(expression, text, re.M))
     return observed
 
 
-def _native_requests(prefix, observations, *, profile=None, scope=None):
+def _native_requests(prefix, observations, *, profile=None, scope=None, interpreter=None, environment=None):
     if not observations:
         return {}
     if profile is None:
         profile = _native_profile(prefix, loader_needed=any(kind == 'soname' for kind, _ in observations),
-                                  pkgconfig_needed=any(kind == 'pkgconfig' for kind, _ in observations))
+                                  pkgconfig_needed=any(kind == 'pkgconfig' for kind, _ in observations),
+                                  compiler_needed=any(kind in {'header', 'library'} for kind, _ in observations),
+                                  interpreter=interpreter, environment=environment)
     result = {}
     for kind, name in sorted(observations):
+        if kind == 'tool' and shutil.which(name, path=os.pathsep.join(profile['tools'])) is not None:
+            continue
         if kind == 'pkgconfig' and any((Path(root) / (name + '.pc')).is_file()
                                        for root in profile['pkgconfig']):
             # A present module can fail because one of its own Requires is

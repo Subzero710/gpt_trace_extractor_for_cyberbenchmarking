@@ -88,6 +88,57 @@ def test_pkgconfig_diagnostic_uses_signed_file_provider(diagnostic, tmp_path, mo
                                         profile={'pkgconfig': roots})
     assert len(requests) == 1 and next(iter(requests)).startswith('pkgconfig:missing-peer@')
 
+@pytest.mark.parametrize('diagnostic', [
+    '  /bin/sh: 1: fixture-tool: not found',
+    '/usr/bin/dash: 3: fixture-tool: not found',
+    'sh: 1: fixture-tool: not found',
+    '  /bin/bash: line 1: fixture-tool: command not found',
+    'bash: fixture-tool: command not found',
+])
+def test_shell_tool_diagnostic_uses_signed_file_provider(diagnostic, tmp_path, monkeypatch):
+    import os
+    import sys
+    runtime = load(ADAPTER/'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', ADAPTER)
+    observed = runtime._native_diagnostics(diagnostic)
+    assert observed == {('tool', 'fixture-tool')}
+    for unrelated in ('fixture-tool: not found', '/bin/sh: 1: ./fixture-tool: not found',
+                      '/bin/sh: 1: fixture-tool: Permission denied',
+                      'print("/bin/sh: 1: fixture-tool: not found")',
+                      'Package fixture-tool was not found'):
+        assert not runtime._native_diagnostics(unrelated)
+    # The target interpreter supplies its actual PATH; an unavailable compiler
+    # cannot prevent resolving an executable lookup unrelated to compilation.
+    target_path = os.pathsep.join([str(tmp_path), '/usr/bin', '/bin'])
+    env = {**os.environ, 'PATH': target_path, 'CC': str(tmp_path/'missing-compiler')}
+    requests = runtime._native_requests(Path(sys.prefix), observed,
+        interpreter=sys.executable, environment=env)
+    key, = requests
+    assert key.startswith('tool:fixture-tool@')
+    assert requests[key] == ['bin/fixture-tool', 'usr/bin/fixture-tool']
+    assert guest.native_requirement_paths(requests) == requests
+    matches = native.contents_matches(
+        ['usr/bin/fixture-tool utils/different-provider-name',
+         'usr/share/doc/fixture-tool docs/wrong'], {key: set(requests[key])})
+    assert native.unique_providers(matches, set())[key] == {
+        'package': 'different-provider-name', 'paths': ['usr/bin/fixture-tool']}
+    # Present executables are not re-requested, including those in the prefix.
+    tool = tmp_path/'fixture-tool'
+    tool.write_text('#!/bin/sh\nexit 0\n')
+    tool.chmod(0o755)
+    assert runtime._native_requests(Path(sys.prefix), observed,
+        interpreter=sys.executable, environment=env) == {}
+
+
+def test_lxml_shell_diagnostics_are_executable_lookups():
+    runtime = load(ADAPTER/'guest_runtime.py')
+    assert runtime._native_diagnostics(
+        'Error: Please make sure the libxml2 and libxslt development packages are installed.\n'
+        '  /bin/sh: 1: pkg-config: not found\n\n'
+        '  /bin/sh: 1: xslt-config: not found\n') == {
+            ('tool', 'pkg-config'), ('tool', 'xslt-config')}
+
+
 def test_pinned_base_and_environment_roots():
     pins = json.loads((ADAPTER / 'pins.json').read_bytes())
     contract = json.loads((ADAPTER / 'contract.json').read_bytes())
@@ -699,6 +750,30 @@ def get_requires_for_build_wheel(config_settings=None):
     paths = error.value.requirements[key]
     assert key.startswith('pkgconfig:' + module + '@')
     assert all(path.endswith('/' + module + '.pc') for path in paths)
+    assert guest.native_requirement_paths(error.value.requirements) == error.value.requirements
+    assert not active
+
+    # The same failed shell lookup seen in real metadata backends. Neither
+    # the shell's stderr nor a compiler is required by the backend itself.
+    tool = 'fixture-tool-' + hashlib.sha256(str(tmp_path).encode()).hexdigest()
+    tool_backend = (
+        'import subprocess, sys\n'
+        'def get_requires_for_build_wheel(config_settings=None):\n'
+        '    result = subprocess.run(' + repr(tool) + ', shell=True,\n'
+        '                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n'
+        '    if result.returncode:\n'
+        '        print("Native tool unavailable")\n'
+        '        sys.exit(1)\n'
+        '    return []\n')
+    (source/'fixture_backend.py').write_text(tool_backend)
+    tool_runtime = {**runtime, 'env': {**runtime['env'], 'CC': str(tmp_path/'missing-compiler')}}
+    with pytest.raises(transport.NativeGuestRequired) as error:
+        client.run([str(python), '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-deps',
+                    '--report', report, source], tool_runtime, interpreter=python,
+                   metadata_build=True, capture_build_requirements=True)
+    key, = error.value.requirements
+    assert key.startswith('tool:' + tool + '@')
+    assert error.value.requirements[key] == ['bin/' + tool, 'usr/bin/' + tool]
     assert guest.native_requirement_paths(error.value.requirements) == error.value.requirements
     assert not active
 

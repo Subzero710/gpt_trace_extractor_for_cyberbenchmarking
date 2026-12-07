@@ -375,15 +375,12 @@ def execute(job):
             observations = getattr(exc, 'native_observations', None)
             if observations:
                 try:
-                    with pool._registered_operation('target native compiler diagnostic'):
+                    with pool._registered_operation('target native lookup diagnostic'):
                         prefix = Path(request['interpreter']).parent.parent
-                        profile = runtime_module._native_profile(prefix,
-                            loader_needed=any(kind == 'soname' for kind, _ in observations),
-                            pkgconfig_needed=any(kind == 'pkgconfig' for kind, _ in observations),
-                            interpreter=request['interpreter'], environment=runtime['env'])
                         os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
                         scope = os_tools.native_scope('metadata', str(request['interpreter']))
-                        result['requirements'] = runtime_module._native_requests(prefix, observations, profile=profile, scope=scope)
+                        result['requirements'] = runtime_module._native_requests(prefix, observations, scope=scope,
+                            interpreter=request['interpreter'], environment=runtime['env'])
                 except BaseException as diagnostic:
                     result['error'] += '; native diagnostics: ' + str(diagnostic)
     finally:
