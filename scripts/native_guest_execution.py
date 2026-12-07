@@ -124,6 +124,12 @@ class NativeGuestRequired(BaseException):
         self.requirements = requirements
 
 
+class NativeSourceCompilationRejected(RuntimeError):
+    def __init__(self, diagnostic, detail):
+        super().__init__(detail)
+        self.diagnostic = diagnostic
+
+
 class NativeGuestClient:
     def __init__(self, socket_path, source, uid, gid, local, *, limit, cadence, operation):
         self.agent = GuestAgent(socket_path, limit, min(cadence, 0.1))
@@ -223,7 +229,13 @@ class NativeGuestClient:
                                 return (job / 'stdout').read_bytes()
                             if result.get('requirements'):
                                 raise NativeGuestRequired(result['requirements'])
-                            raise RuntimeError('target metadata command failed: ' + result['error'])
+                            detail = 'target metadata command failed: ' + result['error']
+                            if 'compiler_rejection' in result:
+                                diagnostic = result['compiler_rejection']
+                                if not isinstance(diagnostic, str) or not diagnostic:
+                                    raise RuntimeError('invalid target compilation rejection evidence')
+                                raise NativeSourceCompilationRejected(diagnostic, detail)
+                            raise RuntimeError(detail)
                         if not active and time.monotonic() - last >= self.limit:
                             raise TimeoutError('target metadata orchestration stalled outside an elementary operation')
                     time.sleep(self.cadence)
@@ -371,6 +383,8 @@ def execute(job):
             result['git_clone_evidence'] = runtime['_native_git_clone_evidence']
     except BaseException as exc:
         result['error'] = type(exc).__name__ + ': ' + str(exc)
+        if isinstance(exc, pool._native_guest_module().NativeSourceCompilationRejected):
+            result['compiler_rejection'] = exc.diagnostic
         if request['metadata_build'] and request['interpreter'] is not None:
             observations = getattr(exc, 'native_observations', None)
             if observations:

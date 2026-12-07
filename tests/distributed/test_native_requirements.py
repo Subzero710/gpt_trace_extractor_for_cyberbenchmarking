@@ -794,6 +794,44 @@ def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
     assert not active
 
 
+    # A real source-level C error is a negative compilation witness, not a
+    # request for more system packages and not a broken guest protocol.
+    (source/'fixture_backend.py').write_text('''import subprocess
+from pathlib import Path
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+    target = Path(metadata_directory) / "fixture_project-1.dist-info"
+    target.mkdir()
+    (target/"METADATA").write_text("Metadata-Version: 2.1\\nName: fixture-project\\nVersion: 1\\n")
+    (target/"WHEEL").write_text("Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+    return target.name
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    Path("fixture.c").write_text("struct fixture { int present; }; int f(struct fixture *p) { return p->absent; }\\n")
+    subprocess.run(["gcc", "-c", "fixture.c", "-o", "fixture.o"], check=True)
+''')
+    build = [str(python), '-m', 'pip', 'wheel', '--no-deps', '--wheel-dir', exchange/'wheels', source]
+    build_runtime = {**runtime, '_native_source_context': {'kind': 'pypi-build-sdist', 'name': 'fixture-project'}}
+    with pytest.raises(transport.NativeSourceCompilationRejected) as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert 'fixture.c:' in error.value.diagnostic
+    assert 'has no member named' in error.value.diagnostic
+    assert not active
+    backend_file = source/'fixture_backend.py'
+    backend_file.write_text(backend_file.read_text().split('def build_wheel(')[0].replace(
+        'def get_requires_for_build_wheel(config_settings=None):\n    return []',
+        'def get_requires_for_build_wheel(config_settings=None):\n'
+        '    subprocess.run(["gcc", "-c", "fixture.c", "-o", "fixture.o"], check=False)\n'
+        '    return []') + 'def build_wheel(*args, **kwargs):\n    raise RuntimeError("fixture infrastructure error")\n')
+    with pytest.raises(RuntimeError, match='fixture infrastructure error') as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert not isinstance(error.value, transport.NativeSourceCompilationRejected)
+    assert not active
+
+
 def test_sealed_cas_guest_links_only_admitted_immutable_inodes(tmp_path):
     import os
     import socket

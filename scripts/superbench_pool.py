@@ -7145,14 +7145,33 @@ def _prove_pip_source_compilation(pool, target, record):
     checkpoint = Path('metadata/source-compilations') / (key + '.json')
     previous = _native_checkpoint(pool, checkpoint)
     if previous is not None:
-        if previous['inputs'] != identity or not SHA.fullmatch(previous['wheel_sha256']):
+        valid = (previous['inputs'] == identity and (
+            (set(previous) == {'inputs', 'wheel_sha256'} and SHA.fullmatch(previous['wheel_sha256']))
+            or (set(previous) == {'inputs', 'compiler_rejection'}
+                and isinstance(previous['compiler_rejection'], str)
+                and _source_member_error(previous['compiler_rejection']))))
+        if not valid:
             raise RuntimeError('verified source compilation identity differs')
         if not (pool.stage / checkpoint).is_file():
             write_new(pool.stage / checkpoint, _planned_json(previous))
-        return
-    _, sha = _native_source_wheel(pool, target, _native_pool_runtime(pool), record)
+        return previous.get('compiler_rejection')
+    try:
+        _, sha = _native_source_wheel(pool, target, _native_pool_runtime(pool), record)
+    except _native_guest_module().NativeSourceCompilationRejected as exc:
+        if not _source_member_error(exc.diagnostic):
+            raise RuntimeError('invalid source compilation rejection evidence') from exc
+        if operation is not None:
+            write_new(pool.stage / checkpoint, _planned_json({'inputs': identity, 'compiler_rejection': exc.diagnostic}))
+        return exc.diagnostic
     if operation is not None:
         write_new(pool.stage / checkpoint, _planned_json({'inputs': identity, 'wheel_sha256': sha}))
+    return None
+
+
+def _source_member_error(line):
+    # GCC/Clang source-level member lookup diagnostics, not missing files or
+    # tools. Keep this deliberately narrower than arbitrary backend failures.
+    return re.fullmatch(r"\s*[^\n]+:\d+:\d+: error: (?:[^\n]+ has no member named [^\n]+|no member named [^\n]+ in [^\n]+)\s*", line) is not None
 
 
 def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=False):
@@ -7179,6 +7198,12 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
     resolver = runtime.get('_native_build_resolver')
     observations = set()
     diagnostics = runtime.get('_native_diagnostics')
+    source_context = runtime.get('_native_source_context')
+    source_build = (metadata_build and command[1:4] == ['-m', 'pip', 'wheel']
+                    and isinstance(source_context, dict) and source_context.get('kind') == 'pypi-build-sdist')
+    compiler_rejection = None
+    building_wheel = False
+    wheel_failed = False
     try:
         environment = {**environment, 'PIP_DEFAULT_TIMEOUT': str(limit)}
         launch = command
@@ -7202,12 +7227,23 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
         pipe_open = True
 
         def consume(line):
-            nonlocal last_output
+            nonlocal last_output, compiler_rejection, building_wheel, wheel_failed
             if line.strip():
                 last_output = time.monotonic()
             if not meter.observe(identity, line):
+                text = line.decode(errors='replace').strip()
                 if diagnostics is not None:
                     observations.update(diagnostics(line.decode(errors='replace')))
+                if source_build:
+                    if re.fullmatch(r'Building wheel for .+: started', text):
+                        building_wheel = True
+                        compiler_rejection = None
+                    elif building_wheel and _source_member_error(text) and compiler_rejection is None:
+                        compiler_rejection = text
+                    elif building_wheel and (finished := re.fullmatch(
+                            r"Building wheel for .+ finished with status '(done|error)'", text)):
+                        building_wheel = False
+                        wheel_failed = finished[1] == 'error'
                 tail.extend(line)
                 if len(tail) > 65536:
                     del tail[:-65536]
@@ -7374,9 +7410,13 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                for row in _native_process_tree_snapshot(process.pid)):
             raise RuntimeError('Pip exited while its process group still has live descendants')
         if process.returncode:
-            error = RuntimeError('native Pip invocation failed (exit '
-                                 + str(process.returncode) + '): '
-                                 + tail[-5000:].decode(errors='replace'))
+            detail = ('native Pip invocation failed (exit ' + str(process.returncode) + '): '
+                      + (json.dumps(source_context, sort_keys=True) + '\n' if source_build else '')
+                      + (compiler_rejection + '\n' if compiler_rejection else '')
+                      + tail[-5000:].decode(errors='replace'))
+            if process.returncode == 1 and wheel_failed and compiler_rejection and not observations:
+                raise _native_guest_module().NativeSourceCompilationRejected(compiler_rejection, detail)
+            error = RuntimeError(detail)
             error.native_observations = observations
             raise error
         return bytes(tail)
@@ -9673,14 +9713,17 @@ def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferen
         return _global_pip_finish_sources(pool, key, group, selection, _native_solver_cache(pool))
     if phase == 'compile':
         observations = {}
+        rejected = {}
         for record in selection['packages']:
             try:
-                _prove_pip_source_compilation(pool, target, record)
+                diagnostic = _prove_pip_source_compilation(pool, target, record)
+                if diagnostic is not None:
+                    rejected[record['sha256']] = diagnostic
             except _native_guest_module().NativeGuestRequired as demand:
                 _persist_native_observation(pool, 'pip:compile:' + key + ':' + record['sha256'], demand, observations)
         if observations:
             raise _native_guest_module().NativeGuestRequired(observations)
-        return selection
+        return rejected
     path = _pip_plan_path(pool.stage, key)
     if preferences_override is None and path.exists():
         if path.is_symlink() or not path.is_file():
@@ -10164,6 +10207,7 @@ def _write_pip_exploration(pool, roots, groups, candidates, baseline, *, deferre
 
 
 def _compile_alternate_pip_sources(groups, baseline, candidates, batch):
+    baseline_choices = {key: candidates[key][0] for key in baseline}
     witnessed = {(_target_fingerprint(groups[key]['target']), row['sha256'])
                  for key, choice in baseline.items() for row in choice.get('packages', ())
                  if row['kind'] == 'sdist'}
@@ -10177,9 +10221,50 @@ def _compile_alternate_pip_sources(groups, baseline, candidates, batch):
                 if identity not in witnessed:
                     witnessed.add(identity)
                     pending.setdefault(key, {'packages': []})['packages'].append(record)
-    if pending:
-        batch(pending, phase='compile', stage='Pip alternative source compilation',
-              before=0, total=len(pending), details='locked target wheel builds', choices=pending)
+    if not pending:
+        return
+    results = batch(pending, phase='compile', stage='Pip alternative source compilation',
+                    before=0, total=len(pending), details='locked target wheel builds', choices=pending)
+    rejected = {}
+    for key, failures in sorted(results.items()):
+        records = {record['sha256']: record for record in pending[key]['packages']}
+        for sha, diagnostic in sorted(failures.items()):
+            record = records[sha]
+            rejected[_target_fingerprint(groups[key]['target']), sha] = diagnostic
+            print('[pool] incompatible Pip source excluded: ' + json.dumps({
+                'closure': key, 'name': record['name'], 'version': record['version'],
+                'sha256': sha, 'target': groups[key]['target'], 'diagnostic': diagnostic},
+                sort_keys=True), file=sys.stderr, flush=True)
+    if not rejected:
+        return
+    # Reject every option containing the same failed source for that target,
+    # including options in closures other than the owner of the single build.
+    for key, alternatives in candidates.items():
+        fingerprint = _target_fingerprint(groups[key]['target'])
+        candidates[key] = [choice for choice in alternatives if not any(
+            (fingerprint, record['sha256']) in rejected for record in choice.get('packages', ())
+            if record['kind'] == 'sdist')]
+    # An alternative-only PEP 517 closure can lose its final option. Remove
+    # all parent options that require it, transitively, before sealing.
+    while True:
+        unavailable = {key for key, choices in candidates.items() if not choices}
+        if not unavailable:
+            break
+        if unavailable & baseline.keys():
+            raise RuntimeError('baseline Pip closure has no compatible source assignment')
+        for key in unavailable:
+            del candidates[key]
+            del groups[key]
+        for key, alternatives in candidates.items():
+            candidates[key] = [choice for choice in alternatives
+                               if not unavailable.intersection(choice['build_groups'])]
+    for key, choice in baseline_choices.items():
+        if not candidates[key] or candidates[key][0] != choice:
+            raise RuntimeError('source exclusion changed a baseline Pip closure')
+    reachable = _pip_scope_reach(candidates, baseline)
+    for key in candidates.keys() - reachable:
+        del candidates[key]
+        del groups[key]
 
 
 def _reachable_pip_choices(candidates, roots, indexes):

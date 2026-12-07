@@ -510,3 +510,72 @@ def test_fixed_pip_objects_are_derived_from_the_projected_provenance():
                                 'conda': {'locked': ['system']}}}
     catalog = {'groups': {'changing': {}, 'frozen': {}}}
     assert pool.pip_fixed_objects(inventory, catalog, {'frozen'}) == {'keep', 'shared', 'system'}
+
+
+@pytest.mark.parametrize('fatal', [None, RuntimeError('CAS digest mismatch'), TimeoutError('compiler timeout')])
+def test_alternative_source_rejection_prunes_all_consumers_and_orphan_build_groups(fatal):
+    env = target()
+    # The same immutable source can be valid on a different locked target.
+    other = {**env.as_dict(), 'source': 'another verified target'}
+    assert pool._target_fingerprint(other) != pool._target_fingerprint(env)
+    source = {**record('extension', '1'), 'kind': 'sdist', 'filename': 'extension-1.tar.gz'}
+    wheel = record('extension', '2')
+    baseline_choice = {'status': 'planned', 'packages': [wheel]}
+    baseline = dict.fromkeys(('first', 'second', 'other', 'parent'), baseline_choice)
+    groups = {key: {'target': env.as_dict()} for key in (*baseline, 'child', 'orphan')}
+    groups['other'] = {'target': other}
+    def choice(rows, children=()):
+        return {'status': 'planned', 'packages': rows, 'build_groups': list(children)}
+    candidates = {key: [choice([wheel])] for key in baseline}
+    candidates['first'].append(choice([source], ['orphan']))
+    candidates['second'].append(choice([source]))
+    candidates['other'].append(choice([source]))
+    candidates['parent'].append(choice([record('extension', '3')], ['child']))
+    candidates['child'] = [choice([source])]
+    candidates['orphan'] = [choice([record('backend', '1')])]
+    diagnostic = "src/fixture.c:1:2: error: 'struct fixture' has no member named 'missing'"
+    def batch(inputs, **kwargs):
+        if fatal is not None:
+            raise fatal
+        assert kwargs['phase'] == 'compile'
+        # Single flight for the same source and target; a different target is
+        # exercised independently.
+        assert set(inputs) == {'child', 'other'}
+        return {'child': {source['sha256']: diagnostic}, 'other': {}}
+    if fatal is not None:
+        with pytest.raises(type(fatal), match=str(fatal)):
+            pool._compile_alternate_pip_sources(groups, baseline, candidates, batch)
+        assert set(candidates) == set(groups)
+        assert len(candidates['first']) == 2
+        return
+    pool._compile_alternate_pip_sources(groups, baseline, candidates, batch)
+    assert set(candidates) == set(groups) == set(baseline)
+    assert all(candidates[key] == [choice([wheel])] for key in ('first', 'second', 'parent'))
+    assert candidates['other'] == [choice([wheel]), choice([source])]
+
+
+def test_source_compilation_rejection_is_bound_to_exact_inputs(candidate, monkeypatch):
+    env = target()
+    candidate.operation_id = 'a' * 64
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'fixture': 'sealed'})
+    monkeypatch.setattr(pool, '_native_pool_runtime', lambda _: {})
+    row = {**record('extension', '1'), 'kind': 'sdist'}
+    diagnostic = "src/fixture.c:1:2: error: 'struct fixture' has no member named 'missing'"
+    rejected = pool._native_guest_module().NativeSourceCompilationRejected
+    def reject(*args):
+        raise rejected(diagnostic, 'fixture build failed')
+    monkeypatch.setattr(pool, '_native_source_wheel', reject)
+    assert pool._prove_pip_source_compilation(candidate, env, row) == diagnostic
+    def forbid(*args):
+        pytest.fail('repeated a completed source compilation proof')
+    monkeypatch.setattr(pool, '_native_source_wheel', forbid)
+    assert pool._prove_pip_source_compilation(candidate, env, row) == diagnostic
+    def fail(*args):
+        raise TimeoutError('fixture compiler timed out')
+    monkeypatch.setattr(pool, '_native_source_wheel', fail)
+    with pytest.raises(TimeoutError, match='timed out'):
+        pool._prove_pip_source_compilation(candidate, env, {**row, 'version': '2'})
+    assert len(list((candidate.stage/'metadata/source-compilations').glob('*.json'))) == 1
+    monkeypatch.setattr(pool, '_native_source_wheel', lambda *args: (None, 'b'*64))
+    assert pool._prove_pip_source_compilation(candidate, env, {**row, 'version': '2'}) is None
+    assert len(list((candidate.stage/'metadata/source-compilations').glob('*.json'))) == 2
