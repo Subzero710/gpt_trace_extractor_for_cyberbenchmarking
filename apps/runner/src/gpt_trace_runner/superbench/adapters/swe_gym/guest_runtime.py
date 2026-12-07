@@ -2131,7 +2131,7 @@ def commit_common_inputs(checkpoint):
     _durable_json(ROOT / names[checkpoint["kind"]], checkpoint)
 
 
-def _native_profile(prefix, *, loader_needed=False, interpreter=None, environment=None):
+def _native_profile(prefix, *, loader_needed=False, pkgconfig_needed=False, interpreter=None, environment=None):
     """Read the real activated interpreter's build configuration in the guest."""
     code = r'''import json, os, sys, sysconfig, shlex, subprocess, shutil, re
 from pathlib import Path
@@ -2189,8 +2189,25 @@ if sys.argv[1] == "loader":
     if not loader_paths:
         raise RuntimeError("target loader did not report system library directories")
     loader_paths += [path for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if Path(path).is_absolute()]
+pkgconfig_paths = []
+if sys.argv[2] == "pkgconfig":
+    pkgconfig = shlex.split(os.environ.get("PKG_CONFIG") or "pkg-config")
+    if not pkgconfig or not shutil.which(pkgconfig[0]):
+        raise RuntimeError("target pkg-config is unavailable")
+    if os.environ.get("PKG_CONFIG_SYSROOT_DIR") not in (None, "", "/"):
+        raise RuntimeError("target pkg-config uses a non-system sysroot")
+    defaults = os.environ.get("PKG_CONFIG_LIBDIR")
+    if defaults is None:
+        defaults = subprocess.check_output(pkgconfig + ["--variable=pc_path", "pkg-config"],
+                                           text=True, env=env).strip()
+        if not defaults:
+            raise RuntimeError("target pkg-config did not expose its default search paths")
+    pkgconfig_paths = list(dict.fromkeys(path for path in
+        (os.environ.get("PKG_CONFIG_PATH", "") + os.pathsep + defaults).split(os.pathsep) if path))
+    if not pkgconfig_paths or any(not Path(path).is_absolute() for path in pkgconfig_paths):
+        raise RuntimeError("target pkg-config has no absolute search path population")
 print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": libraries[0],
-    "loader": loader_paths, "missing": sorted(set(missing))}))
+    "loader": loader_paths, "pkgconfig": pkgconfig_paths, "missing": sorted(set(missing))}))
 '''
     if interpreter is None:
         command = (str(CONDA), 'run', '--prefix', str(prefix), '--no-capture-output', str(Path(prefix) / 'bin/python'))
@@ -2200,7 +2217,8 @@ print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": li
         if environment is None:
             raise RuntimeError('native profile needs the active metadata environment')
     output = run(*command, '-I', '-c', code,
-                 'loader' if loader_needed else 'compiler', env=environment).decode()
+                 'loader' if loader_needed else 'compiler',
+                 'pkgconfig' if pkgconfig_needed else 'none', env=environment).decode()
     marker = 'GPTTRACE_NATIVE_PROFILE '
     rows = [line[len(marker):] for line in output.splitlines() if line.startswith(marker)]
     if len(rows) != 1:
@@ -2213,6 +2231,8 @@ def _native_paths(kind, name, profile):
         roots, leaves = profile['tools'], [name]
     elif kind == 'header':
         roots, leaves = profile['headers'], [name]
+    elif kind == 'pkgconfig':
+        roots, leaves = profile['pkgconfig'], [name + '.pc']
     else:
         roots = profile['loader'] if kind == 'soname' else profile['libraries']
         leaves = [name] if kind == 'soname' else ['lib' + name + '.so', 'lib' + name + '.a']
@@ -2224,6 +2244,8 @@ def _native_paths(kind, name, profile):
         for leaf in leaves:
             path = os.path.normpath(absolute + '/' + leaf).lstrip('/')
             prefixes = ('usr/bin/', 'bin/', 'usr/sbin/', 'sbin/') if kind == 'tool' else ('usr/include/', 'usr/lib/', 'lib/', 'lib64/', 'usr/lib64/')
+            if kind == 'pkgconfig':
+                prefixes = ('usr/lib/', 'lib/', 'lib64/', 'usr/lib64/', 'usr/share/pkgconfig/')
             if path.startswith(prefixes):
                 paths.add(path)
                 # Debian usrmerge names both spellings of the same guest path.
@@ -2233,22 +2255,36 @@ def _native_paths(kind, name, profile):
 
 
 def _native_diagnostics(text):
-    """Only definitive compiler, linker and runtime-loader failure diagnostics."""
+    """Only explicit native lookup failure diagnostics."""
     patterns = {
         'header': r'fatal error:\s*([A-Za-z0-9_.+/-]+): No such file or directory',
         'library': r'(?:ld|ld\.gold|ld\.lld):[^\n]*?cannot find -l([A-Za-z0-9_.+-]+)(?=[:\s]|$)',
         'soname': r'([A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)*): cannot open shared object file: No such file or directory',
     }
-    return {(kind, name) for kind, expression in patterns.items() for name in re.findall(expression, text)}
+    observed = {(kind, name) for kind, expression in patterns.items() for name in re.findall(expression, text)}
+    # pkgconf and pkg-config report the actual module identifier, which is not
+    # necessarily the library name or the distribution package name.
+    for expression in (
+            r"^\s*Package ([A-Za-z0-9_.+-]+) was not found in the pkg-config search path\.",
+            r"^\s*No package '([A-Za-z0-9_.+-]+)' found\s*$",
+            r"^\s*Package '([A-Za-z0-9_.+-]+)', required by '[^'\n]+', not found\s*$"):
+        observed.update(('pkgconfig', name) for name in re.findall(expression, text, re.M))
+    return observed
 
 
 def _native_requests(prefix, observations, *, profile=None, scope=None):
     if not observations:
         return {}
     if profile is None:
-        profile = _native_profile(prefix, loader_needed=any(kind == 'soname' for kind, _ in observations))
+        profile = _native_profile(prefix, loader_needed=any(kind == 'soname' for kind, _ in observations),
+                                  pkgconfig_needed=any(kind == 'pkgconfig' for kind, _ in observations))
     result = {}
     for kind, name in sorted(observations):
+        if kind == 'pkgconfig' and any((Path(root) / (name + '.pc')).is_file()
+                                       for root in profile['pkgconfig']):
+            # A present module can fail because one of its own Requires is
+            # absent. Do not request its provider again; retain missing peers.
+            continue
         paths = _native_paths(kind, name, profile)
         if not paths:
             raise RuntimeError('target did not expose a system search path for ' + kind + ':' + name)
@@ -2276,7 +2312,9 @@ def _native_recipe(item, prefix, callback, log=None):
         if observations is None:
             observations = _native_diagnostics(text)
         if observations and os.environ.get('GPT_TRACE_NATIVE_ROUND'):
-            _native_report(_native_requests(prefix, observations, scope=_environment_native_scope(item['env_hash'])))
+            requirements = _native_requests(prefix, observations, scope=_environment_native_scope(item['env_hash']))
+            if requirements:
+                _native_report(requirements)
         raise
 
 
@@ -2612,7 +2650,9 @@ def build_common(inputs):
                 if observed is None:
                     observed = _native_diagnostics(str(exc))
                 if observed and (prefix / 'bin/python').is_file():
-                    _native_report(_native_requests(prefix, observed, scope=_environment_native_scope(env_hash)))
+                    requirements = _native_requests(prefix, observed, scope=_environment_native_scope(env_hash))
+                    if requirements:
+                        _native_report(requirements)
                 # Retry only explicitly recognized transient transport failures;
                 # do not hide missing packages, bad hashes or solver conflicts.
                 transient = re.search(

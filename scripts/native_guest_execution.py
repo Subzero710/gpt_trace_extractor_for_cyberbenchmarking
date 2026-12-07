@@ -379,6 +379,7 @@ def execute(job):
                         prefix = Path(request['interpreter']).parent.parent
                         profile = runtime_module._native_profile(prefix,
                             loader_needed=any(kind == 'soname' for kind, _ in observations),
+                            pkgconfig_needed=any(kind == 'pkgconfig' for kind, _ in observations),
                             interpreter=request['interpreter'], environment=runtime['env'])
                         os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
                         scope = os_tools.native_scope('metadata', str(request['interpreter']))

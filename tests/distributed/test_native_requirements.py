@@ -56,6 +56,38 @@ def test_recipe_guest_sees_only_exact_admitted_archives(tmp_path, monkeypatch):
     assert not input_dir.exists()
 
 
+
+@pytest.mark.parametrize('diagnostic', [
+    "Package fixture-module was not found in the pkg-config search path.",
+    "No package 'fixture-module' found",
+    "Package 'fixture-module', required by 'virtual:world', not found",
+])
+def test_pkgconfig_diagnostic_uses_signed_file_provider(diagnostic, tmp_path, monkeypatch):
+    runtime = load(ADAPTER/'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', ADAPTER)
+    observations = runtime._native_diagnostics(diagnostic)
+    assert observations == {('pkgconfig', 'fixture-module')}
+    assert not runtime._native_diagnostics('Please install development packages')
+    roots = ['/usr/lib/fixture/pkgconfig', '/usr/share/pkgconfig', str(tmp_path)]
+    requests = runtime._native_requests(None, observations, profile={'pkgconfig': roots})
+    key, = requests
+    assert requests[key] == ['usr/lib/fixture/pkgconfig/fixture-module.pc',
+                             'usr/share/pkgconfig/fixture-module.pc']
+    assert guest.native_requirement_paths(requests) == requests
+    matches = native.contents_matches(
+        ['usr/share/pkgconfig/fixture-module.pc libdevel/unrelated-package-name',
+         'usr/share/doc/fixture-module.pc docs/wrong'],
+        {key: set(requests[key])})
+    assert native.unique_providers(matches, set())[key] == {
+        'package': 'unrelated-package-name', 'paths': ['usr/share/pkgconfig/fixture-module.pc']}
+    with pytest.raises(RuntimeError, match='invalid native provider path'):
+        guest.native_requirement_paths({'pkgconfig:fixture-module': ['usr/share/doc/fixture-module.pc']})
+    (tmp_path/'fixture-module.pc').write_text('invalid pkg-config file')
+    assert runtime._native_requests(None, observations, profile={'pkgconfig': roots}) == {}
+    requests = runtime._native_requests(None, observations | {('pkgconfig', 'missing-peer')},
+                                        profile={'pkgconfig': roots})
+    assert len(requests) == 1 and next(iter(requests)).startswith('pkgconfig:missing-peer@')
+
 def test_pinned_base_and_environment_roots():
     pins = json.loads((ADAPTER / 'pins.json').read_bytes())
     contract = json.loads((ADAPTER / 'contract.json').read_bytes())
@@ -641,6 +673,49 @@ def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
     key, paths = next(iter(error.value.requirements.items()))
     assert key.startswith('header:gpttrace_fixture_missing_native_header.h@')
     assert 'usr/include/gpttrace_fixture_missing_native_header.h' in paths
+    assert not active
+
+    # The backend probes pkg-config, captures stderr and deliberately emits
+    # only a generic message, as real native extension backends can do.
+    module = 'gpttrace-fixture-missing-' + hashlib.sha256(str(tmp_path).encode()).hexdigest()
+    backend = '''import subprocess
+import sys
+
+def get_requires_for_build_wheel(config_settings=None):
+    result = subprocess.run(["pkg-config", "--modversion", MODULE],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        print("Native development files are unavailable")
+        sys.exit(1)
+    return []
+'''.replace('MODULE', repr(module))
+    (source/'fixture_backend.py').write_text(backend)
+    calls.clear()
+    with pytest.raises(transport.NativeGuestRequired) as error:
+        client.run([str(python), '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-deps',
+                    '--report', report, source], runtime, interpreter=python,
+                   metadata_build=True, capture_build_requirements=True)
+    key, = error.value.requirements
+    paths = error.value.requirements[key]
+    assert key.startswith('pkgconfig:' + module + '@')
+    assert all(path.endswith('/' + module + '.pc') for path in paths)
+    assert guest.native_requirement_paths(error.value.requirements) == error.value.requirements
+    assert not active
+
+    # An optional probe in a successful hook must not create an APT request.
+    (source/'fixture_backend.py').write_text(backend.replace('sys.exit(1)', 'pass') + '''
+from pathlib import Path
+
+def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+    target = Path(metadata_directory) / "fixture_project-1.dist-info"
+    target.mkdir()
+    (target/"METADATA").write_text("Metadata-Version: 2.1\\nName: fixture-project\\nVersion: 1\\n")
+    (target/"WHEEL").write_text("Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+    return target.name
+''')
+    client.run([str(python), '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-deps',
+                '--report', report, source], runtime, interpreter=python,
+               metadata_build=True, capture_build_requirements=True)
     assert not active
 
 

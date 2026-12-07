@@ -6947,6 +6947,52 @@ import sys
 from pip._internal import build_env
 from pip._internal.cli.main import main
 from pip._internal.utils.subprocess import call_subprocess
+from pip._vendor.pyproject_hooks import BuildBackendHookCaller
+
+# A backend may catch a failed subprocess and discard its stderr. Keep those
+# diagnostics inside the original hook process and expose them only if that
+# hook fails. Do not retry the hook or change its result.
+hook_probe = r'''import os
+import runpy
+import subprocess
+import sys
+
+original_popen = subprocess.Popen
+captured = bytearray()
+
+class ObservedPopen(original_popen):
+    def communicate(self, *args, **kwargs):
+        stdout, stderr = super().communicate(*args, **kwargs)
+        if self.returncode and stderr:
+            data = stderr.encode("utf-8", errors="replace") if isinstance(stderr, str) else stderr
+            captured.extend(data[-65536:] + b"\n")
+            del captured[:-65536]
+        return stdout, stderr
+
+subprocess.Popen = ObservedPopen
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except BaseException as exc:
+    if captured and (not isinstance(exc, SystemExit) or exc.code not in (None, 0)):
+        sys.__stderr__.buffer.write(captured)
+        sys.__stderr__.buffer.flush()
+    raise
+'''
+call_hook = BuildBackendHookCaller._call_hook
+
+def observed_hook(self, hook_name, kwargs):
+    runner = self._subprocess_runner
+    def observe(command, *, cwd=None, extra_environ=None):
+        if len(command) != 4:
+            raise RuntimeError('locked PEP 517 hook command differs')
+        return runner([command[0], '-c', hook_probe, *command[1:]],
+                      cwd=cwd, extra_environ=extra_environ)
+    with self.subprocess_runner(observe):
+        return call_hook(self, hook_name, kwargs)
+
+BuildBackendHookCaller._call_hook = observed_hook
 
 channel = socket.socket(fileno=int(sys.argv[1]))
 channel.set_inheritable(False)

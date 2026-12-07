@@ -125,7 +125,7 @@ def native_requirement_paths(requirements):
         observation, scoped, scope = observation.partition('#')
         if scoped and (kind != 'soname' or not re.fullmatch(r'[0-9a-f]{64}', scope)):
             raise RuntimeError('invalid private ELF observation scope: ' + key)
-        if (kind not in {'header', 'library', 'soname', 'tool'} or not name
+        if (kind not in {'header', 'library', 'soname', 'tool', 'pkgconfig'} or not name
                 or not re.fullmatch(r'[A-Za-z0-9_.+/-]+', name)
                 or name.startswith('/') or any(part in {'', '.', '..'} for part in name.split('/'))
                 or (kind != 'header' and '/' in name)
@@ -135,6 +135,9 @@ def native_requirement_paths(requirements):
         suffixes = {name} if kind != 'library' else {'lib' + name + '.so', 'lib' + name + '.a'}
         valid = set()
         roots = ('usr/bin/', 'bin/', 'usr/sbin/', 'sbin/') if kind == 'tool' else ('usr/include/', 'usr/lib/', 'lib/', 'lib64/', 'usr/lib64/')
+        if kind == 'pkgconfig':
+            suffixes = {name + '.pc'}
+            roots = ('usr/lib/', 'lib/', 'lib64/', 'usr/lib64/', 'usr/share/pkgconfig/')
         for path in paths:
             if (not re.fullmatch(r'[A-Za-z0-9_.+/-]+', path)
                     or path.startswith('/') or any(part in {'', '.', '..'} for part in path.split('/'))
