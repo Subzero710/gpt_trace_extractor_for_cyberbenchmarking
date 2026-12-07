@@ -7980,7 +7980,8 @@ class _IncompatibleSourceIdentity(_IncompatibleSourceCandidate):
 def _legacy_setup_entries(archive):
     archive = Path(archive)
     entries = {}
-    if archive.name.endswith('.zip'):
+    # The static metadata path reads a SHA-named CAS object, not its original filename.
+    if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as source:
             for item in source.infolist():
                 name = item.filename
@@ -8045,23 +8046,27 @@ def _check_legacy_setup_syntax(archive, interpreter, runtime):
         if backend.split(':', 1)[0] != 'setuptools.build_meta':
             return
     # Exact target grammar and source encoding, not the controller's Python.
-    # Bytes preserve PEP 263 encoding declarations; compile() runs no setup.py.
-    script = ("import sys\n"
+    # The native transport merges stderr into stdout. Compile warnings are not
+    # syntax errors and must not enter the machine-readable result. Disable site
+    # startup as well: this probe needs only the interpreter's grammar and codecs.
+    script = ("import sys, warnings\n"
               "try:\n"
-              "    compile(sys.stdin.buffer.read(), 'setup.py', 'exec')\n"
+              "    with warnings.catch_warnings():\n"
+              "        warnings.simplefilter('ignore')\n"
+              "        compile(sys.stdin.buffer.read(), 'setup.py', 'exec')\n"
               "except SyntaxError as exc:\n"
-              "    print('invalid:' + str(exc.lineno))\n"
+              "    print('invalid:' + str(exc.lineno) if exc.lineno and exc.lineno > 0 else 'invalid')\n"
               "else:\n"
               "    print('valid')\n")
-    output = _native_run([str(interpreter), '-I', '-B', '-c', script], runtime, interpreter=interpreter,
+    output = _native_run([str(interpreter), '-I', '-B', '-S', '-c', script], runtime, interpreter=interpreter,
                          input=entries[setup_name])
-    outcome = output.decode('ascii', errors='strict').strip()
-    if outcome.startswith('invalid:') and outcome.removeprefix('invalid:').isdigit():
+    outcome = output.strip()
+    if outcome == b'invalid' or re.fullmatch(rb'invalid:[1-9][0-9]*', outcome):
+        location = (' at line ' + outcome.split(b':', 1)[1].decode('ascii')) if b':' in outcome else ''
         raise _IncompatibleSourceSyntax('verified source setup.py cannot compile on '
-                                        + str(interpreter) + ' at line '
-                                        + outcome.removeprefix('invalid:'))
-    if outcome != 'valid':
-        raise RuntimeError('invalid locked Python setup.py syntax-probe response')
+                                        + str(interpreter) + location)
+    if outcome != b'valid':
+        raise RuntimeError('invalid locked Python setup.py syntax-probe response: ' + repr(output[-5000:]))
 
 
 def _native_source_candidate_metadata(pool, candidate, key, target):
