@@ -6372,8 +6372,8 @@ def _target_native_inputs(native_inputs, target):
     return native_inputs
 
 
-def _pip_runtime(packages, native_inputs, target=None):
-    runtime = _resolver_runtime_identity()
+def _pip_runtime(packages, native_inputs, target=None, *, resolver_runtime=None):
+    runtime = _resolver_runtime_identity() if resolver_runtime is None else resolver_runtime
     if native_inputs is not None and any(row['kind'] == 'sdist' for row in packages):
         return {**runtime, 'target_metadata_os_sha256': _target_native_inputs(native_inputs, target)}
     return runtime
@@ -8691,11 +8691,11 @@ def _native_close(pool):
         shutil.rmtree(cache)
 
 @_supervised_operation
-def _validate_pip_plan_graph(plan, *, native_inputs=None, migrate=False):
+def _validate_pip_plan_graph(plan, *, native_inputs=None, migrate=False, resolver_runtime=None):
     """Independently check the complete recorded graph before checkpoint/reuse."""
     target=_coerce_target(plan['target'])
     packages = plan['packages']
-    runtime = _pip_runtime(packages, native_inputs, target)
+    runtime = _pip_runtime(packages, native_inputs, target, resolver_runtime=resolver_runtime)
     recorded = plan.get('resolver_policy', {})
     if migrate and isinstance(native_inputs, dict) and any(row['kind'] == 'sdist' for row in packages):
         if recorded.get('runtime', {}).get('target_metadata_os_sha256') == native_inputs['legacy']:
@@ -8739,7 +8739,7 @@ def _validate_pip_plan_graph(plan, *, native_inputs=None, migrate=False):
     if reached!=set(records):raise ValueError('pip closure has unreferenced packages')
 
 
-def _pip_plan_artifact_shas(plan, *, native_inputs=None, migrate=False, legacy_runtime=None):
+def _pip_plan_artifact_shas(plan, *, native_inputs=None, migrate=False, legacy_runtime=None, resolver_runtime=None):
     if not isinstance(plan,dict) or plan.get('optional_failed'):
         raise ValueError('pip plan is not a successful reusable closure')
     packages=plan.get('packages')
@@ -8754,14 +8754,18 @@ def _pip_plan_artifact_shas(plan, *, native_inputs=None, migrate=False, legacy_r
             raise ValueError('invalid pip package artifact row')
         shas.append(row['sha256'])
     required_builds = set()
+    build_runtime = legacy_runtime if legacy_runtime is not None else resolver_runtime
+    if build_runtime is None:
+        build_runtime = _resolver_runtime_identity()
     for row in packages:
         for requirements in row.get('build_requirements', []):
             if requirements:
                 required_builds.add(_pip_group_key(plan['target'], requirements, (), False, None,
-                                                   _resolver_runtime_identity() if legacy_runtime is None else legacy_runtime))
+                                                   build_runtime))
     if required_builds != set(plan.get('build_plans', {})):
         raise ValueError('pip checkpoint omits or adds observed build dependency plans')
-    _validate_pip_plan_graph(plan, native_inputs=native_inputs, migrate=migrate)
+    _validate_pip_plan_graph(plan, native_inputs=native_inputs, migrate=migrate,
+                             resolver_runtime=resolver_runtime)
     return shas
 
 
@@ -9556,14 +9560,14 @@ def reuse_pip_plan(pool,target,reqs,key,*,constraints=(),no_deps=False,preferred
 
 
 def _pip_plan_fields(target, reqs, packages, *, constraints, no_deps, build_plans, preferred_versions,
-                     native_inputs, optional_failed=None):
+                     native_inputs, optional_failed=None, resolver_runtime=None):
     target = _coerce_target(target)
     files=[{'filename':row['filename'],'sha256':row['sha256']} for row in packages if row['kind']=='wheel']
     sources=[{key_:row[key_] for key_ in ('name','version','filename','url','sha256','requirements','provides_extra')}
              for row in packages if row['kind']=='sdist']
     plan={'artifact_model':PIP_ARTIFACT_MODEL,'plan_schema':PIP_PLAN_SCHEMA,
           'resolver_policy':{'schema':PIP_PLAN_SCHEMA,'name':PIP_RESOLVER_POLICY,'target_fingerprint':_target_fingerprint(target),
-                             'runtime':_pip_runtime(packages, native_inputs, target)},
+                             'runtime':_pip_runtime(packages, native_inputs, target, resolver_runtime=resolver_runtime)},
           'target':target.as_dict(),'python':target.python_full_version,
           'requested':sorted(set(reqs)),'constraints':sorted(set(constraints)),
           'preferred_versions':_canonical_pip_preferences(preferred_versions),
@@ -9579,12 +9583,13 @@ def _pip_plan_fields(target, reqs, packages, *, constraints, no_deps, build_plan
 
 
 def _pip_plan_data(target, reqs, packages, *, constraints, no_deps, build_plans, preferred_versions,
-                   native_inputs, optional_failed=None):
+                   native_inputs, optional_failed=None, resolver_runtime=None):
     plan = _pip_plan_fields(target, reqs, packages, constraints=constraints, no_deps=no_deps,
                             build_plans=build_plans, preferred_versions=preferred_versions,
-                            native_inputs=native_inputs, optional_failed=optional_failed)
+                            native_inputs=native_inputs, optional_failed=optional_failed,
+                            resolver_runtime=resolver_runtime)
     if optional_failed is None:
-        try:_pip_plan_artifact_shas(plan, native_inputs=native_inputs)
+        try:_pip_plan_artifact_shas(plan, native_inputs=native_inputs, resolver_runtime=resolver_runtime)
         except (ValueError,KeyError,TypeError) as exc:raise RuntimeError('invalid pip closure: '+str(exc)) from exc
     return plan
 
@@ -9996,7 +10001,7 @@ def _global_pip_finish_sources(pool, key, group, choice, cache):
     return {'status':'planned', 'packages':rows}
 
 
-def _global_pip_child_groups(key, group, choice):
+def _global_pip_child_groups(key, group, choice, *, resolver_runtime=None):
     """Discover the recursively required PEP 517 build graphs before publish."""
     if choice['status'] == 'optional-failed':
         return {}
@@ -10017,7 +10022,8 @@ def _global_pip_child_groups(key, group, choice):
     target = _coerce_target(group['target'])
     result = {}
     for rows in sorted(requirements):
-        child = pip_group_key(target, rows)
+        child = _pip_group_key(target, rows, (), False, None,
+                               _resolver_runtime_identity() if resolver_runtime is None else resolver_runtime)
         result[child] = {'target':target.as_dict(), 'requirements':list(rows),
                          'constraints':[], 'preferred_versions':{},
                          'no_deps':False, 'required':True, 'tasks':[],
@@ -10309,7 +10315,8 @@ def _write_pip_exploration(pool, roots, groups, candidates, baseline, *, deferre
         if row['size'] is None:
             raise RuntimeError('Pip exploration lacks a verified archive size: ' + sha)
         row['urls'] = sorted(row['urls'])
-    record = {'schema': 2, 'operation_id': pool.operation_id, 'roots': sorted(roots), 'groups': groups,
+    record = {'schema': 3, 'operation_id': pool.operation_id, 'roots': sorted(roots), 'groups': groups,
+              'resolver_runtime': _resolver_runtime_identity(),
               'candidates': candidates, 'artifacts': artifacts,
               'baseline': sorted(baseline), 'metadata_only': sorted(deferred),
               'native_inputs': getattr(pool, 'native_inputs', None)}
@@ -10506,7 +10513,7 @@ def _planned_json(value):
 
 def pip_exploration_roots(inventory, catalog, published_plans):
     groups, candidates = catalog['groups'], catalog['candidates']
-    if (catalog['schema'] != 2 or catalog['operation_id'] != inventory['operation_id']
+    if (catalog['schema'] != 3 or catalog['operation_id'] != inventory['operation_id']
             or groups.keys() != candidates.keys() or not set(catalog['roots']) <= groups.keys()
             or any(not choices for choices in candidates.values())
             or any(not set(choice['build_groups']) <= groups.keys()
@@ -10727,18 +10734,22 @@ def choose_certified_pip_assignment(catalog, roots, candidates, task_roots, froz
     return indexes, proofs
 
 
-def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen):
+def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen, *, expected_runtime):
     """Prove every selectable closure and immutable origin before optimization."""
     groups, candidates, artifacts = (catalog[field] for field in ('groups', 'candidates', 'artifacts'))
+    runtime = catalog['resolver_runtime']
+    if runtime != expected_runtime:
+        raise RuntimeError('Pip exploration resolver runtime differs from the fetch interpreter')
     origins = dict(inventory['url_index'])
     for key, group in sorted(groups.items()):
         target = _coerce_target(group['target'])
-        if key != pip_group_key(target, group['requirements'], group['constraints'], group['no_deps'],
-                                preferred_versions=group.get('preferred_versions')):
-            raise RuntimeError('Pip exploration closure key differs from its verified inputs')
+        expected = _pip_group_key(target, group['requirements'], group['constraints'], group['no_deps'],
+                                  group.get('preferred_versions'), runtime)
+        if key != expected:
+            raise RuntimeError('Pip exploration closure key differs from its verified inputs: ' + key + ' != ' + expected)
         for choice in candidates[key][:1] if key in frozen else candidates[key]:
             children = set(choice['build_groups'])
-            if set(_global_pip_child_groups(key, group, choice)) != children:
+            if set(_global_pip_child_groups(key, group, choice, resolver_runtime=runtime)) != children:
                 raise RuntimeError('Pip exploration build requirements differ from their verified closures')
             if key in frozen:
                 old = json.loads(published_plans[key])
@@ -10757,7 +10768,7 @@ def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen):
                            constraints=group['constraints'], no_deps=group['no_deps'],
                            preferred_versions=group.get('preferred_versions'),
                            build_plans=dict.fromkeys(children), native_inputs=catalog['native_inputs'],
-                           optional_failed=error)
+                           optional_failed=error, resolver_runtime=runtime)
             for package in choice.get('packages', []):
                 sha, url = package['sha256'], package['url']
                 artifact = artifacts[sha]
@@ -10814,7 +10825,8 @@ def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
             plan = _pip_plan_fields(group['target'], group['requirements'], packages, constraints=group['constraints'],
                                     no_deps=group['no_deps'], preferred_versions=group.get('preferred_versions'),
                                     build_plans={child: proven[child] for child in edges[key]},
-                                    native_inputs=catalog['native_inputs'], optional_failed=error)
+                                    native_inputs=catalog['native_inputs'], optional_failed=error,
+                                    resolver_runtime=catalog['resolver_runtime'])
             previous = published_plans.get(key)
             if previous is not None and json.loads(previous) == plan:
                 raw = previous

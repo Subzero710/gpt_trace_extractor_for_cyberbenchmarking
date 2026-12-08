@@ -2097,11 +2097,27 @@ def _acquire_recipe_archives(manager, state, root, account, donor, inventory, ca
     return archives
 
 
+def _fetch_resolver_runtime(manager):
+    # The fetch worker uses the trusted system interpreter with isolated imports,
+    # not the broker's virtualenv. Measure the same producer identity before
+    # sealing exploration, using the existing identity function.
+    interpreter = trusted_fetch_python()
+    program = manager.source_root / 'scripts/superbench_pool.py'
+    with host_operation('inspect-fetch-resolver-runtime'):
+        raw = subprocess.check_output([str(interpreter), '-I', '-B', '-c',
+            'import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])["_resolver_runtime_identity"]()))',
+            str(program)], cwd=manager.source_root,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'},
+            timeout=_preparation_timeout(manager.source_root, 'timeout_seconds'))
+    return json.loads(raw)
+
+
 def _prove_explored_recipes(manager, state, root, account):
     baseline = state['exploration_candidate']
     donor, inventory = _candidate_inventory(root, state, baseline)
     sources, catalog, plans, roots, candidates, task_roots, frozen = _pip_exploration_inputs(manager, state, donor, inventory)
-    sources.verify_pip_projection_inputs(inventory, catalog, plans, frozen)
+    sources.verify_pip_projection_inputs(inventory, catalog, plans, frozen,
+                                         expected_runtime=_fetch_resolver_runtime(manager))
     recipes = sources.pip_recipe_options(candidates, task_roots, frozen)
     seed = sources.certified_pip_seed(catalog, roots, candidates, task_roots, frozen, recipes)
     # Establish projectability while exploration is still open. The recipe

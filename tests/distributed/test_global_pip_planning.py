@@ -435,7 +435,9 @@ def test_projection_of_baseline_removes_unused_exploration_objects_without_reval
     first, second = record('demo', '1'), record('demo', '2')
     choices = [{'status': 'planned', 'packages': [row], 'build_groups': []} for row in (first, second)]
     artifacts = {row['sha256']: {'size': row['download_size'], 'urls': [row['url']]} for row in (first, second)}
-    catalog = {'groups': {key: spec}, 'candidates': {key: choices}, 'artifacts': artifacts, 'native_inputs': None}
+    runtime = pool._resolver_runtime_identity()
+    catalog = {'groups': {key: spec}, 'candidates': {key: choices}, 'artifacts': artifacts,
+               'native_inputs': None, 'resolver_runtime': runtime}
     objects = {sha: {'path': f'objects/sha256/{sha[:2]}/{sha}', 'sha256': sha, 'size': row['size']}
                for sha, row in artifacts.items()}
     plan = pool._pip_plan_data(env, spec['requirements'], [first], constraints=[], no_deps=False,
@@ -448,7 +450,8 @@ def test_projection_of_baseline_removes_unused_exploration_objects_without_reval
                  'provenance': {'python': {key: [first['sha256']]},
                                 'python-exploration': {'verified-cas': list(objects)}}}
     plans = {key: raw}
-    pool.verify_pip_projection_inputs(inventory, catalog, plans, set())
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'test': 'different broker'})
+    pool.verify_pip_projection_inputs(inventory, catalog, plans, set(), expected_runtime=runtime)
     monkeypatch.setattr(pool, '_validate_pip_plan_graph', lambda *a, **k: pytest.fail('late logical validation'))
     projected, generated = pool.project_pip_inventory(inventory, catalog, plans, {key: 0}, set())
     assert projected['objects'] == {first['sha256']: objects[first['sha256']]}
@@ -456,6 +459,57 @@ def test_projection_of_baseline_removes_unused_exploration_objects_without_reval
     assert generated == {}
     assert 'python-exploration' in inventory['provenance']
     assert second['sha256'] in inventory['objects']
+
+
+def test_projection_preserves_producer_runtime_for_new_source_and_build_plans(candidate, monkeypatch):
+    env = target()
+    runtime = pool._resolver_runtime_identity()
+    parent = group(env, 'demo')
+    key = pool.pip_group_key(env, parent['requirements'])
+    baseline = record('demo', '1')
+    source = record('demo', '2')
+    source.update(kind='sdist', filename='demo-2.tar.gz',
+                  url='https://files.pythonhosted.org/demo-2.tar.gz', build_requirements=[['builder>=1']])
+    alternate = {'status': 'planned', 'packages': [source]}
+    children = pool._global_pip_child_groups(key, parent, alternate)
+    child, = children
+    builder = record('builder', '1')
+    groups = {key: parent, **children}
+    choices = {key: [{'status': 'planned', 'packages': [baseline], 'build_groups': []},
+                     {**alternate, 'build_groups': [child]}],
+               child: [{'status': 'planned', 'packages': [builder], 'build_groups': []}]}
+    candidate.operation_id = hashlib.sha256(b'operation').hexdigest()
+    candidate.native_inputs = hashlib.sha256(b'native inputs').hexdigest()
+    (candidate.stage/'metadata').mkdir()
+    pool._write_pip_exploration(candidate, [key], groups, choices, [key])
+    catalog = json.loads((candidate.stage/'metadata/pip-exploration.json').read_bytes())
+    assert catalog['resolver_runtime'] == runtime
+    inventory = {'operation_id': candidate.operation_id, 'task_plan': {}, 'files': [],
+                 'objects': {}, 'url_index': {}, 'provenance': {}}
+    assert pool.pip_exploration_roots(inventory, catalog, {}) == ([key], set())
+    broker_runtime = {**runtime, 'packaging': '0.0'}
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: broker_runtime)
+    assert pool.pip_group_key(env, parent['requirements']) != key
+    with pytest.raises(RuntimeError, match='resolver runtime differs'):
+        pool.verify_pip_projection_inputs(inventory, catalog, {}, set(), expected_runtime=broker_runtime)
+    invalid = {**catalog, 'groups': {**groups, key: {**parent, 'constraints': ['demo<2']}}}
+    with pytest.raises(RuntimeError, match='closure key differs'):
+        pool.verify_pip_projection_inputs(inventory, invalid, {}, set(), expected_runtime=runtime)
+    pool.verify_pip_projection_inputs(inventory, catalog, {}, set(), expected_runtime=runtime)
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: pytest.fail('consumer runtime used'))
+    monkeypatch.setattr(pool, '_validate_pip_plan_graph', lambda *args, **kwargs: pytest.fail('late logical validation'))
+    projected, generated = pool.project_pip_inventory(inventory, catalog, {}, {key: 1, child: 0}, set())
+    parent_plan = generated[pool._pip_plan_path(Path('.'), key).as_posix()]
+    child_plan = generated[pool._pip_plan_path(Path('.'), child).as_posix()]
+    assert parent_plan['resolver_policy']['runtime'] == {
+        **runtime, 'target_metadata_os_sha256': candidate.native_inputs}
+    assert child_plan['resolver_policy']['runtime'] == runtime
+    assert parent_plan['build_plans'] == {child: hashlib.sha256(pool._planned_json(child_plan)).hexdigest()}
+    assert set(projected['objects']) == {source['sha256'], builder['sha256']}
+    monkeypatch.undo()
+    assert pool._plan_group_key(parent_plan) == key
+    assert pool._plan_group_key(child_plan) == child
+    assert pool._pip_plan_artifact_shas(parent_plan, native_inputs=candidate.native_inputs) == [source['sha256']]
 
 
 def test_recipe_identity_ignores_planner_only_changes_but_binds_visible_inputs():

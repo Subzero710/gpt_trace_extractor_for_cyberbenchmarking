@@ -140,6 +140,20 @@ def test_fetch_worker_consumes_a_nonempty_manifest_without_resolution(tmp_path, 
     assert object_path.read_bytes() == payload
 
 
+def test_fetch_resolver_runtime_uses_the_worker_interpreter(monkeypatch):
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    import superbench_pool as pool
+    from workstation_broker import preparation as broker
+
+    monkeypatch.setattr(broker, 'trusted_fetch_python', lambda: Path(sys.executable))
+    expected = pool._resolver_runtime_identity()
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: pytest.fail('broker runtime used'))
+    manager = SimpleNamespace(source_root=Path(pool.__file__).resolve().parents[1])
+    assert broker._fetch_resolver_runtime(manager) == expected
+
+
 @pytest.mark.parametrize('scenario', [None, 'exploration', 'proof-changed', 'seed-changed', 'lock', 'publication',
                                        'missing-object', 'native-round'])
 def test_pip_assignment_is_exercised_before_lock_and_published_without_building(tmp_path, monkeypatch, scenario):
@@ -267,6 +281,7 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
     if os.geteuid() != 0:
         monkeypatch.setattr(broker, '_make_pool_parent', lambda target, _: target.parent.mkdir(parents=True, exist_ok=True))
     monkeypatch.setattr(broker, 'trusted_fetch_python', lambda: 'trusted')
+    monkeypatch.setattr(broker, '_fetch_resolver_runtime', lambda _: pool._resolver_runtime_identity())
     def compose(template_root, base, source_root, witness, recipes, proof, inventory):
         assert witness == baseline_generation
         chosen = (common_two, left, large) if scenario == 'missing-object' else (common_one, left, small)
