@@ -153,6 +153,14 @@ def native_requirement_paths(requirements):
         result[key] = paths
     return dict(sorted(result.items()))
 
+def native_request_batch(requirements, optional):
+    requirements = native_requirement_paths(requirements)
+    if (not isinstance(optional, (list, tuple, set, frozenset))
+            or any(not isinstance(key, str) or key not in requirements or not key.startswith('header:') for key in optional)):
+        raise RuntimeError('invalid optional native lookup identities')
+    return {'requirements': requirements, 'optional': sorted(set(optional))}
+
+
 def report_native_requirements(requirements, root):
     requirements = native_requirement_paths(requirements)
     if not requirements:

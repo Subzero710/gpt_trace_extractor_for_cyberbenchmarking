@@ -803,6 +803,20 @@ class TestNativeHistoricalProviders(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'no unique'):
             pool._select_signed_native_providers(native, historical, set())
 
+    def test_only_exploratory_missing_provider_can_be_negative(self):
+        key = 'header:fixture.h'
+        native = {key: set()}
+        with self.assertRaisesRegex(RuntimeError, 'no unique'):
+            pool._partition_native_providers(native, {}, set(), set())
+        self.assertEqual(pool._partition_native_providers(native, {}, set(), {key}), ({}, {key}))
+        historical = {key: {('fixture-dev', 'usr/include/fixture.h')}}
+        providers, unavailable = pool._partition_native_providers(native, historical, set(), {key})
+        self.assertEqual(providers[key]['package'], 'fixture-dev')
+        self.assertEqual(unavailable, set())
+        historical[key].add(('other-dev', 'usr/include/fixture.h'))
+        with self.assertRaisesRegex(RuntimeError, 'no unique'):
+            pool._partition_native_providers(native, historical, set(), {key})
+
     def test_target_native_observation_enables_historical_indexes_before_transaction(self):
         module = pool._native_requirements_module()
         policy = ROOT / 'config/preparation.toml'
@@ -851,7 +865,7 @@ class TestNativeHistoricalProviders(unittest.TestCase):
             with patch.object(candidate, 'download', side_effect=download), \
                  patch.object(pool, 'invoke', side_effect=lambda args, **kw: 'pub:::::::::\nfpr:::::::::' + key_paths[args[-1]] + ':\n'), \
                  patch.object(pool, '_native_requirements_module', return_value=module), \
-                 patch.object(pool, '_native_requirement_paths', return_value={identity: paths}), \
+                 patch.object(pool, '_native_request_batch', return_value={'requirements': {identity: paths}, 'optional': []}), \
                  patch.object(pool, '_run_apt_downloads', side_effect=lambda args: calls.append(('update', any('sources-historical.list' in v for v in args)))), \
                  patch.object(pool, '_verify_golden_dpkg_inventory'), \
                  patch.object(pool, '_signed_contents_matches', side_effect=scan), \

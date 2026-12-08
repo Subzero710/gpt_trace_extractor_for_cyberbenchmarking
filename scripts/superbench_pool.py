@@ -5024,6 +5024,22 @@ def _native_requirement_paths(requirements):
     return runpy.run_path(str(adapter/'os_packages.py'))['native_requirement_paths'](requirements)
 
 
+def _native_request_batch(requirements, optional):
+    adapter = Path(__file__).resolve().parents[1]/'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    import runpy
+    return runpy.run_path(str(adapter/'os_packages.py'))['native_request_batch'](requirements, optional)
+
+
+def _partition_native_providers(native_matches, historical_matches, roots, optional):
+    # Only an explicitly exploratory lookup may have a negative signed result.
+    unavailable = {key for key in optional if key in native_matches
+                   and not native_matches[key] and not historical_matches.get(key)}
+    discovered = _select_signed_native_providers(
+        {key: rows for key, rows in native_matches.items() if key not in unavailable},
+        historical_matches, roots)
+    return discovered, unavailable
+
+
 def _private_native_providers(discovered, native_matches, declared):
     """Historical SONAME-only demands are file imports, not system roots."""
     system = {row['package'] for key, row in discovered.items()
@@ -5113,7 +5129,7 @@ def _acquire_private_native(pool, apt, opts, providers, deb_arch):
     return records
 
 
-def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None):
+def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None, native_optional=()):
     """One authenticated APT source policy and an iterative native header closure.
 
     Uses an isolated APT state/list/archive directory and only download-only
@@ -5173,9 +5189,13 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
     if target_requests:
         if native_headers is not None or native_probe is not None:
             raise RuntimeError('target observations and host header simulation cannot be combined')
-        native_requests = _native_requirement_paths(native_requests)
+        batch = _native_request_batch(native_requests, native_optional)
+        native_requests = batch['requirements']
+        native_optional = set(batch['optional'])
         native_headers = {'schema': 2, 'scope': 'target-native-observations',
                           'missing': sorted(native_requests), 'candidate_paths': native_requests}
+    elif native_optional:
+        raise RuntimeError('exploratory lookups require observed target requirements')
     elif (native_headers is None) != (native_probe is None):
         raise RuntimeError('native header discovery requires its live probe context')
     pending = set(native_headers['missing']) if native_headers is not None else set()
@@ -5218,11 +5238,14 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
                     indexes.update(evidence)
                     for name, rows in matches.items():
                         historical_matches.setdefault(name, set()).update(rows)
-            discovered = _select_signed_native_providers(native_matches, historical_matches, requested)
+            discovered, unavailable = _partition_native_providers(
+                native_matches, historical_matches, requested, native_optional)
             if target_requests:
+                if unavailable:
+                    native_headers['unavailable'] = {key: sorted(candidates[key]) for key in sorted(unavailable)}
                 for identity, row in discovered.items():
                     row['observed_paths'] = sorted(candidates[identity])
-            if set(discovered) != pending or set(discovered) & set(providers):
+            if set(discovered) | unavailable != pending or set(discovered) & set(providers):
                 raise RuntimeError('native header provider closure did not advance')
             providers.update(discovered)
             native_headers.setdefault('contents_indexes', {}).update(indexes)
@@ -7093,6 +7116,13 @@ def _native_build_wheels(pool, target, runtime, requirements):
     return paths
 
 
+def _native_source_build_context(target, record):
+    return {'kind': 'pypi-build-sdist', 'name': record['name'],
+            'version': record['version'], 'sha256': record['sha256'],
+            'target_python': target.python_full_version,
+            'target_fingerprint': _target_fingerprint(target)}
+
+
 def _native_source_wheel(pool, target, runtime, record):
     sha, filename = record['sha256'], record['filename']
     if Path(filename).name != filename or not SHA.fullmatch(sha):
@@ -7109,9 +7139,7 @@ def _native_source_wheel(pool, target, runtime, record):
         output = folder / 'wheel'
         output.mkdir()
         python = _native_locked_python(pool, target)
-        context = {'kind': 'pypi-build-sdist', 'name': record['name'],
-                   'version': record['version'], 'sha256': sha,
-                   'target_python': target.python_full_version}
+        context = _native_source_build_context(target, record)
         local = _native_metadata_runtime(pool, target, runtime, context)
         observed = _native_metadata_command(
             [python, '-m', 'pip', 'wheel', '--use-pep517', '--no-deps',
@@ -7137,6 +7165,22 @@ def _native_source_wheel(pool, target, runtime, record):
     return path, expected
 
 
+def _source_header_name(line):
+    match = re.fullmatch(r'\s*[^\n]+:\d+(?::\d+)?: fatal error: ([A-Za-z0-9_.+/-]+): No such file or directory', line)
+    return match[1] if match else None
+
+
+def _source_native_rejection(requirements, diagnostics):
+    requirements = _native_requirement_paths(requirements)
+    if not isinstance(diagnostics, (list, tuple)) or not all(isinstance(line, str) for line in diagnostics):
+        raise RuntimeError('invalid source header failure evidence')
+    names = {_source_header_name(line) for line in diagnostics}
+    if (not requirements or None in names
+            or {key.split('@', 1)[0] for key in requirements} != {'header:' + name for name in names}):
+        return None
+    return {'requirements': requirements, 'diagnostics': sorted(set(diagnostics))}
+
+
 def _prove_pip_source_compilation(pool, target, record):
     operation = getattr(pool, 'operation_id', None)
     identity = {'operation_id': operation, 'target': target.as_dict(), 'source': record,
@@ -7155,8 +7199,39 @@ def _prove_pip_source_compilation(pool, target, record):
         if not (pool.stage / checkpoint).is_file():
             write_new(pool.stage / checkpoint, _planned_json(previous))
         return previous.get('compiler_rejection')
+    # An observed compiler failure is not a rejection until the signed lookup
+    # has completed. Preserve it even across native exploration rounds.
+    unavailable = getattr(pool, 'native_unavailable', {})
+    native_path = checkpoint.with_name(checkpoint.stem + '-native.json')
+    previous = _native_checkpoint(pool, native_path)
+    if previous is not None:
+        failed = previous['native_failure']
+        if (previous['inputs'] != identity or set(previous) != {'inputs', 'native_failure'}
+                or _source_native_rejection(failed['requirements'], failed['diagnostics']) != failed):
+            raise RuntimeError('invalid source native failure evidence')
+        if all(unavailable.get(key) == paths for key, paths in failed['requirements'].items()):
+            if not (pool.stage / native_path).is_file():
+                write_new(pool.stage / native_path, _planned_json(previous))
+            return '\n'.join(failed['diagnostics'])
+        if (pool.stage / native_path).is_file():
+            raise _native_guest_module().NativeGuestRequired(failed['requirements'],
+                optional=failed['requirements'], context=_native_source_build_context(target, record),
+                header_failures=failed['diagnostics'])
     try:
         _, sha = _native_source_wheel(pool, target, _native_pool_runtime(pool), record)
+    except _native_guest_module().NativeGuestRequired as exc:
+        # Only the actual failed wheel build of this alternative is eligible.
+        # Nested build dependencies and metadata hooks retain their mandatory status.
+        failed = (_source_native_rejection(exc.requirements, exc.header_failures)
+                  if exc.context == _native_source_build_context(target, record) else None)
+        if failed is None:
+            raise
+        if operation is not None:
+            write_new(pool.stage / native_path, _planned_json({'inputs': identity, 'native_failure': failed}))
+        if all(unavailable.get(key) == paths for key, paths in failed['requirements'].items()):
+            return '\n'.join(failed['diagnostics'])
+        exc.optional = frozenset(exc.requirements)
+        raise
     except _native_guest_module().NativeSourceCompilationRejected as exc:
         if not _source_compilation_error(exc.diagnostic):
             raise RuntimeError('invalid source compilation rejection evidence') from exc
@@ -7217,6 +7292,8 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
     source_build = (metadata_build and command[1:4] == ['-m', 'pip', 'wheel']
                     and isinstance(source_context, dict) and source_context.get('kind') == 'pypi-build-sdist')
     compiler_rejection = None
+    wheel_observations = set()
+    header_failures = set()
     building_wheel = False
     wheel_failed = False
     try:
@@ -7248,11 +7325,18 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
             if not meter.observe(identity, line):
                 text = line.decode(errors='replace').strip()
                 if diagnostics is not None:
-                    observations.update(diagnostics(line.decode(errors='replace')))
+                    observed = diagnostics(line.decode(errors='replace'))
+                    observations.update(observed)
+                    if building_wheel:
+                        wheel_observations.update(observed)
                 if source_build:
                     if re.fullmatch(r'Building wheel for .+: started', text):
                         building_wheel = True
                         compiler_rejection = None
+                        wheel_observations.clear()
+                        header_failures.clear()
+                    elif building_wheel and _source_header_name(text) is not None:
+                        header_failures.add(text)
                     elif building_wheel and _source_compilation_error(text) and compiler_rejection is None:
                         compiler_rejection = text
                     elif building_wheel and (finished := re.fullmatch(
@@ -7425,6 +7509,8 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                for row in _native_process_tree_snapshot(process.pid)):
             raise RuntimeError('Pip exited while its process group still has live descendants')
         if process.returncode:
+            if process.returncode == 1 and wheel_failed:
+                observations = wheel_observations
             detail = ('native Pip invocation failed (exit ' + str(process.returncode) + '): '
                       + (json.dumps(source_context, sort_keys=True) + '\n' if source_build else '')
                       + (compiler_rejection + '\n' if compiler_rejection else '')
@@ -7433,6 +7519,8 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                 raise _native_guest_module().NativeSourceCompilationRejected(compiler_rejection, detail)
             error = RuntimeError(detail)
             error.native_observations = observations
+            if process.returncode == 1 and wheel_failed:
+                error.header_failures = sorted(header_failures)
             raise error
         return bytes(tail)
     except BaseException:
@@ -8435,16 +8523,22 @@ def _native_checkpoint(pool, relative):
     return None
 
 
-def _persist_native_observation(pool, operation, demand, aggregate):
+def _persist_native_observation(pool, operation, demand, aggregate, required):
     observed = _native_requirement_paths(demand.requirements)
     if not observed:
         raise RuntimeError('empty native metadata observation')
     if any(key in aggregate and aggregate[key] != paths for key, paths in observed.items()):
         raise RuntimeError('conflicting native metadata observations for ' + operation)
+    batch = _native_request_batch(observed, demand.optional)
     if getattr(pool, 'operation_id', None) is not None:
         identity = hashlib.sha256(operation.encode()).hexdigest()
+        evidence = {'operation': operation, **batch, 'context': demand.context,
+                    'detail': demand.detail, 'header_failures': list(demand.header_failures)}
         write_new(pool.stage / 'metadata/native-observations' / (identity + '.json'),
-                  json.dumps({'operation': operation, 'requirements': observed}, sort_keys=True))
+                  json.dumps(evidence, sort_keys=True))
+        if demand.context is not None or demand.detail is not None:
+            print('[pool] native observation evidence: ' + json.dumps(evidence, sort_keys=True), file=sys.stderr, flush=True)
+    required.update(observed.keys() - set(batch['optional']))
     aggregate.update(observed)
 
 
@@ -9728,6 +9822,7 @@ def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferen
         return _global_pip_finish_sources(pool, key, group, selection, _native_solver_cache(pool))
     if phase == 'compile':
         observations = {}
+        required_native = set()
         rejected = {}
         for record in selection['packages']:
             try:
@@ -9735,9 +9830,9 @@ def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferen
                 if diagnostic is not None:
                     rejected[record['sha256']] = diagnostic
             except _native_guest_module().NativeGuestRequired as demand:
-                _persist_native_observation(pool, 'pip:compile:' + key + ':' + record['sha256'], demand, observations)
+                _persist_native_observation(pool, 'pip:compile:' + key + ':' + record['sha256'], demand, observations, required_native)
         if observations:
-            raise _native_guest_module().NativeGuestRequired(observations)
+            raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
         return rejected
     path = _pip_plan_path(pool.stage, key)
     if preferences_override is None and path.exists():
@@ -10821,6 +10916,7 @@ def acquire_pip_groups(pool, groups, *, metadata_only=()):
                 completed = {}
                 failures = []
                 observations = {}
+                required_native = set()
                 with concurrent.futures.ThreadPoolExecutor(
                         max_workers=min(workers, len(inputs)),
                         thread_name_prefix='verified-pip-'+phase) as executor:
@@ -10835,7 +10931,7 @@ def acquire_pip_groups(pool, groups, *, metadata_only=()):
                             _pool_progress(stage, before + len(completed), total,
                                            'closures', details)
                         except _native_guest_module().NativeGuestRequired as demand:
-                            _persist_native_observation(pool, 'pip:' + phase + ':' + key, demand, observations)
+                            _persist_native_observation(pool, 'pip:' + phase + ':' + key, demand, observations, required_native)
                         except BaseException as exc:
                             failures.append((key,exc))
                             for other in futures:
@@ -10844,7 +10940,7 @@ def acquire_pip_groups(pool, groups, *, metadata_only=()):
                     key, exc = min(failures, key=lambda row:row[0])
                     raise RuntimeError('verified pip '+phase+' closure '+key+' failed: '+str(exc)) from exc
                 if observations:
-                    raise _native_guest_module().NativeGuestRequired(observations)
+                    raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
                 return completed
 
             checkpoint = _pip_plan_checkpoint(pool, ordered)
@@ -11375,7 +11471,12 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
             providers = discovery['providers']
             if discovery.get('scope') == 'target-native-observations':
                 requests = _native_requirement_paths(discovery['candidate_paths'])
-                if (discovery.get('schema') != 2 or set(providers) != set(requests)
+                unavailable = _native_requirement_paths(discovery.get('unavailable', {}))
+                if (discovery.get('schema') != 2 or set(providers) & set(unavailable)
+                        or set(providers) | set(unavailable) != set(requests)
+                        or any(requests.get(key) != paths for key, paths in unavailable.items())
+                        or (unavailable and (not discovery.get('contents_indexes')
+                            or unavailable != getattr(pool, 'native_unavailable', {})))
                         or sorted(providers) != discovery['missing']
                         or any(row.get('observed_paths') != requests[key] or not set(row['paths']) <= set(requests[key])
                                for key, row in providers.items())):
@@ -11603,7 +11704,12 @@ def main(argv=None):
     request_file = repo_root/'native-requests.json'
     if request_file.is_symlink() or not request_file.is_file() or request_file.stat().st_uid != 0 or request_file.stat().st_mode & 0o222:
         raise RuntimeError('unsealed native requirement input')
-    native_requests = _native_requirement_paths(json.loads(request_file.read_bytes()))
+    request_batch = json.loads(request_file.read_bytes())
+    if set(request_batch) != {'requirements', 'optional'}:
+        raise RuntimeError('invalid sealed native lookup batch')
+    request_batch = _native_request_batch(**request_batch)
+    native_requests = request_batch['requirements']
+    native_optional = request_batch['optional']
     adapter=repo_root/'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
     pins=json.loads((adapter/'pins.json').read_bytes())
     if digest(adapter/'contract.json')!=pins['contract_sha256']:
@@ -12029,14 +12135,18 @@ def main(argv=None):
     early_roots = base_roots | direct_roots
     early_suppressed = {task for result in static_results for task in result[4]}
     _write_apt_policy(stage, base_roots, direct_roots, early_suppressed)
-    apt_inputs = {'native_requests': native_requests, 'declared': sorted(early_roots),
+    apt_inputs = {'native_requests': native_requests, 'native_optional': native_optional, 'declared': sorted(early_roots),
                   'base_roots': sorted(base_roots - direct_roots),
                   'status_sha256': digest(repo_root / 'golden-dpkg-status')}
     _pool_progress('Signed Kali APT resolution', details=f'{len(early_roots)} declared packages')
     if args.reuse_sealed_from is None or not _restore_explored_apt(pool, args.reuse_sealed_from, apt_inputs):
-        apt_closure(pool, early_roots, native_requests=native_requests, base_roots=base_roots-direct_roots)
+        apt_closure(pool, early_roots, native_requests=native_requests, native_optional=native_optional, base_roots=base_roots-direct_roots)
     write_new(stage / 'metadata/apt-exploration-inputs.json', json.dumps(apt_inputs, sort_keys=True))
     closure = json.loads((stage/'metadata/apt-closure.json').read_bytes())
+    pool.native_unavailable = _native_requirement_paths(closure.get('native_discovery', {}).get('unavailable', {}))
+    if (not pool.native_unavailable.keys() <= set(native_optional)
+            or any(native_requests.get(key) != paths for key, paths in pool.native_unavailable.items())):
+        raise RuntimeError('signed APT lookup rejected a mandatory requirement')
     pool.native_inputs = _metadata_apt_inputs(pool, closure, [golden_target, *transaction_targets.values()])
     for retained in pool.checkpoint_sources:
         salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs)
@@ -12061,6 +12171,7 @@ def main(argv=None):
     requests={result[0]:result[7] for result in static_results if result[7] is not None}
     native_metadata={}
     observations = {}
+    required_native = set()
     if requests:
         _pool_progress('Native project metadata',0,len(requests),'projects')
         def resolve_native(item):
@@ -12079,7 +12190,7 @@ def main(argv=None):
                 try:
                     logical, value = _shared_future_result(future)
                 except _native_guest_module().NativeGuestRequired as demand:
-                    _persist_native_observation(pool, 'project:' + pending[future], demand, observations)
+                    _persist_native_observation(pool, 'project:' + pending[future], demand, observations, required_native)
                     continue
                 native_metadata[logical] = value
                 _pool_progress('Native project metadata',len(native_metadata),
@@ -12120,7 +12231,7 @@ def main(argv=None):
                   for field in ('pip_steps', 'pip_optional_steps', 'pip_build_steps') for key in plan[field]}
         acquire_pip_groups(pool, groups, metadata_only=environment - recipe)
     except _native_guest_module().NativeGuestRequired as demand:
-        _persist_native_observation(pool, 'pip:closure-batch', demand, observations)
+        _persist_native_observation(pool, 'pip:closure-batch', demand, observations, required_native)
     # Pin VCS inputs, resolve metadata from pyproject/setup.cfg/setup.py, and
     # propagate nested VCS references only to tasks that depend on them.
     vcs_frozen={};vcs_optional_failures={};vcs_npm_required=set()
@@ -12211,7 +12322,7 @@ def main(argv=None):
                 try:
                     deps, nested = _native_local_metadata(pool, target, folder, pinned, [], (), build_roots=build_steps)
                 except _native_guest_module().NativeGuestRequired as demand:
-                    _persist_native_observation(pool, 'vcs:' + value + ':' + fingerprint, demand, observations)
+                    _persist_native_observation(pool, 'vcs:' + value + ':' + fingerprint, demand, observations, required_native)
                     blocked = True
                     continue
                 deps_by_target[fingerprint]=(target,deps,build_steps)
@@ -12266,7 +12377,7 @@ def main(argv=None):
                     vcs_optional_failures[value]='optional VCS npm closure unavailable: '+str(exc)
         except _native_guest_module().NativeGuestRequired as demand:
             vcs_frozen.pop(value, None)
-            _persist_native_observation(pool, 'vcs:closure:' + value, demand, observations)
+            _persist_native_observation(pool, 'vcs:closure:' + value, demand, observations, required_native)
         except (RuntimeError,subprocess.CalledProcessError,OSError,ValueError) as exc:
             # Do not retain a freeze proof for a source whose required closure
             # could not be inspected. Optional `|| true` sources may fail exactly
@@ -12325,7 +12436,7 @@ def main(argv=None):
     if acquired_transactions!=conda_transaction_plan:
         raise RuntimeError('acquired Conda transaction identities differ from prevalidated lock')
     if observations:
-        raise _native_guest_module().NativeGuestRequired(observations)
+        raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
     _native_close(pool)
     with (Path(__file__).resolve().parents[1] / 'config/preparation.toml').open('rb') as stream:
         bootstrap=tomllib.load(stream)['bootstrap']
@@ -12403,7 +12514,8 @@ def _pool_cli_entry():
         report = _native_requirement_paths(exc.requirements)
         if not report:
             raise RuntimeError('empty metadata native observation') from exc
-        write_new(_NATIVE_STAGE/'metadata/target-metadata-native.json', json.dumps(report, sort_keys=True))
+        write_new(_NATIVE_STAGE/'metadata/target-metadata-native.json',
+                  json.dumps(_native_request_batch(report, exc.optional), sort_keys=True))
         if _POOL_PROGRESS is not None:
             _POOL_PROGRESS.finish()
         raise SystemExit(_native_guest_module().NATIVE_METADATA_EXIT_CODE)

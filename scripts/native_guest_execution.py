@@ -119,9 +119,15 @@ NATIVE_METADATA_EXIT_CODE = 76
 
 
 class NativeGuestRequired(BaseException):
-    def __init__(self, requirements):
+    def __init__(self, requirements, *, optional=(), detail=None, context=None, header_failures=()):
         super().__init__('target metadata native dependency resolution required')
         self.requirements = requirements
+        self.optional = frozenset(optional)
+        self.detail = detail
+        self.context = context
+        self.header_failures = tuple(header_failures)
+        if not self.optional <= requirements.keys():
+            raise ValueError('optional native lookups lack requirements')
 
 
 class NativeSourceCompilationRejected(RuntimeError):
@@ -227,9 +233,10 @@ class NativeGuestClient:
                                 if capture_build_requirements:
                                     return result['build_requirements']
                                 return (job / 'stdout').read_bytes()
-                            if result.get('requirements'):
-                                raise NativeGuestRequired(result['requirements'])
                             detail = 'target metadata command failed: ' + result['error']
+                            if result.get('requirements'):
+                                raise NativeGuestRequired(result['requirements'], detail=detail,
+                                    context=request['context'], header_failures=result.get('header_failures', ()))
                             if 'compiler_rejection' in result:
                                 diagnostic = result['compiler_rejection']
                                 if not isinstance(diagnostic, str) or not diagnostic:
@@ -386,6 +393,8 @@ def execute(job):
         if isinstance(exc, pool._native_guest_module().NativeSourceCompilationRejected):
             result['compiler_rejection'] = exc.diagnostic
         if request['metadata_build'] and request['interpreter'] is not None:
+            if getattr(exc, 'header_failures', ()):
+                result['header_failures'] = exc.header_failures
             observations = getattr(exc, 'native_observations', None)
             if observations:
                 try:

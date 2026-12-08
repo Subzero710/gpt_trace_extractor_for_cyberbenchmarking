@@ -830,6 +830,17 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     assert 'fixture.c:' in error.value.diagnostic
     assert 'expected identifier' in error.value.diagnostic or 'cannot use keyword' in error.value.diagnostic
     assert not active
+    missing_header = 'fixture-native-' + hashlib.sha256(str(tmp_path).encode()).hexdigest() + '.h'
+    backend_file.write_text(original_backend.replace(
+        'struct fixture { int present; }; int f(struct fixture *p) { return p->absent; }',
+        '#include <' + missing_header + '>'))
+    with pytest.raises(transport.NativeGuestRequired) as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert error.value.context == build_runtime['_native_source_context']
+    assert not error.value.optional
+    assert {pool._source_header_name(line) for line in error.value.header_failures} == {missing_header}
+    assert pool._source_native_rejection(error.value.requirements, error.value.header_failures)
+    assert not active
     backend_file.write_text(original_backend.split('def build_wheel(')[0].replace(
         'def get_requires_for_build_wheel(config_settings=None):\n    return []',
         'def get_requires_for_build_wheel(config_settings=None):\n'
@@ -893,10 +904,11 @@ def test_native_metadata_exception_is_preserved_across_worker_entry(tmp_path, mo
     identity = 'header:fixture.h@'+hashlib.sha256(json.dumps(paths,separators=(',',':')).encode()).hexdigest()
     requirements = {identity:paths}
     def fail():
-        raise transport.NativeGuestRequired(requirements)
+        raise transport.NativeGuestRequired(requirements, optional=requirements)
     monkeypatch.setattr(pool,'main',fail)
     monkeypatch.setattr('sys.argv',['superbench_pool.py'])
     with pytest.raises(SystemExit) as failure:
         pool._pool_cli_entry()
     assert failure.value.code == transport.NATIVE_METADATA_EXIT_CODE
-    assert json.loads((stage/'metadata/target-metadata-native.json').read_bytes()) == requirements
+    assert json.loads((stage/'metadata/target-metadata-native.json').read_bytes()) == {
+        'requirements': requirements, 'optional': [identity]}

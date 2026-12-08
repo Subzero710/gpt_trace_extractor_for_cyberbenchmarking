@@ -117,7 +117,7 @@ def _copy_fetch_sources(repository, snapshot, expected_sources):
         target.chmod(0o444)
 
 
-def stage_fetch_sources(manager, pool_root, operation_id=None, attempt=None, golden_dependency=None, *, expected_sources=None, native_requests=None, exploration_round=0):
+def stage_fetch_sources(manager, pool_root, operation_id=None, attempt=None, golden_dependency=None, *, expected_sources=None, native_requests=None, native_optional=(), exploration_round=0):
     """Copy exact worker inputs plus the verified dependency target into a sealed snapshot."""
     repository = manager.source_root.resolve(strict=True)
     expected_sources = pool_contract(repository)['fetch_sources'] if expected_sources is None else expected_sources
@@ -193,7 +193,7 @@ def stage_fetch_sources(manager, pool_root, operation_id=None, attempt=None, gol
     if not status:
         raise RuntimeError('empty Golden dpkg status')
     for name, data in (('golden-dpkg-status', status),
-                       ('native-requests.json', canonical(native_requests if native_requests is not None else {}) + b"\n")):
+                       ('native-requests.json', canonical(_native_request_batch(manager, native_requests if native_requests is not None else {}, native_optional)) + b"\n")):
         exported = snapshot / name
         with exported.open('xb') as stream:
             stream.write(data)
@@ -921,7 +921,7 @@ class PreparationManager:
                     "scope": JobScope.create(operation_id, attempt),
                     "publication_verified": previous.get("publication_verified") if previous else None,
                     "built_generation": previous.get("built_generation") if previous else None,
-                    **({key: previous[key] for key in ('native_requests', 'exploration_round', 'exploration_retained',
+                    **({key: previous[key] for key in ('native_requests', 'native_optional', 'exploration_round', 'exploration_retained',
                                      'exploration_candidate', 'exploration_donor', 'exploration_proof',
                                      'exploration_build', 'exploration_sealing', 'exploration_observations',
                                      'acquisition_candidate', 'acquisition_plan', 'integration_progress')
@@ -1295,16 +1295,23 @@ def _integration_progress(prior, stage, completed=None, total=None, unit='', det
 
 
 class NativeResolutionRequired(RuntimeError):
-    def __init__(self, requirements, *, retained=None):
+    def __init__(self, requirements, *, retained=None, optional=()):
         super().__init__('exploration observed unsatisfied native requirements')
         self.requirements = requirements
         self.retained = retained
+        self.optional = optional
 
 
 def _native_requirements(manager, requirements):
     import runpy
     adapter = manager.source_root / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
     return runpy.run_path(str(adapter/'os_packages.py'))['native_requirement_paths'](requirements)
+
+
+def _native_request_batch(manager, requirements, optional):
+    import runpy
+    adapter = manager.source_root / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    return runpy.run_path(str(adapter/'os_packages.py'))['native_request_batch'](requirements, optional)
 
 
 def _exploration_suffix(round_number):
@@ -1347,19 +1354,23 @@ def _candidate_inventory(root, state, candidate):
 def _record_native_exploration(manager, state, demand, *, retained=None):
     if any(member['pid'] != os.getpid() for member in JobScope.members(state)) or manager._containers(state):
         raise RuntimeError('native exploration requires all guest descendants to be stopped')
-    discovered = _native_requirements(manager, demand.requirements)
+    batch = _native_request_batch(manager, demand.requirements, demand.optional)
+    discovered = batch['requirements']
     with manager.lock():
         current = manager._read(state['operation_id'])
         if (current['attempt'] != state['attempt'] or current.get('acquisition_plan') is not None
                 or current.get('exploration_proof') is not None):
             raise RuntimeError('native requirement belongs to a closed exploration')
-        prior = _native_requirements(manager, current.get('native_requests', {}))
+        prior_batch = _native_request_batch(manager, current.get('native_requests', {}), current.get('native_optional', ()))
+        prior = prior_batch['requirements']
         if any(key in prior and prior[key] != paths for key, paths in discovered.items()):
             raise RuntimeError('target native observation changed an existing lookup') from demand
         merged = {**prior, **discovered}
-        if merged == prior:
+        mandatory = (prior.keys() - set(prior_batch['optional'])) | (discovered.keys() - set(batch['optional']))
+        optional = sorted(merged.keys() - mandatory)
+        if merged == prior and optional == prior_batch['optional']:
             raise RuntimeError('native exploration made no progress: ' + ', '.join(sorted(discovered))) from demand
-        updated = {**current, 'phase': 'running', 'native_requests': merged,
+        updated = {**current, 'phase': 'running', 'native_requests': merged, 'native_optional': optional,
                    'exploration_round': current.get('exploration_round', 0) + 1}
         candidate = updated.pop('exploration_candidate', None)
         if candidate is not None:
@@ -2125,10 +2136,13 @@ def _explore_preparation(manager, state, root, account, migration):
     if state.get('exploration_proof') is not None or state.get('acquisition_plan') is not None:
         raise RuntimeError('cannot reopen completed exploration')
     if migration is not None and not state.get('native_requests'):
-        prior = _native_requirements(manager, migration[1].get('native_requests', {}))
-        if prior:
+        prior = _native_request_batch(manager, migration[1].get('native_requests', {}), migration[1].get('native_optional', ()))
+        # Cross-revision migration transports admitted artifacts, not negative
+        # judgments about an exploratory source in another resolver revision.
+        requested = {key: paths for key, paths in prior['requirements'].items() if key not in prior['optional']}
+        if requested:
             with manager.lock():
-                state = {**manager._read(state['operation_id']), 'native_requests': prior}
+                state = {**manager._read(state['operation_id']), 'native_requests': requested, 'native_optional': []}
                 manager._write(state)
     while True:
         try:
@@ -2175,6 +2189,7 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
             manager, root, state['operation_id'], state['attempt'],
             state['compatibility']['golden_dependency'], expected_sources=current['fetch_sources'],
             native_requests=_native_requirements(manager, state.get('native_requests', {})),
+            native_optional=state.get('native_optional', ()),
             exploration_round=state.get('exploration_round', 0))
     except BaseException:
         controls = tomllib.loads((manager.source_root / 'config/preparation.toml').read_text())['acquisition']
@@ -2203,9 +2218,12 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
             if (report_path.is_symlink() or not report_path.is_file()
                     or report_path.stat().st_uid != account.pw_uid or report_path.stat().st_size > 1048576):
                 raise RuntimeError('missing or unsafe target metadata native requirement report')
-            requested = _native_requirements(manager, json.loads(report_path.read_bytes()))
+            report = json.loads(report_path.read_bytes())
+            if set(report) != {'requirements', 'optional'}:
+                raise RuntimeError('invalid target native lookup batch')
+            report = _native_request_batch(manager, **report)
             remove_fetch_sources(source_root)
-            raise NativeResolutionRequired(requested, retained=stage.name)
+            raise NativeResolutionRequired(report['requirements'], retained=stage.name, optional=report['optional'])
         raise subprocess.CalledProcessError(exitcode, (str(program),))
     # Package build backends may spawn children. A successful downloader exit
     # cannot authorize publication while any descendant can still write bytes.

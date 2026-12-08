@@ -613,3 +613,70 @@ def test_source_compilation_language_diagnostics(message):
 ])
 def test_nonlanguage_failures_are_not_source_rejections(diagnostic):
     assert not pool._source_compilation_error(diagnostic)
+
+
+@pytest.mark.parametrize('context_matches,diagnostics_match', [(False, True), (True, False), (True, True)])
+def test_alternative_native_failure_requires_actual_source_and_signed_absence(candidate, monkeypatch, context_matches, diagnostics_match):
+    env = target()
+    candidate.operation_id = 'a' * 64
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'fixture': 'sealed'})
+    monkeypatch.setattr(pool, '_native_pool_runtime', lambda _: {})
+    row = {**record('extension', '1'), 'kind': 'sdist'}
+    other = {**row, 'version': '2'}
+    paths = ['usr/include/fixture.h']
+    key = 'header:fixture.h@' + hashlib.sha256(json.dumps(paths, separators=(',', ':')).encode()).hexdigest()
+    requirements = {key: paths}
+    diagnostic = 'src/fixture.c:1:2: fatal error: fixture.h: No such file or directory'
+    transport = pool._native_guest_module()
+    calls = []
+    def fail(*args):
+        calls.append(args[-1])
+        raise transport.NativeGuestRequired(requirements, detail='compiler failed',
+            context=pool._native_source_build_context(env, row if context_matches else other),
+            header_failures=[diagnostic] if diagnostics_match else [])
+    monkeypatch.setattr(pool, '_native_source_wheel', fail)
+    with pytest.raises(transport.NativeGuestRequired) as first:
+        pool._prove_pip_source_compilation(candidate, env, row)
+    eligible = context_matches and diagnostics_match
+    assert first.value.optional == (frozenset(requirements) if eligible else frozenset())
+    assert len(list((candidate.stage/'metadata/source-compilations').glob('*.json'))) == int(eligible)
+    candidate.native_unavailable = requirements
+    if not eligible:
+        with pytest.raises(transport.NativeGuestRequired) as second:
+            pool._prove_pip_source_compilation(candidate, env, row)
+        assert not second.value.optional
+        assert not list((candidate.stage/'metadata/source-compilations').glob('*.json'))
+        return
+    assert pool._prove_pip_source_compilation(candidate, env, row) == diagnostic
+    assert pool._prove_pip_source_compilation(candidate, env, row) == diagnostic
+    assert len(calls) == 1
+    assert len(list((candidate.stage/'metadata/source-compilations').glob('*.json'))) == 1
+    candidate.native_unavailable = {**requirements, 'header:unrelated.h': ['usr/include/unrelated.h']}
+    assert pool._prove_pip_source_compilation(candidate, env, row) == diagnostic
+    assert len(calls) == 1
+    candidate.native_unavailable = {}
+    with pytest.raises(transport.NativeGuestRequired) as repeated:
+        pool._prove_pip_source_compilation(candidate, env, row)
+    assert repeated.value.optional == frozenset(requirements)
+    assert len(calls) == 1
+    # A different installed native context cannot inherit the prior failure.
+    candidate.native_inputs = 'c' * 64
+    with pytest.raises(transport.NativeGuestRequired):
+        pool._prove_pip_source_compilation(candidate, env, row)
+    assert len(calls) == 2
+
+
+
+def test_mandatory_native_observation_overrides_exploratory_lookup(candidate):
+    transport = pool._native_guest_module()
+    requirements = {'header:fixture.h': ['usr/include/fixture.h']}
+    aggregate, mandatory = {}, set()
+    pool._persist_native_observation(candidate, 'alternative',
+        transport.NativeGuestRequired(requirements, optional=requirements), aggregate, mandatory)
+    assert aggregate.keys() - mandatory == requirements.keys()
+    pool._persist_native_observation(candidate, 'required',
+        transport.NativeGuestRequired(requirements), aggregate, mandatory)
+    assert aggregate.keys() - mandatory == set()
+    pool._persist_native_observation(candidate, 'alternative-again',
+        transport.NativeGuestRequired(requirements, optional=requirements), aggregate, mandatory)
+    assert aggregate.keys() - mandatory == set()

@@ -506,3 +506,28 @@ def test_composition_seals_selected_cache_with_existing_disk_chain(tmp_path, mon
     assert json.loads((final / 'resolved-inputs.json').read_bytes())['selected_recipe_scopes'] == selected
     assert builder.compose_generation(witness.root, witness.base, local.ROOT, witness.generation,
                                       selected, proof, inventory) == generation
+
+
+
+def test_native_round_preserves_mandatory_precedence_across_requests(monkeypatch):
+    import contextlib
+    from pathlib import Path
+    from types import SimpleNamespace
+    from workstation_broker import preparation as broker
+    state = {'operation_id': 'a' * 64, 'attempt': 1, 'phase': 'running'}
+    manager = SimpleNamespace(source_root=Path(__file__).resolve().parents[2],
+        lock=contextlib.nullcontext, _read=lambda _: state.copy(),
+        _write=lambda updated: state.update(updated), _containers=lambda _: [])
+    monkeypatch.setattr(broker.JobScope, 'members', lambda _: [])
+    requests = {'header:fixture.h': ['usr/include/fixture.h']}
+    exploratory = broker.NativeResolutionRequired(requests, optional=list(requests))
+    first = broker._record_native_exploration(manager, state.copy(), exploratory)
+    assert first['native_optional'] == list(requests)
+    assert first['exploration_round'] == 1
+    mandatory = broker.NativeResolutionRequired(requests)
+    second = broker._record_native_exploration(manager, first, mandatory)
+    assert second['native_optional'] == []
+    assert second['native_requests'] == requests
+    assert second['exploration_round'] == 2
+    with pytest.raises(RuntimeError, match='made no progress'):
+        broker._record_native_exploration(manager, second, exploratory)
