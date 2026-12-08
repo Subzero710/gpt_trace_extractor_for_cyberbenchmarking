@@ -554,13 +554,16 @@ def test_alternative_source_rejection_prunes_all_consumers_and_orphan_build_grou
     assert candidates['other'] == [choice([wheel]), choice([source])]
 
 
-def test_source_compilation_rejection_is_bound_to_exact_inputs(candidate, monkeypatch):
+@pytest.mark.parametrize('diagnostic', [
+    "src/fixture.c:1:2: error: 'struct fixture' has no member named 'missing'",
+    "src/fixture.h:11:15: error: cannot use keyword ‘false’ as enumeration constant",
+])
+def test_source_compilation_rejection_is_bound_to_exact_inputs(candidate, monkeypatch, diagnostic):
     env = target()
     candidate.operation_id = 'a' * 64
     monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'fixture': 'sealed'})
     monkeypatch.setattr(pool, '_native_pool_runtime', lambda _: {})
     row = {**record('extension', '1'), 'kind': 'sdist'}
-    diagnostic = "src/fixture.c:1:2: error: 'struct fixture' has no member named 'missing'"
     rejected = pool._native_guest_module().NativeSourceCompilationRejected
     def reject(*args):
         raise rejected(diagnostic, 'fixture build failed')
@@ -579,3 +582,34 @@ def test_source_compilation_rejection_is_bound_to_exact_inputs(candidate, monkey
     monkeypatch.setattr(pool, '_native_source_wheel', lambda *args: (None, 'b'*64))
     assert pool._prove_pip_source_compilation(candidate, env, {**row, 'version': '2'}) is None
     assert len(list((candidate.stage/'metadata/source-compilations').glob('*.json'))) == 2
+
+
+@pytest.mark.parametrize('message', [
+    "‘struct example’ has no member named ‘absent’",
+    "no member named 'absent' in 'struct example'",
+    "cannot use keyword ‘false’ as enumeration constant",
+    "expected identifier before 'false'",
+    "expected ‘;’, identifier or ‘(’ before ‘bool’",
+    "expected expression before ‘;’ token",
+    "expected identifier",
+    "conflicting types for ‘fixture’; have ‘double(int)’",
+    "incompatible types when returning type ‘struct example’ but ‘int’ was expected",
+    "too few arguments to function ‘fixture’",
+    "‘fixture’ undeclared (first use in this function)",
+])
+def test_source_compilation_language_diagnostics(message):
+    assert pool._source_compilation_error('  src/fixture.h:11:15: error: ' + message)
+
+
+@pytest.mark.parametrize('diagnostic', [
+    'src/fixture.c:1:2: fatal error: missing.h: No such file or directory',
+    'src/fixture.c:1:2: error: unable to open output file: No space left on device',
+    'src/fixture.c:1:2: error: writing to /tmp/fixture: Input/output error',
+    'src/fixture.c:1:2: error: expected response before timeout',
+    'src/fixture.c:1:2: warning: expected identifier',
+    'gcc: internal compiler error: Killed (program cc1)',
+    'error: command "/usr/bin/gcc" failed with exit code 1',
+    'TimeoutError: compiler exceeded deadline',
+])
+def test_nonlanguage_failures_are_not_source_rejections(diagnostic):
+    assert not pool._source_compilation_error(diagnostic)

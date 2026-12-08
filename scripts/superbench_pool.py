@@ -7149,7 +7149,7 @@ def _prove_pip_source_compilation(pool, target, record):
             (set(previous) == {'inputs', 'wheel_sha256'} and SHA.fullmatch(previous['wheel_sha256']))
             or (set(previous) == {'inputs', 'compiler_rejection'}
                 and isinstance(previous['compiler_rejection'], str)
-                and _source_member_error(previous['compiler_rejection']))))
+                and _source_compilation_error(previous['compiler_rejection']))))
         if not valid:
             raise RuntimeError('verified source compilation identity differs')
         if not (pool.stage / checkpoint).is_file():
@@ -7158,7 +7158,7 @@ def _prove_pip_source_compilation(pool, target, record):
     try:
         _, sha = _native_source_wheel(pool, target, _native_pool_runtime(pool), record)
     except _native_guest_module().NativeSourceCompilationRejected as exc:
-        if not _source_member_error(exc.diagnostic):
+        if not _source_compilation_error(exc.diagnostic):
             raise RuntimeError('invalid source compilation rejection evidence') from exc
         if operation is not None:
             write_new(pool.stage / checkpoint, _planned_json({'inputs': identity, 'compiler_rejection': exc.diagnostic}))
@@ -7168,10 +7168,25 @@ def _prove_pip_source_compilation(pool, target, record):
     return None
 
 
-def _source_member_error(line):
-    # GCC/Clang source-level member lookup diagnostics, not missing files or
-    # tools. Keep this deliberately narrower than arbitrary backend failures.
-    return re.fullmatch(r"\s*[^\n]+:\d+:\d+: error: (?:[^\n]+ has no member named [^\n]+|no member named [^\n]+ in [^\n]+)\s*", line) is not None
+def _source_compilation_error(line):
+    # Admit only source-located language diagnostics. Missing files, tool
+    # failures, compiler crashes and other unclassified errors are not
+    # negative compilation witnesses.
+    match = re.fullmatch(r"\s*[^\n]+:\d+:\d+: error: ([^\n]+)", line.strip())
+    if match is None:
+        return False
+    message = match[1]
+    return any(re.fullmatch(pattern, message) for pattern in (
+        r".+ has no member named .+",
+        r"no member named .+ in .+",
+        r"cannot use keyword .+ as .+",
+        r"expected .+ before ['‘].+['’](?: token)?",
+        r"expected (?:identifier|expression|unqualified-id)",
+        r"conflicting types for .+",
+        r"incompatible types when .+",
+        r"too (?:few|many) arguments to function .+",
+        r"['‘].+['’] undeclared \(first use in this function\)",
+    ))
 
 
 def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=False):
@@ -7238,7 +7253,7 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                     if re.fullmatch(r'Building wheel for .+: started', text):
                         building_wheel = True
                         compiler_rejection = None
-                    elif building_wheel and _source_member_error(text) and compiler_rejection is None:
+                    elif building_wheel and _source_compilation_error(text) and compiler_rejection is None:
                         compiler_rejection = text
                     elif building_wheel and (finished := re.fullmatch(
                             r"Building wheel for .+ finished with status '(done|error)'", text)):

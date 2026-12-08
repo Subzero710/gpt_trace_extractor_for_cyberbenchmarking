@@ -821,7 +821,16 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     assert 'has no member named' in error.value.diagnostic
     assert not active
     backend_file = source/'fixture_backend.py'
-    backend_file.write_text(backend_file.read_text().split('def build_wheel(')[0].replace(
+    original_backend = backend_file.read_text()
+    backend_file.write_text(original_backend.replace(
+        'struct fixture { int present; }; int f(struct fixture *p) { return p->absent; }',
+        'enum {switch};'))
+    with pytest.raises(transport.NativeSourceCompilationRejected) as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert 'fixture.c:' in error.value.diagnostic
+    assert 'expected identifier' in error.value.diagnostic or 'cannot use keyword' in error.value.diagnostic
+    assert not active
+    backend_file.write_text(original_backend.split('def build_wheel(')[0].replace(
         'def get_requires_for_build_wheel(config_settings=None):\n    return []',
         'def get_requires_for_build_wheel(config_settings=None):\n'
         '    subprocess.run(["gcc", "-c", "fixture.c", "-o", "fixture.o"], check=False)\n'
