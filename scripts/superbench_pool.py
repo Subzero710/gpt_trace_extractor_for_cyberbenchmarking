@@ -4408,14 +4408,17 @@ def _locked_conda_volume(pool, entries):
     return volume
 
 
-def _acquire_conda_archives(pool, artifacts, references, *, category):
+def _acquire_conda_archives(pool, artifacts, references, *, category, volume=None):
     """Durably admit immutable historical archive bytes before using them."""
     missing=[sha for sha in sorted(references)
              if not (pool.objects/sha[:2]/sha).is_file()]
     print('[pool] Conda archives: ' + str(len(references)) + ' unique archives for ' + category, flush=True)
     if _POOL_PROGRESS is not None:
-        entries = {sha: (artifacts[sha]['url'],pool.stage/'downloads'/('conda-'+sha)) for sha in references}
-        volume = _sha_archive_plan(pool, entries, 'Conda archives',measured=getattr(pool,'conda_volume',None))
+        if volume is None:
+            entries = {sha: (artifacts[sha]['url'],pool.stage/'downloads'/('conda-'+sha)) for sha in references}
+            volume = _sha_archive_plan(pool, entries, 'Conda archives',measured=getattr(pool,'conda_volume',None))
+        if set(volume) != set(references) or {sha for sha, row in volume.items() if not row['cached']} != set(missing):
+            raise RuntimeError('Conda archive acquisition differs from measured population')
         _begin_download_phase(pool,'Conda archives',volume)
     progress=_CondaTransferProgress(len(references),len(references)-len(missing),
                                     _conda_progress_interval())
@@ -8062,7 +8065,8 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
     references = {sha: ['historical'] for sha in artifacts}
     entries = {sha: (record['url'], pool.stage / 'downloads' / ('conda-' + sha)) for sha, record in artifacts.items()}
     pool.conda_volume = _locked_conda_volume(pool, entries)
-    _acquire_conda_archives(pool, artifacts, references, category='conda-exploration')
+    _acquire_conda_archives(pool, artifacts, references, category='conda-exploration',
+                            volume=pool.conda_volume)
     conda = _native_bootstrap(pool, runtime)
     archive_root = runtime['root'] / 'archives'
     archive_root.mkdir(exist_ok=True)

@@ -364,3 +364,67 @@ def test_abi_probe_reports_real_missing_soname_without_rejecting_archive(tmp_pat
     assert abi.probe(loader, program, {'PATH': os.environ['PATH'], 'LD_LIBRARY_PATH': str(tmp_path)},
                      {program: {'consumer'}}, missing_probe=observed, search_paths=True) == demand
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('cached', [True, False])
+def test_conda_exploration_measures_archive_population_once(tmp_path, monkeypatch, cached):
+    import io
+    import time
+    import distributed
+    import superbench_pool as pool
+
+    lock, *_ = exploration_fixture()
+    stage = tmp_path / 'stage'
+    (stage / 'downloads').mkdir(parents=True)
+    (stage / 'metadata').mkdir()
+    candidate = pool.Pool(stage)
+    candidate.conda_lock = lock
+    payloads = {row['url']: '-'.join(row[key] for key in ('name', 'version', 'build')).encode()
+                for row in lock['artifacts'].values()}
+    for sha, row in lock['artifacts'].items():
+        if cached or sha != next(iter(lock['artifacts'])):
+            path = candidate.objects / sha[:2] / sha
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(payloads[row['url']])
+    measured = []
+    def length(url):
+        measured.append(url)
+        return len(payloads[url])
+    transferred = []
+    def transfer(url, path, *, sha, on_block):
+        transferred.append(url)
+        data = payloads[url]
+        assert hashlib.sha256(data).hexdigest() == sha
+        path.write_bytes(data)
+        on_block(len(data))
+        return sha
+    monkeypatch.setattr(pool, '_archive_content_length', length)
+    monkeypatch.setattr(pool, 'fetch', transfer)
+    progress = pool._PoolProgress(io.StringIO(), tty=False, interval=1,
+        progress_path=stage / 'metadata/fetch-progress.json', operation_id='a'*64)
+    bar = distributed._FetchBar(io.StringIO(), window_seconds=2)
+    snapshots = []
+    original_publish = progress._publish_snapshot
+    def publish(*args, **kwargs):
+        original_publish(*args, **kwargs)
+        current = progress.last_snapshot_value
+        if current != (snapshots[-1] if snapshots else None):
+            bar._observe(current, time.monotonic())
+            snapshots.append(current)
+    monkeypatch.setattr(progress, '_publish_snapshot', publish)
+    monkeypatch.setattr(pool, '_POOL_PROGRESS', progress)
+    # Exercise the actual exploration entry point, stopping at the VM boundary.
+    class BootstrapReached(Exception):
+        pass
+    def bootstrap(*args):
+        raise BootstrapReached()
+    monkeypatch.setattr(pool, '_native_bootstrap', bootstrap)
+    with pytest.raises(BootstrapReached):
+        pool._explore_conda_abi(candidate, 'b'*64, {}, {}, {})
+    counts = [row['completed'] for row in snapshots if row['stage'] == 'Conda archives size discovery']
+    assert counts == list(range(len(lock['artifacts']) + 1))
+    expected = [] if cached else [next(iter(lock['artifacts'].values()))['url']]
+    assert measured == transferred == expected
+    assert set(candidate.links) == set(lock['artifacts'])
+    manifest = json.loads((stage / 'metadata/conda-volume.json').read_bytes())
+    assert manifest['sizes'] == {sha: len(payloads[row['url']]) for sha, row in lock['artifacts'].items()}
