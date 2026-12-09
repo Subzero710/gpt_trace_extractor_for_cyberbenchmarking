@@ -31,10 +31,10 @@ def test_waiter_survives_an_owner_longer_than_one_operation(tmp_path):
     pip_object.write_bytes(pip_content)
     lock = {
         'artifacts': {
-            sha: {'name': 'python', 'version': version,
-                  'url': 'https://example.invalid/locked-python.conda'},
-            pip_sha: {'name': 'pip', 'version': '1',
-                      'url': 'https://example.invalid/locked-pip.conda'}},
+            sha: {'name': 'python', 'version': version, 'build': '0', 'sha256': sha,
+                  'url': f'https://example.invalid/python-{version}-0.conda'},
+            pip_sha: {'name': 'pip', 'version': '1', 'build': '0', 'sha256': pip_sha,
+                      'url': 'https://example.invalid/pip-1-0.conda'}},
         'environments': {'target': {'transactions': [
             {'key': 'target', 'packages': [sha, pip_sha]}]}},
     }

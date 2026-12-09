@@ -169,15 +169,15 @@ def test_locked_conda_downloads_overlap_but_prefix_mutations_do_not(tmp_path, re
     shared_path = objects / shared_sha[:2] / shared_sha
     shared_path.parent.mkdir(exist_ok=True)
     shared_path.write_bytes(shared_content)
-    artifacts[shared_sha] = {'name': 'pip', 'version': '1',
-                             'url': 'https://example.invalid/pip.conda'}
+    artifacts[shared_sha] = {'name': 'pip', 'version': '1', 'build': '0', 'sha256': shared_sha,
+                             'url': 'https://example.invalid/pip-1-0.conda'}
     target_rows = []
     for name, version in [('alpha', '3.11.11'), ('beta', '3.12.12')]:
         content = name.encode()
         sha = hashlib.sha256(content).hexdigest()
         target_rows.append((sha, version))
-        item = {'name': 'python', 'version': version,
-                'url': 'https://example.invalid/' + name + '.conda'}
+        item = {'name': 'python', 'version': version, 'build': '0', 'sha256': sha,
+                'url': f'https://example.invalid/python-{version}-0.conda'}
         artifacts[sha] = item
         destination = objects / sha[:2] / sha
         destination.parent.mkdir()
@@ -287,8 +287,8 @@ def conda_transaction_inputs(tmp_path, monkeypatch):
         path = candidate.objects / sha[:2] / sha
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
-        artifacts[sha] = {'name': name, 'version': '1.0',
-                          'url': 'https://example.invalid/' + name + '.conda'}
+        artifacts[sha] = {'name': name, 'version': '1.0', 'build': '0', 'sha256': sha,
+                          'url': f'https://example.invalid/{name}-1.0-0.conda'}
     python, pip, extra = artifacts
     transactions = {'one': [python, pip], 'two': [python, pip, extra]}
     candidate.conda_lock = {'artifacts': artifacts, 'environments': {
