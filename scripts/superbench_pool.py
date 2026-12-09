@@ -4408,17 +4408,11 @@ def _locked_conda_volume(pool, entries):
     return volume
 
 
-def acquire_locked_conda(pool,lock):
-    """Download and DURABLY publish each verified Conda artifact immediately."""
-    artifacts=lock['artifacts'];references=defaultdict(set)
-    for env,row in lock['environments'].items():
-        for transaction in row['transactions']:
-            for sha in transaction['packages']:references[sha].add(transaction['key'])
+def _acquire_conda_archives(pool, artifacts, references, *, category):
+    """Durably admit immutable historical archive bytes before using them."""
     missing=[sha for sha in sorted(references)
              if not (pool.objects/sha[:2]/sha).is_file()]
-    print('[pool] Conda lock: '+str(len(lock['environments']))+' environments, '
-          +str(sum(len(row['transactions']) for row in lock['environments'].values()))
-          +' transactions, '+str(len(references))+' unique archives',flush=True)
+    print('[pool] Conda archives: ' + str(len(references)) + ' unique archives for ' + category, flush=True)
     if _POOL_PROGRESS is not None:
         entries = {sha: (artifacts[sha]['url'],pool.stage/'downloads'/('conda-'+sha)) for sha in references}
         volume = _sha_archive_plan(pool, entries, 'Conda archives',measured=getattr(pool,'conda_volume',None))
@@ -4434,7 +4428,7 @@ def acquire_locked_conda(pool,lock):
             if actual!=sha:raise RuntimeError('Conda lock download identity changed')
             # Registration MUST precede raw.unlink() and completion accounting.
             # No other download needs to succeed for these bytes to be reusable.
-            pool.put(raw,'conda',sorted(references[sha])[0],verified_sha=sha,durable=True)
+            pool.put(raw,category,sorted(references[sha])[0],verified_sha=sha,durable=True)
             raw.unlink()
         except BaseException:
             progress.finish(False)
@@ -4467,7 +4461,16 @@ def acquire_locked_conda(pool,lock):
     for sha in sorted(references):
         item=artifacts[sha]
         for identity in sorted(references[sha]):
-            pool.download(item['url'],'conda',identity,sha=sha)
+            pool.download(item['url'],category,identity,sha=sha)
+
+
+def acquire_locked_conda(pool,lock):
+    """Download and DURABLY publish each verified Conda artifact immediately."""
+    artifacts=lock['artifacts'];references=defaultdict(set)
+    for env,row in lock['environments'].items():
+        for transaction in row['transactions']:
+            for sha in transaction['packages']:references[sha].add(transaction['key'])
+    _acquire_conda_archives(pool, artifacts, references, category='conda')
     plans={};base_python={}
     for env,row in sorted(lock['environments'].items()):
         keys=[]
@@ -6471,6 +6474,7 @@ def _native_pool_runtime(pool):
             'PIP_NO_INPUT': '1', 'PIP_INDEX_URL': 'https://pypi.org/simple',
             'PIP_CACHE_DIR': str(pip_cache),
             'CONDARC': '/dev/null', 'CONDA_PKGS_DIRS': str(client.local / 'conda-pkgs'),
+            'CONDA_OFFLINE': 'true', 'CONDA_NO_PLUGINS': 'true', 'CONDA_SOLVER': 'classic',
             'CONDA_ENVS_DIRS': str(client.local / 'envs'),
             'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
             'NPM_CONFIG_USERCONFIG': str(npm_configs['user']),
@@ -7937,8 +7941,7 @@ def _locked_metadata_transaction(pool, target):
     packages = matches[0]['packages']
     if pool.conda_lock['artifacts'][sha]['version'] != target.python_full_version:
         raise RuntimeError('locked native Python differs from target identity')
-    identity = hashlib.sha256(json.dumps(packages, separators=(',', ':')).encode()).hexdigest()
-    return key, packages, identity
+    return key, packages, _conda_transaction_identity(packages)
 
 
 def _scoped_metadata_apt_identity(closure, scope):
@@ -7976,12 +7979,141 @@ def _metadata_apt_inputs(pool, closure, targets):
             _, _, identity = _locked_metadata_transaction(pool, target)
             interpreter = _metadata_prefix(pool.native_guest.local, identity) / 'bin' / 'python'
             scope = native_scope('metadata', str(interpreter))
-        result[_target_fingerprint(target)] = _scoped_metadata_apt_identity(closure, scope)
+        native = _scoped_metadata_apt_identity(closure, scope)
+        if target.python_artifact_sha256 is not None:
+            native = hashlib.sha256(json.dumps([native, identity], separators=(',', ':')).encode()).hexdigest()
+        result[_target_fingerprint(target)] = native
     return {'legacy': legacy, 'targets': result}
 
 
 def _metadata_prefix(local, identity):
     return Path(local) / 'envs' / identity
+
+
+def _conda_archive_path(root, record):
+    return _conda_abi_module().archive_path(root, record)
+
+
+@functools.lru_cache(maxsize=1)
+def _conda_abi_module():
+    spec = importlib.util.spec_from_file_location('pool_conda_abi', Path(__file__).with_name('conda_abi_lock.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _conda_transaction_identity(packages):
+    return hashlib.sha256(json.dumps(packages, separators=(',', ':')).encode()).hexdigest()
+
+
+def _create_metadata_prefix(runtime, conda, packages, artifacts, version):
+    identity = _conda_transaction_identity(packages)
+    prefix = _metadata_prefix(runtime['guest_local'], identity)
+    explicit = [_conda_archive_path(runtime['root'] / 'archives', artifacts[sha]).as_uri() for sha in packages]
+    explicit_file = runtime['root'] / ('python-' + identity + '.explicit')
+    data = '@EXPLICIT\n' + '\n'.join(explicit) + '\n'
+    if explicit_file.exists():
+        if explicit_file.is_symlink() or explicit_file.read_text() != data:
+            raise RuntimeError('metadata Conda explicit input changed')
+    else:
+        write_new(explicit_file, data)
+    _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes',
+                 '--prefix', prefix, '--file', explicit_file], runtime, interpreter=conda.parent / 'python')
+    python = prefix / 'bin' / 'python'
+    actual = _native_run([python, '-c', 'import platform; print(platform.python_version())'],
+                         runtime, interpreter=python).decode().strip()
+    if actual != version:
+        raise RuntimeError('materialized locked interpreter has the wrong patch version')
+    _native_run([python, '-m', 'pip', '--version'], runtime, interpreter=python)
+    return python
+
+
+def _conda_abi_context(pool, lock_sha, closure):
+    # Bind checkpoints to the exact historical input, verifier and target OS.
+    # Per-environment private library additions do not invalidate unrelated scopes.
+    source = Path(__file__).resolve().parents[1]
+    adapter = source / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    native_scope = __import__('runpy').run_path(str(adapter / 'os_packages.py'))['native_scope']
+    policy = tomllib.loads((source / 'config/preparation.toml').read_text())
+    common = {'source_lock_sha256': lock_sha, 'golden': _golden_dependency(),
+              'bootstrap': policy['bootstrap'], 'budget': policy['acquisition']['conda_abi_max_attempts'],
+              'sources': {name: digest(source / name) for name in (
+                  'scripts/conda_abi_lock.py', 'scripts/superbench_pool.py', 'scripts/native_guest_execution.py',
+                  'infra/workstation/image/template_conda_trace.py',
+                  str((adapter / 'guest_runtime.py').relative_to(source)),
+                  str((adapter / 'os_packages.py').relative_to(source)))}}
+    contexts = {tx['key']: hashlib.sha256(json.dumps(
+        [common, env, tx, _scoped_metadata_apt_identity(closure, native_scope('environment', env))],
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        for env, row in pool.conda_lock['environments'].items() for tx in row['transactions']}
+    return common, contexts
+
+
+def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
+    abi = _conda_abi_module()
+    original = pool.conda_lock
+    artifacts = abi.historical_artifacts(original)
+    for sha, record in artifacts.items():
+        if (record.get('sha256') != sha or not SHA.fullmatch(sha)
+                or _validate_conda_lock_url(record['url'], record['name'], record['version'], record['build']) != record['url']):
+            raise RuntimeError('invalid historical Conda archive identity')
+    # All historical bytes are available to the isolated solver. They are
+    # retained as exploration provenance, not installed into the common image.
+    references = {sha: ['historical'] for sha in artifacts}
+    entries = {sha: (record['url'], pool.stage / 'downloads' / ('conda-' + sha)) for sha, record in artifacts.items()}
+    pool.conda_volume = _locked_conda_volume(pool, entries)
+    _acquire_conda_archives(pool, artifacts, references, category='conda-exploration')
+    conda = _native_bootstrap(pool, runtime)
+    archive_root = runtime['root'] / 'archives'
+    archive_root.mkdir(exist_ok=True)
+    for sha, record in sorted(artifacts.items()):
+        path = _conda_archive_path(archive_root, record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pool.link_verified_object(sha, path)
+    context, identities = _conda_abi_context(pool, lock_sha, closure)
+    budget = context['budget']
+    if type(budget) is not int or budget < 1:
+        raise RuntimeError('invalid Conda ABI search budget')
+    checkpoint_root = pool.stage / 'metadata/conda-abi-checkpoints'
+    checkpoint_root.mkdir()
+    completed = {}
+    for key, identity in sorted(identities.items()):
+        relative = Path('metadata/conda-abi-checkpoints') / (identity + '.json')
+        for origin in pool.checkpoint_sources:
+            path = origin / relative
+            if path.is_symlink() or not path.resolve().is_relative_to(origin.resolve()):
+                raise RuntimeError('unsafe retained Conda ABI checkpoint')
+            if path.is_file():
+                value = json.loads(path.read_bytes())
+                if value['identity'] != identity:
+                    raise RuntimeError('Conda ABI checkpoint identity changed')
+                completed[key] = value['receipt']
+                write_new(pool.stage / relative, path.read_bytes())
+                break
+    recipes = {key: row['original_script'] for key, row in environments.items()}
+    request = {'lock': original, 'recipes': recipes,
+               'post_specs': {key: conda_post_install_specs(script) for key, script in recipes.items()},
+               'context': context, 'identities': identities, 'completed': completed,
+               'checkpoint_root': str(checkpoint_root)}
+    request_path = runtime['root'] / 'conda-abi-request.json'
+    write_new(request_path, json.dumps(request, sort_keys=True))
+    _pool_progress('Target Conda ABI exploration', 0, len(identities), 'transactions')
+    response = json.loads(pool.native_guest.run([request_path], runtime, conda_abi=True))
+    result = response['result']
+    effective = abi.effective_lock(original, result)
+    # The producer's exact Python identities were used during static analysis;
+    # validate_receipt proves that none was changed by the Conda solver.
+    selected = {_conda_transaction_identity(tx['packages']) for env in effective['environments'].values() for tx in env['transactions']}
+    if not set(response['materialized']) <= selected:
+        raise RuntimeError('Conda ABI guest reported an unselected materialization')
+    runtime['prefixes'].update({identity: _metadata_prefix(runtime['guest_local'], identity) / 'bin/python'
+                                for identity in response['materialized']})
+    receipt = {'schema': 1, 'source_lock_sha256': lock_sha,
+               'apt_closure_sha256': digest(pool.stage / 'metadata/apt-closure.json'), 'result': result}
+    write_new(pool.stage / abi.ABI_RESULT, json.dumps(receipt, sort_keys=True, separators=(',', ':')))
+    write_new(pool.stage / abi.EFFECTIVE_LOCK, json.dumps(effective, sort_keys=True, separators=(',', ':')))
+    _pool_progress('Target Conda ABI exploration', len(identities), len(identities), 'transactions')
+    return effective
 
 
 def _native_locked_python(pool, target):
@@ -8025,30 +8157,16 @@ def _native_locked_python(pool, target):
     try:
         archive_root = runtime['root'] / 'archives'
         archive_root.mkdir(exist_ok=True)
-        explicit = []
         for package_sha in packages:
             item = pool.conda_lock['artifacts'][package_sha]
             pool.download(item['url'], 'conda', key, sha=package_sha)
-            filename = urllib.parse.urlsplit(item['url']).path.rsplit('/', 1)[-1]
-            if (not filename or Path(filename).name != filename or not filename.endswith(('.conda', '.tar.bz2'))):
-                raise RuntimeError('invalid locked Conda artifact filename')
-            archive = archive_root / package_sha / filename
+            archive = _conda_archive_path(archive_root, item)
             archive.parent.mkdir(parents=True, exist_ok=True)
-            archive = pool.link_verified_object(package_sha, archive)
-            explicit.append(archive.as_uri())
-        explicit_file = runtime['root'] / ('python-' + identity + '.explicit')
-        write_new(explicit_file, '@EXPLICIT\n' + '\n'.join(explicit) + '\n')
-        prefix = _metadata_prefix(runtime['guest_local'], identity)
+            pool.link_verified_object(package_sha, archive)
         with runtime['conda_install_lock']:
             conda = _native_bootstrap(pool, runtime)
-            _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes',
-                         '--prefix', prefix, '--file', explicit_file], runtime, interpreter=conda.parent / 'python')
-        python = prefix / 'bin' / 'python'
-        version = _native_run([python, '-c', 'import platform; print(platform.python_version())'],
-                              runtime, interpreter=python).decode().strip()
-        if version != target.python_full_version:
-            raise RuntimeError('materialized locked interpreter has the wrong patch version')
-        _native_run([python, '-m', 'pip', '--version'], runtime, interpreter=python)
+            python = _create_metadata_prefix(runtime, conda, packages, pool.conda_lock['artifacts'],
+                                             target.python_full_version)
     except BaseException as error:
         pending.set_exception(error)
         raise
@@ -8698,7 +8816,8 @@ def _validate_pip_plan_graph(plan, *, native_inputs=None, migrate=False, resolve
     runtime = _pip_runtime(packages, native_inputs, target, resolver_runtime=resolver_runtime)
     recorded = plan.get('resolver_policy', {})
     if migrate and isinstance(native_inputs, dict) and any(row['kind'] == 'sdist' for row in packages):
-        if recorded.get('runtime', {}).get('target_metadata_os_sha256') == native_inputs['legacy']:
+        if (target.python_artifact_sha256 is None
+                and recorded.get('runtime', {}).get('target_metadata_os_sha256') == native_inputs['legacy']):
             runtime = {**runtime, 'target_metadata_os_sha256': native_inputs['legacy']}
     if migrate and not any(row['kind'] == 'sdist' for row in packages):
         historical = recorded.get('runtime', {}).get('target_metadata_os_sha256')
@@ -11753,7 +11872,7 @@ def main(argv=None):
     _pool_progress('Verified recovery')
     verified=set()
     if args.reuse_from is not None:
-        verified=salvage_verified_stage(args.reuse_from,stage,conda_artifacts=conda_lock['artifacts'], reuse_plans=False)
+        verified=salvage_verified_stage(args.reuse_from,stage,conda_artifacts=_conda_abi_module().historical_artifacts(conda_lock), reuse_plans=False)
     pool=Pool(stage)
     retained_urls = stage/'retained-urls.json'
     if retained_urls.exists():
@@ -12159,9 +12278,6 @@ def main(argv=None):
     if (not pool.native_unavailable.keys() <= set(native_optional)
             or any(native_requests.get(key) != paths for key, paths in pool.native_unavailable.items())):
         raise RuntimeError('signed APT lookup rejected a mandatory requirement')
-    pool.native_inputs = _metadata_apt_inputs(pool, closure, [golden_target, *transaction_targets.values()])
-    for retained in pool.checkpoint_sources:
-        salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs)
     _pool_progress('Target metadata guest APT installation')
     runtime = _native_pool_runtime(pool)
     apt_input = runtime['root'] / 'apt-input'
@@ -12180,6 +12296,10 @@ def main(argv=None):
     write_new(apt_input/'acquired.json', json.dumps({'requested':closure['requested'],
         'artifacts':records, 'native_headers':closure.get('native_discovery',{}).get('providers',{})}, sort_keys=True))
     pool.native_guest.run([apt_input], runtime, install_apt=True)
+    conda_lock = pool.conda_lock = _explore_conda_abi(pool, conda_lock_sha256, closure, environments, runtime)
+    pool.native_inputs = _metadata_apt_inputs(pool, closure, [golden_target, *transaction_targets.values()])
+    for retained in pool.checkpoint_sources:
+        salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs)
     requests={result[0]:result[7] for result in static_results if result[7] is not None}
     native_metadata={}
     observations = {}
@@ -12232,11 +12352,6 @@ def main(argv=None):
             or not observations and (apt_requested | environment_roots != direct_roots
                                      or apt_upgrade_tasks != early_suppressed)):
         raise RuntimeError('native metadata changed the authenticated static APT policy')
-    # Every locked Conda archive has an immutable SHA and URL, so its volume
-    # can be measured independently of Pip/VCS discovery and without downloading it.
-    conda_entries={sha:(item['url'],stage/'downloads'/('conda-'+sha))
-                   for sha,item in conda_lock['artifacts'].items()}
-    pool.conda_volume=_locked_conda_volume(pool,conda_entries)
     try:
         environment = {key for plan in task_plan.values() for key in plan['environment_pip_steps']}
         recipe = {key for plan in task_plan.values()

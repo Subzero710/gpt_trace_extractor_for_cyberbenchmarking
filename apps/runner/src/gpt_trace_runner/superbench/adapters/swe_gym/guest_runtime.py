@@ -2499,7 +2499,7 @@ print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
     return result
 
 
-def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None):
+def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None, loader_probe=None):
     """Trace executable and Python-extension roots in their actual target userland.
 
     DT_NEEDED closure is delegated to the loader, including RPATH/RUNPATH,
@@ -2517,9 +2517,10 @@ def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=No
     environment = evidence['env']
     if scope is not None:
         environment = _private_os_tools()['private_library_environment'](scope, environment, prefix=prefix)
+    loader_probe = _elf_loader_missing if loader_probe is None else loader_probe
     def probe(program, *, extension=None):
         try:
-            return _elf_loader_missing(root['interpreter'], program, environment,
+            return loader_probe(root['interpreter'], program, environment,
                                        extension=extension, search_paths=True)
         except NativeELFRelocationError as exc:
             if relocation_errors is None:

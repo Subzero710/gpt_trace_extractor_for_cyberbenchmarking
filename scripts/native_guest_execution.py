@@ -147,21 +147,24 @@ class NativeGuestClient:
         self.script = self.source / 'scripts/native_guest_execution.py'
 
     def run(self, argv, runtime, *, timeout=None, interpreter=None, metadata_build=False,
-            input=None, install_apt=False, capture_build_requirements=False):
+            input=None, install_apt=False, capture_build_requirements=False, conda_abi=False):
         root = Path(runtime['root'])
         with tempfile.TemporaryDirectory(prefix='guest-command-', dir=root) as temporary:
             job = Path(temporary)
             request = {'schema': 1, 'source': str(self.source), 'argv': [str(arg) for arg in argv],
                        'root': str(root), 'env': runtime['env'], 'interpreter': str(interpreter) if interpreter is not None else None,
                        'timeout': timeout, 'metadata_build': metadata_build, 'install_apt': install_apt,
-                       'capture_build_requirements': capture_build_requirements,
+                       'capture_build_requirements': capture_build_requirements, 'conda_abi': conda_abi,
                        'has_input': input is not None, 'build_resolver': callable(runtime.get('_native_build_resolver')),
                        'context': runtime.get('_native_source_context'), 'local': str(self.local),
                        'git_clone_evidence': runtime.get('_native_git_clone_evidence')}
             if input is not None:
                 (job / 'input').write_bytes(input)
             atomic_json(job / 'request.json', request)
-            command = ['/usr/bin/python3', '-I', '-B', str(self.script), '--execute', str(job)]
+            if conda_abi and (install_apt or metadata_build or capture_build_requirements or interpreter is not None or input is not None):
+                raise ValueError('Conda ABI exploration must use its isolated request mode')
+            executable = str(self.local / 'conda/bin/python') if conda_abi else '/usr/bin/python3'
+            command = [executable, '-I', '-B', str(self.script), '--execute', str(job)]
             if not install_apt:
                 command = ['/usr/bin/setpriv', '--reuid', str(self.uid), '--regid', str(self.gid), '--clear-groups', '--no-new-privs', *command]
             active = {}
@@ -361,6 +364,17 @@ def execute(job):
             with pool._registered_operation('grow target root filesystem'):
                 subprocess.run(['resize2fs', root_device], check=True, timeout=pool._operation_timeout())
             output = b''
+        elif request['conda_abi']:
+            if len(request['argv']) != 1:
+                raise RuntimeError('invalid Conda ABI exploration request')
+            abi = pool._conda_abi_module()
+            os.environ.clear()
+            os.environ.update(runtime['env'], CONDA_OFFLINE='true', CONDA_NO_PLUGINS='true', CONDA_SOLVER='classic')
+            try:
+                output = json.dumps(abi.explore_guest(json.loads(Path(request['argv'][0]).read_bytes()),
+                                                     runtime_module, pool, runtime), sort_keys=True).encode()
+            except abi.MissingNativeLibraries as exc:
+                raise pool._native_guest_module().NativeGuestRequired(exc.requirements) from exc
         else:
             interpreter = request['interpreter']
             if interpreter is not None and Path(interpreter).is_relative_to(local / 'envs'):
@@ -390,6 +404,8 @@ def execute(job):
             result['git_clone_evidence'] = runtime['_native_git_clone_evidence']
     except BaseException as exc:
         result['error'] = type(exc).__name__ + ': ' + str(exc)
+        if isinstance(exc, pool._native_guest_module().NativeGuestRequired):
+            result['requirements'] = exc.requirements
         if isinstance(exc, pool._native_guest_module().NativeSourceCompilationRejected):
             result['compiler_rejection'] = exc.diagnostic
         if request['metadata_build'] and request['interpreter'] is not None:

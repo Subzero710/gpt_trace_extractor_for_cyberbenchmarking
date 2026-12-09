@@ -27,6 +27,7 @@ TEMPLATE_ABI = 1
 TASK_RUNTIME_SCHEMA = 9
 FETCH_SOURCE_FILES = (
     "scripts/superbench_pool.py",
+    "scripts/conda_abi_lock.py",
     "scripts/native_requirements.py",
     "scripts/native_guest_execution.py",
     "scripts/native_guest_broker.py",

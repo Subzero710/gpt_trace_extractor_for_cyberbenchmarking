@@ -2302,6 +2302,8 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
     if actual_files != expected | {"inventory.json"}:
         raise RuntimeError("unlisted/missing pool artifacts: " +
                            str(sorted(actual_files ^ (expected | {"inventory.json"}))[:12]))
+    abi = _preparation_source_module(manager, 'conda_abi_lock.py', current['fetch_sources']['scripts/conda_abi_lock.py'])
+    abi.verify_pool_lock(manager.source_root, stage, inventory)
     result = {'kind': 'download-only-pool', 'complete': True,
               'tasks': task_count, 'repos': repo_count, 'conda_recipes': env_count,
               'python_versions': inventory['python_versions'],

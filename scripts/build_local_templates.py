@@ -570,14 +570,15 @@ def effective_pool_inputs(inventory, closure, pip_filenames):
     files = {row['path']: row for row in inventory['files']
              if row['path'].startswith(('git/', 'git-extra/'))
              or (Path(row['path']).parent == Path('metadata') and
-                 (Path(row['path']).match('pip-plan-*.json') or row['path'] == 'metadata/vcs-frozen.json'))}
+                 (Path(row['path']).match('pip-plan-*.json') or row['path'] in
+                  ('metadata/vcs-frozen.json', 'metadata/conda-effective-lock.json')))}
     inputs = {'schema': 1, 'objects': {sha: inventory['objects'][sha] for sha in sorted(shas)},
               'provenance': nonapt, 'files': files,
               'url_index': {url: sha for url, sha in inventory['url_index'].items() if sha in shas},
               **{key: inventory[key] for key in ('task_plan', 'environment_plan', 'git_plan',
                                                  'conda_transactions', 'conda_lock_sha256')}}
     recipe_provenance = {key: value for key, value in nonapt.items()
-                         if key not in ('python', 'python-source', 'python-exploration')}
+                         if key not in ('python', 'python-source', 'python-exploration', 'conda-exploration')}
     recipe_shas = {sha for groups in recipe_provenance.values() for hashes in groups.values() for sha in hashes}
     # Pip planning steps are broker inputs, not bytes exposed to a recipe.
     # Its exact wheelhouse is independently bound by the recipe scope. Retain
@@ -2029,12 +2030,10 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             _purge_apt_partial(staged)
             report("Construction du template commun")
             def archive_inputs():
-                lock_source = GUEST.with_name("conda-lock.json")
-                lock_bytes = lock_source.read_bytes()
-                if (lock_source.is_symlink() or hashlib.sha256(lock_bytes).hexdigest() !=
-                        pool_record["conda_lock_sha256"]):
-                    raise RuntimeError("pinned Conda lock differs from verified dependency pool")
-                lock_payload = json.loads(lock_bytes)
+                abi = load_module('swegym_conda_abi_contract', ROOT / 'scripts/conda_abi_lock.py')
+                lock_source, lock_payload = abi.verify_pool_lock(ROOT, archives.root, pool_record)
+                entry = archives.files[abi.EFFECTIVE_LOCK]
+                archives.file(abi.EFFECTIVE_LOCK, entry['sha256'], entry['size'])
                 for sha in lock_payload["artifacts"]:
                     archives.archive(sha)
                 bootstrap = pool_record["provenance"]["bootstrap"]["miniconda-installer"]
@@ -2232,11 +2231,11 @@ cp /opt/swe-gym-build/environment-cache-provenance.json /opt/swe-gym-lite/
                         if any(name.endswith(".recipe.json") for name in files):
                             raise RuntimeError("historical Conda checkpoint sequence incomplete; preserved")
                         return False
-                    expected = {"lock_sha256": pool_record["conda_lock_sha256"],
+                    expected = {"lock_sha256": digest(lock_source),
                                 "transactions": len(lock_payload["environments"][first]["transactions"])}
                     if (guest_json(common, "/opt/swe-gym-lite/environments/" + first + ".recipe.json") != expected
                             or guest_json(common, "/opt/swe-gym-lite/build-environments.json") != {"environments": inputs["environments"]}
-                            or hashlib.sha256(capture("virt-cat", "-a", str(common), "/opt/swe-gym-lite/conda-lock.json")).hexdigest() != pool_record["conda_lock_sha256"]
+                            or hashlib.sha256(capture("virt-cat", "-a", str(common), "/opt/swe-gym-lite/conda-lock.json")).hexdigest() != digest(lock_source)
                             or os_replay_identity(guest_json(common, "/opt/swe-gym-lite/os-manifest.json")) != os_replay_identity(os_manifest)
                             or guest_json(common, "/opt/swe-gym-lite/npm-pool.json") != npm_urls
                             or guest_directory(common, "/opt/swe-gym-lite/caches/pip-index")
