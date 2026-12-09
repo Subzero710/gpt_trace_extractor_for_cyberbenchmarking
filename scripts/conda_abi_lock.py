@@ -17,6 +17,10 @@ import zipfile
 from pathlib import Path
 
 
+class UnsatisfiableBranch(RuntimeError):
+    pass
+
+
 class RelocationConflict(RuntimeError):
     def __init__(self, owners, diagnostic):
         super().__init__(diagnostic)
@@ -100,6 +104,8 @@ def search(original, solve, validate, *, budget):
     original = tuple(sorted(original))
     queue, seen, tested, conflicts = [], {frozenset()}, {}, []
     serial = 0
+    branches = []
+    last_unsatisfiable = None
 
     def enqueue(excluded, failure):
         nonlocal serial
@@ -140,8 +146,11 @@ def search(original, solve, validate, *, budget):
             break
         _, _, excluded = heapq.heappop(queue)
         print('[conda-abi] excluded archive identities: ' + ','.join(sorted(excluded)), file=sys.stderr, flush=True)
-        candidate = solve(excluded)
-        if candidate is None:
+        try:
+            candidate = solve(excluded)
+        except UnsatisfiableBranch as exc:
+            last_unsatisfiable = {'excluded': sorted(excluded), 'diagnostic': str(exc)}
+            branches.append('unsatisfiable')
             continue
         candidate = tuple(sorted(candidate))
         if excluded.intersection(candidate):
@@ -149,8 +158,16 @@ def search(original, solve, validate, *, budget):
         failure = check(candidate)
         if failure is None:
             return candidate, conflicts
+        branches.append('relocation')
         enqueue(excluded, failure)
-    raise RuntimeError('no validated historical Conda solution within search budget; first conflict: ' + str(conflicts[0]))
+    status = 'search budget reached' if queue else 'search frontier exhausted'
+    diagnostic = {'status': status, 'budget': budget, 'branches': len(branches),
+                  'unsatisfiable': branches.count('unsatisfiable'),
+                  'relocation_rejections': len(conflicts), 'remaining_branches': len(queue),
+                  'first_conflict': {'owners': conflicts[0]['owners'], 'diagnostic': conflicts[0]['diagnostic']},
+                  'last_conflict': {'owners': conflicts[-1]['owners'], 'diagnostic': conflicts[-1]['diagnostic']},
+                  'last_unsatisfiable': last_unsatisfiable}
+    raise RuntimeError('no validated historical Conda solution: ' + json.dumps(diagnostic, sort_keys=True))
 
 
 def recipe_specs(script, python, transaction, post_specs):
@@ -231,8 +248,8 @@ def make_solver(catalogue, original, specs, channels):
         _supplement_index_with_system(index)
         try:
             selected = Resolve(index, channels=tuple(allowed)).solve([*requested, *preferences])
-        except (ResolvePackageNotFound, UnsatisfiableError):
-            return None
+        except (ResolvePackageNotFound, UnsatisfiableError) as exc:
+            raise UnsatisfiableBranch(str(exc)) from exc
         records = {prec.name: prec for prec in selected}
         if any(spec.name not in records or not spec.match(records[spec.name]) for spec in required):
             raise RuntimeError('Conda solution violates the original recipe')
@@ -373,7 +390,14 @@ def historical_artifacts(lock):
     return artifacts
 
 
-def integrate_abi_result(lock, result, *, preserve_python=False):
+def python_minor(artifacts, packages):
+    version = artifacts[python_archive(artifacts, packages)]['version']
+    if not isinstance(version, str) or re.fullmatch(r'\d+\.\d+\.\d+', version) is None:
+        raise RuntimeError('invalid historical Python version')
+    return version.rsplit('.', 1)[0]
+
+
+def integrate_abi_result(lock, result):
     """Publish only a complete receipt for every original transaction."""
     if (result.get('schema') != 1 or not isinstance(result.get('conda_version'), str)
             or set(result.get('target', {})) != {'os_manifest_sha256', 'runtime_sha256', 'os_packages_sha256', 'validator_sha256'}
@@ -403,11 +427,8 @@ def integrate_abi_result(lock, result, *, preserve_python=False):
             names = [original_artifacts[sha]['name'] for sha in packages]
             if len(names) != len(set(names)):
                 raise RuntimeError('duplicate package in validated transaction')
-            python, = [original_artifacts[sha]['version'] for sha in packages if original_artifacts[sha]['name'] == 'python']
-            if '.'.join(python.split('.')[:2]) != row['python']:
+            if python_minor(original_artifacts, packages) != row['python']:
                 raise RuntimeError('validated Python minor differs')
-            if preserve_python and python_archive(original_artifacts, packages) != python_archive(original_artifacts, tx['packages']):
-                raise RuntimeError('validated Conda transaction changed its exact Python archive')
             changed = set(packages) != set(tx['packages'])
             if changed and not proof['conflicts']:
                 raise RuntimeError('unmotivated ABI change')
@@ -441,8 +462,8 @@ def validate_receipt(lock, transaction, receipt):
         if (not isinstance(packages, list) or not packages or len(packages) != len(set(packages))
                 or any(sha not in artifacts for sha in packages)
                 or len({artifacts[sha]['name'] for sha in packages}) != len(packages)
-                or python_archive(artifacts, packages) != python_archive(artifacts, transaction['packages'])):
-            raise RuntimeError('Conda ABI receipt escaped its exact historical target')
+                or python_minor(artifacts, packages) != transaction['python']):
+            raise RuntimeError('Conda ABI receipt escaped its historical target or Python minor')
         return set(packages)
     chosen = package_set(selected['packages'])
     rejected = receipt['conflicts']
@@ -469,7 +490,7 @@ def effective_lock(lock, result):
         raise RuntimeError('incomplete Conda ABI validation coverage')
     for key, tx in expected.items():
         validate_receipt(lock, tx, result['transactions'][key])
-    selected = integrate_abi_result(lock, result, preserve_python=True)
+    selected = integrate_abi_result(lock, result)
     # The historical source and complete receipt are separate immutable pool
     # inputs. Target proof hashes must not change the runtime lock when the
     # selected transactions and their exact archives have not changed.
@@ -545,7 +566,8 @@ def explore_transactions(lock, recipes, post_specs, *, validate, catalogue, budg
     """Use the original transaction first, then the existing evidence-driven solver.
 
     Missing SONAMEs are resolved by the broker before searching another closure.
-    Exact Python archives cannot change after static marker/tag analysis.
+    Python's recipe-constrained minor is preserved; exact interpreter identity
+    is derived only after validation of the selected transaction.
     """
     artifacts = historical_artifacts(lock)
     receipts, pending, missing = {}, [], {}
@@ -579,9 +601,9 @@ def explore_transactions(lock, recipes, post_specs, *, validate, catalogue, budg
         return receipts
     candidates = catalogue()
     for env_hash, index, tx, failure in pending:
-        python = python_archive(artifacts, tx['packages'])
         domain = {sha: record for sha, record in candidates.items()
-                  if artifacts[sha]['name'] != 'python' or sha == python}
+                  if artifacts[sha]['name'] != 'python'
+                  or python_minor(artifacts, [sha]) == tx['python']}
         with observe('Conda ABI recipe constraints'):
             specs, channels = recipe_specs(recipes[env_hash], tx['python'], index, post_specs[env_hash])
             solve = make_solver(domain, tx['packages'], specs, channels)
@@ -591,8 +613,8 @@ def explore_transactions(lock, recipes, post_specs, *, validate, catalogue, budg
         def check(packages):
             if set(packages) == set(tx['packages']):
                 raise failure
-            if python_archive(artifacts, packages) != python:
-                raise RuntimeError('Conda ABI solver changed the exact Python archive')
+            if python_minor(artifacts, packages) != tx['python']:
+                raise RuntimeError('Conda ABI solver changed the Python minor')
             validate(env_hash, tx, packages)
         try:
             packages, conflicts = search(tx['packages'], resolve, check, budget=budget)

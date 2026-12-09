@@ -72,14 +72,35 @@ def test_search_excludes_exact_archive_not_package_name():
 def test_unsatisfiable_and_infrastructure_errors_do_not_publish():
     def validate(_):
         raise abi.RelocationConflict(['a'], 'bad relocation')
-    with pytest.raises(RuntimeError, match='no validated historical'):
-        abi.search(('a',), lambda _: None, validate, budget=2)
+    def unsatisfiable(_):
+        raise abi.UnsatisfiableBranch('incompatible dependency constraints')
+    with pytest.raises(RuntimeError, match='no validated historical') as caught:
+        abi.search(('a',), unsatisfiable, validate, budget=2)
+    report = json.loads(str(caught.value).split(': ', 1)[1])
+    assert report['status'] == 'search frontier exhausted'
+    assert report['branches'] == report['unsatisfiable'] == 1
+    assert report['remaining_branches'] == 0
+    assert report['last_unsatisfiable'] == {'excluded': ['a'], 'diagnostic': 'incompatible dependency constraints'}
     def infrastructure(_):
         raise OSError('disk error')
     with pytest.raises(OSError, match='disk error'):
         abi.search(('a',), lambda _: ('b',), infrastructure, budget=2)
     with pytest.raises(RuntimeError, match='excluded archive'):
         abi.search(('a',), lambda _: ('a',), validate, budget=2)
+
+
+def test_budget_exhaustion_is_distinct_from_an_unsatisfiable_frontier():
+    def validate(packages):
+        raise abi.RelocationConflict(packages, 'observed relocation')
+    with pytest.raises(RuntimeError, match='no validated historical') as caught:
+        abi.search(('a', 'b'), lambda _: ('c',), validate, budget=1)
+    report = json.loads(str(caught.value).split(': ', 1)[1])
+    assert report['status'] == 'search budget reached'
+    assert report['branches'] == report['budget'] == 1
+    assert report['unsatisfiable'] == 0
+    assert report['remaining_branches'] > 0
+    assert report['relocation_rejections'] == 2
+    assert report['last_conflict']['owners'] == ['c']
 
 
 def test_archive_metadata_is_read_from_real_tar(tmp_path):
@@ -208,8 +229,11 @@ def exploration_fixture():
     return lock, python, other_python, consumer, bad, good
 
 
-def test_fetch_exploration_reuses_abi_search_and_pins_exact_python(tmp_path, monkeypatch):
+def test_fetch_exploration_reuses_abi_search_and_preserves_recipe_python_minor(tmp_path, monkeypatch):
     lock, python, other_python, consumer_sha, bad, good = exploration_fixture()
+    wrong_minor = hashlib.sha256(b'other Python minor').hexdigest()
+    lock['artifacts'][wrong_minor] = {**lock['artifacts'][other_python], 'sha256': wrong_minor, 'version': '3.9.20',
+        'url': 'https://conda.anaconda.org/conda-forge/linux-64/python-3.9.20-other.tar.bz2'}
     original = copy.deepcopy(lock)
     source = tmp_path / 'consumer.c'
     source.write_text('extern int exported(void); int main(void) { return exported() != 1; }')
@@ -234,12 +258,12 @@ def test_fetch_exploration_reuses_abi_search_and_pins_exact_python(tmp_path, mon
     monkeypatch.setattr(abi, 'recipe_specs', lambda *args: (['official constraints'], ['conda-forge']))
     calls = []
     def make_solver(domain, original, specs, channels):
-        assert python in domain and other_python not in domain
+        assert python in domain and other_python in domain and wrong_minor not in domain
         assert specs == ['official constraints'] and channels == ['conda-forge']
         def solve(excluded):
             calls.append(excluded)
             assert excluded == {bad}
-            return [consumer_sha, good, python]
+            return [consumer_sha, good, other_python]
         return solve
     monkeypatch.setattr(abi, 'make_solver', make_solver)
     checkpoints = {}
@@ -248,8 +272,8 @@ def test_fetch_exploration_reuses_abi_search_and_pins_exact_python(tmp_path, mon
     assert lock == original and receipts == checkpoints
     assert calls == [frozenset({bad})]
     assert validated == [('first', {consumer_sha, bad, python}), ('second', {consumer_sha, good, python}),
-                         ('third', {other_python}), ('first', {consumer_sha, good, python})]
-    assert set(receipts['first']['validated']['packages']) == {consumer_sha, good, python}
+                         ('third', {other_python}), ('first', {consumer_sha, good, other_python})]
+    assert set(receipts['first']['validated']['packages']) == {consumer_sha, good, other_python}
     assert receipts['first']['conflicts'][0]['owners'][0] == bad
     assert 'undefined symbol: exported' in receipts['first']['conflicts'][0]['diagnostic']
     assert receipts['second']['validated'] == lock['environments']['second']['transactions'][0]
@@ -288,20 +312,35 @@ def result_for(lock):
                              for env in lock['environments'].values() for tx in env['transactions']}}
 
 
-@pytest.mark.parametrize('defect', ['changed-python', 'foreign-owner', 'unproved-original', 'unknown', 'selected-rejected'])
+@pytest.mark.parametrize('defect', ['changed-minor', 'foreign-owner', 'unproved-original', 'unknown', 'selected-rejected'])
 def test_effective_lock_cannot_publish_unproved_transaction(defect):
     lock, python, other_python, consumer, bad, good = exploration_fixture()
     result = result_for(lock)
     receipt = result['transactions']['first']
     receipt['validated']['packages'] = [consumer, good, python]
     receipt['conflicts'] = [{'packages': [consumer, bad, python], 'owners': [bad], 'diagnostic': 'observed relocation'}]
-    if defect == 'changed-python': receipt['validated']['packages'][-1] = other_python
+    if defect == 'changed-minor':
+        lock['artifacts'][other_python]['version'] = '3.9.20'
+        receipt['validated']['packages'][-1] = other_python
     if defect == 'foreign-owner': receipt['conflicts'][0]['owners'] = [good]
     if defect == 'unproved-original': receipt['conflicts'] = []
     if defect == 'unknown': receipt['validated']['packages'][1] = 'a'*64
     if defect == 'selected-rejected': receipt['conflicts'][0]['packages'] = receipt['validated']['packages']
     with pytest.raises(RuntimeError):
         abi.effective_lock(lock, result)
+
+
+def test_effective_lock_accepts_a_validated_historical_python_patch_change():
+    lock, python, other_python, consumer, bad, good = exploration_fixture()
+    result = result_for(lock)
+    receipt = result['transactions']['first']
+    receipt['validated']['packages'] = [consumer, good, other_python]
+    receipt['conflicts'] = [{'packages': [consumer, bad, python], 'owners': [bad], 'diagnostic': 'observed relocation'}]
+    selected = abi.effective_lock(lock, result)
+    transaction = selected['environments']['first']['transactions'][0]
+    assert transaction['python'] == lock['environments']['first']['transactions'][0]['python']
+    assert abi.python_archive(selected['artifacts'], transaction['packages']) == other_python
+    assert abi.python_archive(lock['artifacts'], lock['environments']['first']['transactions'][0]['packages']) == python
 
 
 def test_verified_effective_pool_lock_is_the_runtime_input(tmp_path):
@@ -314,7 +353,7 @@ def test_verified_effective_pool_lock_is_the_runtime_input(tmp_path):
     (adapter/'conda-lock.json').write_text(json.dumps(lock))
     result = result_for(lock)
     receipt = result['transactions']['first']
-    receipt['validated']['packages'] = [consumer, good, python]
+    receipt['validated']['packages'] = [consumer, good, other_python]
     receipt['conflicts'] = [{'packages': [consumer, bad, python], 'owners': [bad], 'diagnostic': 'observed relocation'}]
     for key, path in [('runtime_sha256', adapter/'guest_runtime.py'), ('os_packages_sha256', adapter/'os_packages.py'),
                       ('validator_sha256', source_root/'scripts/conda_abi_lock.py')]:

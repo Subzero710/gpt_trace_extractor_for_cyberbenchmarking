@@ -333,3 +333,44 @@ def test_frozen_git_refs_are_verified_locally(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='retained Git version refs differ'):
         pool.ensure_version_refs(tmp_path, 'fixture/source', ['c' * 40],
                                  retained={**refs, 'refs/tags/v2': 'd' * 40})
+
+
+def test_static_checkpoint_is_bound_to_both_certified_conda_targets(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    model = pool._target_environment_module()
+    base = model.capture_current()
+    def target(version):
+        return model.conda_target(full_version=version, base_target=base,
+            python_artifact_sha256=hashlib.sha256(version.encode()).hexdigest(),
+            source='locked-conda:fixture:fixture')
+    older, newer = target('3.8.15'), target('3.8.19')
+    item = ('fixture-task', {'env_hash': 'fixture'})
+    calls = []
+    def analyze(targets):
+        def run(task):
+            calls.append(tuple(t.python_full_version for t in targets))
+            logical, _ = task
+            # These are genuine target-specific Pip group identities.
+            groups = {pool.pip_group_key(t, ['fixture']): t.as_dict() for t in targets}
+            return logical, {'target': targets[0].as_dict(), 'environment_pip_target': targets[1].as_dict()}, groups, set(), set(), set(), [], None
+        return run
+    def acquire(name, targets, donors=()):
+        stage = tmp_path / name
+        stage.mkdir()
+        worker = SimpleNamespace(stage=stage, operation_id='a'*64, checkpoint_sources=donors)
+        result = pool._explore_static_task(worker, item, analyze(targets), targets=targets)
+        path, = (stage / 'metadata/static-recipes').glob('*.json')
+        return stage, path.name, json.loads(path.read_bytes()), result
+    first, key, proof, _ = acquire('first', (newer, newer))
+    second, changed, updated, _ = acquire('second', (older, newer), (first,))
+    third, changed_base, final, _ = acquire('third', (older, older), (first, second))
+    _, same, replayed, _ = acquire('fourth', (older, older), (third,))
+    assert len({key, changed, changed_base}) == 3
+    assert same == changed_base and replayed == final
+    assert calls == [('3.8.19', '3.8.19'), ('3.8.15', '3.8.19'), ('3.8.15', '3.8.15')]
+    assert proof['plan']['target']['python_artifact_sha256'] == newer.python_artifact_sha256
+    assert updated['plan']['target']['python_artifact_sha256'] == older.python_artifact_sha256
+    assert final['plan']['environment_pip_target']['python_artifact_sha256'] == older.python_artifact_sha256
+    assert set(proof['groups']) != set(final['groups'])

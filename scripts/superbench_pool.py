@@ -1484,11 +1484,11 @@ def _static_task_completions(ordered_tasks, workers, analyze, *, stage='Static t
         yield executor.map(tracked, ordered_tasks)
 
 
-def _explore_static_task(pool, item, analyze):
-    """Reuse analysis at the same admitted commit, recipe and resolver policy."""
+def _explore_static_task(pool, item, analyze, *, targets):
+    """Reuse analysis at the same admitted commit, recipe, targets and resolver policy."""
     logical, task = item
     identity = hashlib.sha256(json.dumps(
-        [pool.operation_id, logical, task, _resolver_runtime_identity()],
+        [pool.operation_id, logical, task, [target.as_dict() for target in targets], _resolver_runtime_identity()],
         sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     relative = Path('metadata/static-recipes') / (identity + '.json')
     for origin in pool.checkpoint_sources:
@@ -8105,8 +8105,8 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
     response = json.loads(pool.native_guest.run([request_path], runtime, conda_abi=True))
     result = response['result']
     effective = abi.effective_lock(original, result)
-    # The producer's exact Python identities were used during static analysis;
-    # validate_receipt proves that none was changed by the Conda solver.
+    # Only the selected, validated transactions supply the exact Python targets
+    # for subsequent static and dynamic Pip analysis.
     selected = {_conda_transaction_identity(tx['packages']) for env in effective['environments'].values() for tx in env['transactions']}
     if not set(response['materialized']) <= selected:
         raise RuntimeError('Conda ABI guest reported an unselected materialization')
@@ -11949,17 +11949,11 @@ def main(argv=None):
     _acquire_nested_submodules(stage, gitplan)
     # Git files must not be linked to CAS while Git may still mutate refs.
     envplan={};requirements_by_env=defaultdict(set);vcs=set()
-    vcs_by_env=defaultdict(set);environment_pip_target={}
-    # Lock validation supplies transaction identities without downloading its
-    # archive corpus. Static recipes and Python closures must be inspected first.
+    vcs_by_env=defaultdict(set);environment_pip_phases=set()
+    # The historical lock supplies transaction keys and recipe minors, not the
+    # exact interpreter that will survive Conda ABI exploration.
     conda_transaction_plan={env:[item['key'] for item in row['transactions']]
                             for env,row in conda_lock['environments'].items()}
-    target_model=_target_environment_module()
-    transaction_targets=target_model.locked_conda_targets(conda_lock,base_target=golden_target)
-    base_target_by_env={};final_target_by_env={}
-    for env,row in conda_lock['environments'].items():
-        base_target_by_env[env]=transaction_targets[row['transactions'][0]['key']]
-        final_target_by_env[env]=transaction_targets[row['transactions'][-1]['key']]
     _pool_progress('Conda recipe analysis',0,len(environments),'environments')
     for i,(env,entry) in enumerate(sorted(environments.items()),1):
         script=entry['original_script']
@@ -11980,7 +11974,7 @@ def main(argv=None):
             if conda_expected_transaction_keys(env,script)!=conda_transaction_plan[env]:
                 raise RuntimeError('locked Conda transaction shape differs: '+env)
             if pips:
-                environment_pip_target[env]=base_target_by_env[env]
+                environment_pip_phases.add(env)
         else:
             direct=conda_direct_specs(script)
             if not direct:
@@ -12008,18 +12002,10 @@ def main(argv=None):
     ordered_tasks=sorted(tasks.items())
     static_workers=min(_acquisition_workers(),len(ordered_tasks))
     source_cache=_StaticGitReadCache(static_workers)
-    _pool_progress('Static task analysis',0,len(ordered_tasks),'recipes')
-
-    def analyze_static_task(item, native_metadata=None):
+    def static_task_inputs(item):
         logical,task=item
-        # The existing recipe evaluator below is preserved verbatim except for
-        # isolated mutable accumulators, Git cache access and native isolation.
-        task_plan={};groups={};apt_requested=set();apt_upgrade_tasks=set();vcs=set()
         own_issues=[]
-        def issue(where,description):
-            own_issues.append(f'{where}: {description}')
         repo=task['repo'];commit=task['base_commit'];mirror=mirrors[repo]
-        version=envplan[task['env_hash']]
         commands=list(task['repo_script_list'])
         spec=specs_table[repo.lower()][task['version']]
         # Installation-relevant evaluator commands are public pinned spec data;
@@ -12033,7 +12019,30 @@ def main(argv=None):
                 try:
                     makefile=get_file('Makefile',required=True)
                     commands.extend(make_commands(makefile,match.group(1)))
-                except (ValueError,RuntimeError) as exc:issue(logical,str(exc))
+                except (ValueError,RuntimeError) as exc:own_issues.append(f'{logical}: {exc}')
+        apt_requested=set();apt_upgrade_tasks=set()
+        try:
+            packages,upgrades=apt_recipe_operations(commands)
+            apt_requested.update(packages)
+            if upgrades:apt_upgrade_tasks.add(logical)
+        except RuntimeError as exc:
+            own_issues.append(f'{logical}: {exc}')
+        for command in commands:
+            if re.search(r'\b(?:curl|wget)\b\s+https?://',command):
+                own_issues.append(logical+': shell download needs explicit pinned hash: '+command[:90])
+        return logical, (commands, apt_requested, apt_upgrade_tasks, own_issues)
+
+    def analyze_static_task(item, native_metadata=None):
+        logical,task=item
+        task_plan={};groups={};vcs=set()
+        commands, apt_requested, apt_upgrade_tasks, input_issues = task_inputs[logical]
+        own_issues=list(input_issues)
+        def issue(where,description):
+            own_issues.append(f'{where}: {description}')
+        repo=task['repo'];commit=task['base_commit'];mirror=mirrors[repo]
+        version=envplan[task['env_hash']]
+        get_file = lambda path,required=False: transformed_source(
+            repo, path, source_cache.read(mirror,commit,path,required=required), commands)
         env_hash=task['env_hash'];task_target=final_target_by_env[env_hash]
         env_pip_target=environment_pip_target.get(env_hash,task_target)
         env_requirements=set(requirements_by_env[env_hash]);env_vcs=set(vcs_by_env[env_hash])
@@ -12198,12 +12207,6 @@ def main(argv=None):
                     for name in names:historical_pins.pop(name,None)
                 historical_pins.update(present)
 
-        try:
-            packages,upgrades=apt_recipe_operations(commands)
-            apt_requested.update(packages)
-            if upgrades:apt_upgrade_tasks.add(logical)
-        except RuntimeError as exc:
-            issue(logical,str(exc))
         for command in commands:
             for match in re.finditer(r'\bpipx\s+install\s+([\w.-]+)',command):
                 # pipx creates its application venv from Kali's system Python,
@@ -12212,8 +12215,6 @@ def main(argv=None):
                          resolver_target=golden_target)
             if re.search(r'\bpdm\s+add\s+pre-commit',command):
                 register({'pre-commit'},set(),'pdm-add')
-            if re.search(r'\b(?:curl|wget)\b\s+https?://',command):
-                issue(logical,'shell download needs explicit pinned hash: '+command[:90])
 
         primary=register(reqs,set(),'declarative-project-metadata')
         normalized_vcs={vcs_reference(item) or item for item in vcs_task}
@@ -12249,26 +12250,26 @@ def main(argv=None):
         return (logical,task_plan[logical],groups,apt_requested,
                 apt_upgrade_tasks,vcs,own_issues,request)
 
-    # The first pass performs only local Git/file/recipe analysis. It cannot
-    # download Conda, install Python or invoke a PEP 517 backend. Reject known
-    # static errors before beginning any native metadata acquisition.
-    with _static_task_completions(
-            ordered_tasks, static_workers, lambda item: _explore_static_task(pool, item, analyze_static_task)) as results:
-        static_results=list(results)
-    static_issues=sorted({issue for result in static_results for issue in result[6]})
+    # Expand the exact recipe commands once and derive the target-independent
+    # APT policy before materializing any interpreter.
+    _pool_progress('Static APT recipe analysis',0,len(ordered_tasks),'recipes')
+    with _static_task_completions(ordered_tasks, static_workers, static_task_inputs,
+                                  stage='Static APT recipe analysis') as results:
+        task_inputs=dict(results)
+    static_issues=sorted({issue for row in task_inputs.values() for issue in row[3]})
     if static_issues:
         write_new(stage/'metadata'/'static-errors.json',json.dumps(static_issues,indent=2))
         for issue in static_issues:
             print('[pool] static issue: '+issue,file=sys.stderr,flush=True)
-        raise RuntimeError('static dependency analysis rejected before native resolution: '
+        raise RuntimeError('static APT recipe analysis rejected: '
                            +str(len(static_issues))+' issue(s); first: '+static_issues[0])
 
     # APT roots are independent of dynamic Python metadata. Resolve and install
     # them before any package backend is executed in the target.
     base_roots, environment_roots = _declared_apt_roots(adapter, pins, environments)
-    direct_roots = environment_roots | {name for result in static_results for name in result[3]}
+    direct_roots = environment_roots | {name for row in task_inputs.values() for name in row[1]}
     early_roots = base_roots | direct_roots
-    early_suppressed = {task for result in static_results for task in result[4]}
+    early_suppressed = {task for row in task_inputs.values() for task in row[2]}
     _write_apt_policy(stage, base_roots, direct_roots, early_suppressed)
     apt_inputs = {'native_requests': native_requests, 'native_optional': native_optional, 'declared': sorted(early_roots),
                   'base_roots': sorted(base_roots - direct_roots),
@@ -12301,6 +12302,29 @@ def main(argv=None):
         'artifacts':records, 'native_headers':closure.get('native_discovery',{}).get('providers',{})}, sort_keys=True))
     pool.native_guest.run([apt_input], runtime, install_apt=True)
     conda_lock = pool.conda_lock = _explore_conda_abi(pool, conda_lock_sha256, closure, environments, runtime)
+    transaction_targets = _target_environment_module().locked_conda_targets(conda_lock,base_target=golden_target)
+    base_target_by_env={};final_target_by_env={}
+    for env,row in conda_lock['environments'].items():
+        base_target_by_env[env]=transaction_targets[row['transactions'][0]['key']]
+        final_target_by_env[env]=transaction_targets[row['transactions'][-1]['key']]
+    environment_pip_target={env:base_target_by_env[env] for env in environment_pip_phases}
+    # Static marker evaluation, wheel tags and checkpoint identities must use
+    # the selected interpreter, including its exact patch version and archive.
+    def analyze_certified_task(item):
+        env=item[1]['env_hash']
+        final=final_target_by_env[env]
+        return _explore_static_task(pool, item, analyze_static_task,
+                                    targets=(final, environment_pip_target.get(env,final)))
+    _pool_progress('Static task analysis',0,len(ordered_tasks),'recipes')
+    with _static_task_completions(ordered_tasks, static_workers, analyze_certified_task) as results:
+        static_results=list(results)
+    static_issues=sorted({issue for result in static_results for issue in result[6]})
+    if static_issues:
+        write_new(stage/'metadata'/'static-errors.json',json.dumps(static_issues,indent=2))
+        for issue in static_issues:
+            print('[pool] static issue: '+issue,file=sys.stderr,flush=True)
+        raise RuntimeError('static dependency analysis rejected before Pip resolution: '
+                           +str(len(static_issues))+' issue(s); first: '+static_issues[0])
     pool.native_inputs = _metadata_apt_inputs(pool, closure, [golden_target, *transaction_targets.values()])
     for retained in pool.checkpoint_sources:
         salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs)
