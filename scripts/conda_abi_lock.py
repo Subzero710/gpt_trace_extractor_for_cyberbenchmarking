@@ -97,14 +97,15 @@ def catalog(lock, root, *, observe=contextlib.nullcontext):
     return result
 
 
-def search(original, solve, validate, *, budget):
-    """Best-first search of excluded archive sets; a bad replay is never accepted."""
+def search(original, solve, validate, *, budget, historical=()):
+    """Explore exact historical closures and solver branches under one budget."""
     if type(budget) is not int or budget < 1:
         raise ValueError('ABI search budget must be positive')
     original = tuple(sorted(original))
     queue, seen, tested, conflicts = [], {frozenset()}, {}, []
     serial = 0
     branches = []
+    historical_trials = 0
     last_unsatisfiable = None
 
     def enqueue(excluded, failure):
@@ -120,7 +121,7 @@ def search(original, solve, validate, *, budget):
                 continue
             seen.add(branch)
             serial += 1
-            heapq.heappush(queue, (len(branch), serial, branch))
+            heapq.heappush(queue, (1, len(branch), serial, branch))
 
     def check(candidate):
         candidate = tuple(sorted(candidate))
@@ -130,6 +131,8 @@ def search(original, solve, validate, *, budget):
             try:
                 validate(candidate)
             except RelocationConflict as exc:
+                if not exc.owners or not set(exc.owners) <= set(candidate):
+                    raise RuntimeError('invalid Conda relocation ownership') from exc
                 tested[candidate] = exc
                 conflicts.append({'packages': list(candidate), 'owners': list(exc.owners), 'diagnostic': str(exc)})
                 print('[conda-abi] rejected relocation: ' + str(exc), file=sys.stderr, flush=True)
@@ -141,10 +144,28 @@ def search(original, solve, validate, *, budget):
     if failure is None:
         return original, conflicts
     enqueue(frozenset(), failure)
+    observed = {tuple(sorted(candidate)) for candidate in historical} - {original}
+    for candidate in sorted(observed):
+        if not candidate or len(set(candidate)) != len(candidate):
+            raise RuntimeError('invalid historical candidate package inventory')
+        serial += 1
+        distance = len(set(original).symmetric_difference(candidate))
+        heapq.heappush(queue, (0, distance, serial, candidate))
     for _ in range(budget):
         if not queue:
             break
-        _, _, excluded = heapq.heappop(queue)
+        kind, _, _, entry = heapq.heappop(queue)
+        if kind == 0:
+            historical_trials += 1
+            print('[conda-abi] historical transaction candidate: ' +
+                  hashlib.sha256(json.dumps(entry).encode()).hexdigest(), file=sys.stderr, flush=True)
+            failure = check(entry)
+            if failure is None:
+                return entry, conflicts
+            branches.append('relocation')
+            enqueue(frozenset(), failure)
+            continue
+        excluded = entry
         print('[conda-abi] excluded archive identities: ' + ','.join(sorted(excluded)), file=sys.stderr, flush=True)
         try:
             candidate = solve(excluded)
@@ -163,6 +184,7 @@ def search(original, solve, validate, *, budget):
     status = 'search budget reached' if queue else 'search frontier exhausted'
     diagnostic = {'status': status, 'budget': budget, 'branches': len(branches),
                   'unsatisfiable': branches.count('unsatisfiable'),
+                  'historical_trials': historical_trials,
                   'relocation_rejections': len(conflicts), 'remaining_branches': len(queue),
                   'first_conflict': {'owners': conflicts[0]['owners'], 'diagnostic': conflicts[0]['diagnostic']},
                   'last_conflict': {'owners': conflicts[-1]['owners'], 'diagnostic': conflicts[-1]['diagnostic']},
@@ -216,20 +238,126 @@ def recipe_specs(script, python, transaction, post_specs):
     return specs, channels
 
 
-def make_solver(catalogue, original, specs, channels):
+def channel_policy(specs, channels):
     from conda.base.context import context
-    from conda.core.index import _supplement_index_with_system
-    from conda.exceptions import ResolvePackageNotFound, UnsatisfiableError
     from conda.models.channel import Channel
-    from conda.models.match_spec import MatchSpec
-    from conda.resolve import Resolve
-    # Respect the environment's channel policy, including nodefaults.
     allowed = [Channel(value) for value in channels if value != 'nodefaults']
     if 'nodefaults' not in channels:
         allowed.extend(Channel(value) for value in context.default_channels)
     canonical = {channel.canonical_name for channel in allowed}
-    # Explicit channel-qualified specs are part of the original request.
     canonical.update(spec.get_exact_value('channel') for spec in specs if spec.get_exact_value('channel'))
+    return allowed, canonical
+
+
+def matches_historical_candidate(records, specs, canonical, virtual, match_spec):
+    """Check recipe and target constraints of an image-observed exact closure.
+
+    The historical installation is evidence of its dependency closure. Archive
+    index.json is not the historical patched repodata: re-solving an observed
+    closure against it would discard that evidence. Virtual requirements still
+    need to hold on the current target.
+    """
+    by_name = {record.name: record for record in records}
+    if len(by_name) != len(records):
+        raise RuntimeError('historical candidate contains duplicate package names')
+    if any(record.channel.canonical_name not in canonical for record in records):
+        return False
+    selected = {**by_name, **virtual}
+    if any(spec.name not in selected or not spec.match(selected[spec.name]) for spec in specs):
+        return False
+    for record in records:
+        for raw in record.depends:
+            spec = match_spec(raw)
+            if spec.name.startswith('__') and (spec.name not in virtual or not spec.match(virtual[spec.name])):
+                return False
+        for raw in record.constrains:
+            spec = match_spec(raw)
+            if spec.name.startswith('__') and spec.name in virtual and not spec.match(virtual[spec.name]):
+                return False
+    return True
+
+
+def archive_metadata_disagreements(records, virtual, match_spec):
+    """Explain raw index constraints that differ from an image-observed closure."""
+    selected = {record.name: record for record in records}
+    selected.update(virtual)
+    result = []
+    for record in records:
+        for field in ('depends', 'constrains'):
+            for raw in getattr(record, field):
+                spec = match_spec(raw)
+                actual = selected.get(spec.name)
+                if actual is None and field == 'constrains':
+                    continue
+                if actual is None or not spec.match(actual):
+                    result.append({'archive': record.sha256, 'field': field,
+                                   'requirement': raw, 'selected': str(actual) if actual is not None else None})
+    return result
+
+
+def observed_candidates(sources, transaction, catalogue, specs, canonical, virtual,
+                        match_spec, source_specs):
+    original = set(transaction['packages'])
+    root_names = {spec.name for spec in specs}
+    result = set()
+    for env_hash, rows in sorted(sources.items()):
+        for index, row in enumerate(rows):
+            packages = row['packages']
+            if row['python'] != transaction['python'] or set(packages) == original:
+                continue
+            if not packages or len(packages) != len(set(packages)):
+                raise RuntimeError('invalid historical source transaction inventory')
+            if not set(packages) <= catalogue.keys():
+                raise RuntimeError('historical source transaction escaped the target catalogue')
+            records = [catalogue[sha] for sha in packages]
+            if not matches_historical_candidate(records, specs, canonical, virtual, match_spec):
+                continue
+            # A larger unrelated recipe is not a valid donor merely because it
+            # happens to contain every requested package. Preserve the root set.
+            donor_specs = source_specs(env_hash, index, row['python'])
+            if {spec.name for spec in donor_specs} != root_names:
+                continue
+            if not matches_historical_candidate(records, donor_specs, canonical, virtual, match_spec):
+                continue
+            result.add(tuple(sorted(packages)))
+            print('[conda-abi] admitted historical candidate: ' + row['key'] +
+                  ' for ' + transaction['key'], file=sys.stderr, flush=True)
+    return sorted(result)
+
+
+def historical_candidates(lock, transaction, catalogue, specs, channels, recipes, post_specs):
+    from conda.core.index import _supplement_index_with_system
+    from conda.models.match_spec import MatchSpec
+    _, canonical = channel_policy(specs, channels)
+    index = {}
+    _supplement_index_with_system(index)
+    virtual = {record.name: record for record in index.values() if record.name.startswith('__')}
+    sources = lock.get('abi_provenance', {}).get('source_transactions',
+        {key: row['transactions'] for key, row in lock['environments'].items()})
+    def source_specs(env_hash, index, python):
+        donor_specs, _ = recipe_specs(recipes[env_hash], python, index, post_specs[env_hash])
+        return donor_specs
+    candidates = observed_candidates(sources, transaction, catalogue, specs, canonical, virtual,
+                                    MatchSpec, source_specs)
+    # The raw archive index and the repodata used when an image was built are
+    # distinct inputs. Surface any disagreement instead of reporting only UNSAT.
+    for packages in (transaction['packages'], *candidates):
+        records = [catalogue[sha] for sha in packages]
+        disagreements = archive_metadata_disagreements(records, virtual, MatchSpec)
+        if disagreements:
+            print('[conda-abi] historical closure/raw archive metadata disagreement: ' +
+                  json.dumps({'transaction': transaction['key'],
+                              'inventory': hashlib.sha256(json.dumps(sorted(packages)).encode()).hexdigest(),
+                              'disagreements': disagreements}, sort_keys=True), file=sys.stderr, flush=True)
+    return candidates
+
+
+def make_solver(catalogue, original, specs, channels):
+    from conda.core.index import _supplement_index_with_system
+    from conda.exceptions import ResolvePackageNotFound, UnsatisfiableError
+    from conda.models.match_spec import MatchSpec
+    from conda.resolve import Resolve
+    allowed, canonical = channel_policy(specs, channels)
     original_records = [catalogue[sha] for sha in original]
     root_names = {spec.name for spec in specs}
     originals = {prec.name: prec for prec in original_records}
@@ -601,15 +729,20 @@ def explore_transactions(lock, recipes, post_specs, *, validate, catalogue, budg
         return receipts
     candidates = catalogue()
     for env_hash, index, tx, failure in pending:
+        print('[conda-abi] exploring transaction: ' + tx['key'], file=sys.stderr, flush=True)
         domain = {sha: record for sha, record in candidates.items()
                   if artifacts[sha]['name'] != 'python'
                   or python_minor(artifacts, [sha]) == tx['python']}
         with observe('Conda ABI recipe constraints'):
             specs, channels = recipe_specs(recipes[env_hash], tx['python'], index, post_specs[env_hash])
-            solve = make_solver(domain, tx['packages'], specs, channels)
+            historical = historical_candidates(lock, tx, domain, specs, channels, recipes, post_specs)
+        solver = None
         def resolve(excluded):
+            nonlocal solver
             with observe('Conda ABI solver branch'):
-                return solve(excluded)
+                if solver is None:
+                    solver = make_solver(domain, tx['packages'], specs, channels)
+                return solver(excluded)
         def check(packages):
             if set(packages) == set(tx['packages']):
                 raise failure
@@ -617,7 +750,7 @@ def explore_transactions(lock, recipes, post_specs, *, validate, catalogue, budg
                 raise RuntimeError('Conda ABI solver changed the Python minor')
             validate(env_hash, tx, packages)
         try:
-            packages, conflicts = search(tx['packages'], resolve, check, budget=budget)
+            packages, conflicts = search(tx['packages'], resolve, check, budget=budget, historical=historical)
         except MissingNativeLibraries as exc:
             collect(exc)
         else:
@@ -736,29 +869,16 @@ def worker(request_path, result_path):
               'validator_sha256': digest(__file__)}
     with tempfile.TemporaryDirectory(prefix='conda-abi-') as directory:
         work = Path(directory)
-        catalogue = catalog(lock, root)
+        source_lock = {**lock, 'artifacts': historical_artifacts(lock)}
+        def validate(env_hash, tx, candidate):
+            replay(candidate, source_lock, root, runtime, env_hash, work)
         receipts = {}
-        for env_hash, environment in sorted(lock['environments'].items()):
-            original = environment['transactions']
-            rows = []
-            for index, tx in enumerate(original):
-                print('[conda-abi]', tx['key'], file=sys.stderr, flush=True)
-                solver = None
-                def solve(excluded):
-                    nonlocal solver
-                    if solver is None:
-                        specs, channels = recipe_specs(request['recipes'][env_hash], tx['python'], index,
-                                                       request['post_specs'][env_hash])
-                        solver = make_solver(catalogue, tx['packages'], specs, channels)
-                    return solver(excluded)
-                def validate(candidate):
-                    replay(candidate, lock, root, runtime, env_hash, work)
-                selected, conflicts = search(tx['packages'], solve, validate, budget=request['budget'])
-                row = {**tx, 'packages': sorted(selected, key=lambda sha: catalogue[sha].name)}
-                rows.append(row)
-                receipts[tx['key']] = {'original': tx, 'validated': row, 'conflicts': conflicts}
-                Path(result_path).with_suffix('.partial.json').write_text(json.dumps(receipts, sort_keys=True))
-            environment['transactions'] = rows
+        def checkpoint(key, receipt):
+            receipts[key] = receipt
+            Path(result_path).with_suffix('.partial.json').write_text(json.dumps(receipts, sort_keys=True))
+        receipts = explore_transactions(lock, request['recipes'], request['post_specs'], validate=validate,
+            catalogue=lambda: catalog(source_lock, root),
+            budget=request['budget'], completed={}, checkpoint=checkpoint)
         result = {'schema': 1, 'transactions': receipts, 'target': target, 'conda_version': subprocess.check_output(
                   [str(runtime['CONDA']), '--version'], text=True).strip()}
         Path(result_path).write_text(json.dumps(result, sort_keys=True))

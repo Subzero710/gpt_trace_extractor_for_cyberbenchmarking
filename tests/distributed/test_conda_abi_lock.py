@@ -17,7 +17,8 @@ import conda_abi_lock as abi
 import generate_swegym_conda_lock as generator
 
 
-def test_real_missing_symbol_drives_archive_exclusion(tmp_path):
+@pytest.mark.parametrize("historical", [False, True])
+def test_real_missing_symbol_drives_archive_exclusion(tmp_path, historical):
     good = tmp_path / 'good'
     bad = tmp_path / 'bad'
     good.mkdir()
@@ -43,9 +44,10 @@ def test_real_missing_symbol_drives_archive_exclusion(tmp_path):
         attempted.append(excluded)
         assert excluded == {'provider-bad'}
         return ('consumer', 'provider-good')
-    selected, conflicts = abi.search(('consumer','provider-bad'), solve, validate, budget=3)
+    candidates = [('consumer', 'provider-good')] if historical else []
+    selected, conflicts = abi.search(('consumer','provider-bad'), solve, validate, budget=3, historical=candidates)
     assert selected == ('consumer','provider-good')
-    assert attempted == [frozenset({'provider-bad'})]
+    assert attempted == ([] if historical else [frozenset({'provider-bad'})])
     assert 'undefined symbol: required_symbol' in conflicts[0]['diagnostic']
     assert conflicts[0]['owners'][0] == 'provider-bad'
     subprocess.run([str(consumer)], env={**os.environ, 'LD_LIBRARY_PATH': str(good)}, check=True)
@@ -266,6 +268,7 @@ def test_fetch_exploration_reuses_abi_search_and_preserves_recipe_python_minor(t
             return [consumer_sha, good, other_python]
         return solve
     monkeypatch.setattr(abi, 'make_solver', make_solver)
+    monkeypatch.setattr(abi, 'historical_candidates', lambda *args: [])
     checkpoints = {}
     receipts = abi.explore_transactions(lock, {'first': []}, {'first': []}, validate=validate,
         catalogue=lambda: lock['artifacts'], budget=3, completed={}, checkpoint=checkpoints.__setitem__)
@@ -282,6 +285,152 @@ def test_fetch_exploration_reuses_abi_search_and_preserves_recipe_python_minor(t
         pytest.fail('certified exact-context transaction was repeated')
     assert abi.explore_transactions(lock, {}, {}, validate=never, catalogue=never, budget=3,
                                     completed=checkpoints, checkpoint=never) == receipts
+
+
+def test_observed_closure_checks_recipe_channels_and_virtual_packages():
+    from types import SimpleNamespace
+
+    class Spec:
+        def __init__(self, value):
+            self.name, _, self.version = value.partition(' ')
+
+        def match(self, record):
+            return self.name == record.name and (not self.version or self.version == record.version)
+
+    def record(name, version, *, channel='trusted', depends=(), constrains=()):
+        return SimpleNamespace(name=name, version=version, channel=SimpleNamespace(canonical_name=channel),
+                               depends=depends, constrains=constrains)
+
+    python = record('python', '3.8')
+    root = record('root', '1', depends=['__glibc 2.40'], constrains=['__archspec x86_64'])
+    other = record('other', '2')
+    virtual = {'__glibc': record('__glibc', '2.40'), '__archspec': record('__archspec', 'x86_64')}
+    specs = [Spec('root 1'), Spec('python 3.8')]
+    def matches(records, *, target=virtual, channels={'trusted'}, required=specs):
+        return abi.matches_historical_candidate(records, required, channels, target, Spec)
+    assert matches([python, root, other])
+    assert not matches([python, other])
+    assert not matches([record('python', '3.9'), root])
+    assert not matches([python, root, record('other', '2', channel='foreign')])
+    assert not matches([python, root], target={})
+    assert not matches([python, root], target={**virtual, '__glibc': record('__glibc', '2.39')})
+    assert not matches([python, root], target={**virtual, '__archspec': record('__archspec', 'aarch64')})
+    assert matches([python, root], target={'__glibc': virtual['__glibc']})
+    with pytest.raises(RuntimeError, match='duplicate package names'):
+        matches([python, root, other, other])
+
+
+def test_archive_metadata_disagreements_identify_exact_constraint():
+    from types import SimpleNamespace
+
+    class Spec:
+        def __init__(self, value):
+            self.name, _, self.version = value.partition(' ')
+
+        def match(self, record):
+            return self.name == record.name and (not self.version or self.version == record.version)
+
+    def record(name, version, *, depends=(), constrains=()):
+        return SimpleNamespace(name=name, version=version, sha256=name, depends=depends, constrains=constrains)
+    consumer = record('consumer', '1', depends=['provider 2', 'missing', '__glibc 2.40'],
+                      constrains=['optional 1', 'provider 2'])
+    provider = record('provider', '1')
+    virtual = {'__glibc': record('__glibc', '2.40')}
+    conflicts = abi.archive_metadata_disagreements([consumer, provider], virtual, Spec)
+    assert [(row['archive'], row['field'], row['requirement']) for row in conflicts] == [
+        ('consumer', 'depends', 'provider 2'), ('consumer', 'depends', 'missing'),
+        ('consumer', 'constrains', 'provider 2')]
+    assert conflicts[1]['selected'] is None
+
+
+def test_observed_candidates_preserve_root_set_and_source_identity():
+    from types import SimpleNamespace
+
+    class Spec:
+        def __init__(self, value):
+            self.name, _, self.version = value.partition(' ')
+
+        def match(self, record):
+            return self.name == record.name and (not self.version or self.version == record.version)
+
+    channel = SimpleNamespace(canonical_name='trusted')
+    def record(name, version):
+        return SimpleNamespace(name=name, version=version, channel=channel, depends=(), constrains=())
+    catalogue = {'python': record('python', '3.8'), 'old': record('root', '1'),
+                 'good': record('root', '2'), 'extra': record('extra', '1'),
+                 'wrong': record('root', '3')}
+    def transaction(key, packages, python='3.8'):
+        return {'key': key, 'python': python, 'packages': packages}
+    original = transaction('original', ['python', 'old'])
+    donor = transaction('donor', ['good', 'python'])
+    sources = {'original': [original], 'donor': [donor], 'duplicate': [donor],
+               'unrelated': [transaction('unrelated', ['good', 'python', 'extra'])],
+               'wrong': [transaction('wrong', ['wrong', 'python'])],
+               'other_minor': [transaction('other_minor', ['good', 'python'], '3.9')]}
+    specs = [Spec('root'), Spec('python 3.8')]
+    def source_specs(env, index, python):
+        assert index == 0 and python == '3.8'
+        if env == 'unrelated':
+            return [*specs, Spec('extra')]
+        if env == 'wrong':
+            return [Spec('root 2'), specs[1]]
+        return [Spec('root 2'), specs[1]]
+    assert abi.observed_candidates(sources, original, catalogue, specs, {'trusted'}, {}, Spec, source_specs) == [('good', 'python')]
+    with pytest.raises(RuntimeError, match='escaped the target catalogue'):
+        abi.observed_candidates({'invalid': [transaction('invalid', ['python', 'unknown'])]},
+                                original, catalogue, specs, {'trusted'}, {}, Spec, source_specs)
+
+
+def test_search_historical_candidates_share_budget_and_require_replay():
+    visited = []
+    def validate(candidate):
+        visited.append(candidate)
+        if 'bad' in candidate:
+            raise abi.RelocationConflict(['bad'], 'unresolved symbol')
+    def never(_):
+        pytest.fail('solver invoked before admitted historical candidates')
+    original = ('bad', 'consumer', 'python')
+    closer = ('bad', 'consumer', 'python-new')
+    valid = ('good', 'consumer', 'python-new')
+    with pytest.raises(RuntimeError, match='no validated historical') as caught:
+        abi.search(original, never, validate, budget=1, historical=[valid, closer, closer, original])
+    report = json.loads(str(caught.value).split(': ', 1)[1])
+    assert report['historical_trials'] == report['branches'] == 1
+    assert report['relocation_rejections'] == 2
+    assert report['status'] == 'search budget reached'
+    assert visited == [tuple(sorted(original)), tuple(sorted(closer))]
+    visited.clear()
+    selected, conflicts = abi.search(original, never, validate, budget=2, historical=[valid, closer])
+    assert selected == tuple(sorted(valid))
+    assert len(conflicts) == 2
+    assert visited == [tuple(sorted(original)), tuple(sorted(closer)), tuple(sorted(valid))]
+
+
+def test_exploration_validates_observed_candidate_in_requested_scope(monkeypatch):
+    lock, python, other_python, consumer, bad, good = exploration_fixture()
+    validated = []
+    def validate(env, tx, packages):
+        validated.append((env, tx['key'], set(packages)))
+        if bad in packages:
+            raise abi.RelocationConflict([bad, consumer], 'unresolved symbol')
+    monkeypatch.setattr(abi, 'recipe_specs', lambda *args: (['constraints'], ['channels']))
+    def candidates(source, tx, domain, specs, channels, recipes, post_specs):
+        assert source is lock
+        assert tx['key'] == 'first'
+        assert specs == ['constraints'] and channels == ['channels']
+        donor = source['environments']['second']['transactions'][0]
+        assert set(donor['packages']) <= domain.keys()
+        return [donor['packages']]
+    monkeypatch.setattr(abi, 'historical_candidates', candidates)
+    monkeypatch.setattr(abi, 'make_solver', lambda *args: pytest.fail('unnecessary solver invocation'))
+    checkpoints = {}
+    result = abi.explore_transactions(lock, {'first': []}, {'first': []}, validate=validate,
+        catalogue=lambda: lock['artifacts'], budget=1, completed={}, checkpoint=checkpoints.__setitem__)
+    assert result == checkpoints
+    assert result['first']['original'] == lock['environments']['first']['transactions'][0]
+    assert set(result['first']['validated']['packages']) == {python, consumer, good}
+    assert validated[-1] == ('first', 'first', {python, consumer, good})
+    assert result['first']['conflicts'][0]['owners'] == [bad, consumer]
 
 
 def test_fetch_native_demands_precede_abi_search_and_keep_completed_receipts():
