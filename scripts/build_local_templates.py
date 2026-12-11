@@ -443,9 +443,32 @@ def warm_cache_gib(virtual_gib):
     return max(16, virtual_gib // 4)
 
 
+TASK_FAILURE_PREFIX = "GPTTRACE_TASK_FAILURE "
+
+
+def task_boot_program(body, instance_id, scope):
+    wrapped = "/usr/bin/python3 - <<'PY_GUEST'\ntry:\n"
+    wrapped += "".join("    " + line + "\n" for line in body.splitlines())
+    wrapped += ("except BaseException as exc:\n"
+                "    import json\n"
+                "    detail = getattr(exc, 'stderr', None)\n"
+                "    if isinstance(detail, bytes): detail = detail.decode(errors='replace')\n"
+                "    message = type(exc).__name__ + ': ' + str(exc)[:1000]\n"
+                "    if hasattr(exc, 'recipe_context'):\n"
+                "        message = type(exc).__name__ + ': ' + exc.recipe_context + '\\n' + exc.recipe_diagnostic[-1000:]\n"
+                "        if exc.recipe_command is not None: message += '\\ncommand=' + repr(exc.recipe_command)[:1000]\n"
+                "    if detail: message += '\\n' + str(detail)[-2000:]\n"
+                "    message = " + repr("task=" + instance_id + "; scope=" + str(scope) + "; ") + " + message\n"
+                "    record = {'summary': message, 'command': getattr(exc, 'recipe_command', None)}\n"
+                "    print(" + repr(TASK_FAILURE_PREFIX) + " + json.dumps(record), flush=True)\n"
+                "    raise RuntimeError(message) from None\nPY_GUEST\n")
+    return wrapped
+
+
 def guest_failure_diagnostics(image):
     """Read-only recovery of the guest's firstboot failure, including kernel OOM."""
     messages = []
+    task_failure = None
     # APT's native diagnostic is in a separate file; its exception embeds
     # every .deb argument and can otherwise consume the broker error budget.
     for path in ("/opt/swe-gym-os/install.log", "/opt/swe-gym-build/os-artifacts/install.log"):
@@ -468,7 +491,18 @@ def guest_failure_diagnostics(image):
             messages.append(f"{path}: diagnostic unavailable: {exc}")
             continue
         if result.returncode == 0:
-            messages.append(f"{path}:\n" + result.stdout.decode(errors="replace")[-6000:])
+            output = result.stdout.decode(errors="replace")
+            if path.endswith("/swe-gym-lite-builder.log"):
+                for line in reversed(output.splitlines()):
+                    if line.startswith(TASK_FAILURE_PREFIX):
+                        try:
+                            record = json.loads(line[len(TASK_FAILURE_PREFIX):])
+                        except ValueError:
+                            break
+                        if isinstance(record, dict) and isinstance(record.get('summary'), str):
+                            task_failure = record['summary']
+                        break
+            messages.append(f"{path}:\n" + output[-6000:])
     try:
         with tempfile.TemporaryDirectory(prefix="gpt-trace-guest-journal-") as directory:
             extracted = subprocess.run(
@@ -487,6 +521,8 @@ def guest_failure_diagnostics(image):
                         messages.append("guest system journal:\n" + "\n".join(relevant[-60:]))
     except (OSError, subprocess.TimeoutExpired) as exc:
         messages.append(f"guest journal unavailable: {exc}")
+    if task_failure is not None:
+        messages.insert(0, f"failed guest image: {image}\n{task_failure}")
     return "\n".join(messages)[:12000] or "no readable guest diagnostics"
 
 
@@ -1738,14 +1774,7 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             else:
                 raise ValueError("unknown task boot mode: " + str(mode))
             body = "\n".join(lines) + "\n"
-            wrapped = "/usr/bin/python3 - <<'PY_GUEST'\ntry:\n"
-            wrapped += "".join("    " + line + "\n" for line in body.splitlines())
-            wrapped += ("except BaseException as exc:\n"
-                        "    detail = getattr(exc, 'stderr', None)\n"
-                        "    if isinstance(detail, bytes): detail = detail.decode(errors='replace')\n"
-                        "    message = type(exc).__name__ + ': ' + str(exc)[:1000]\n"
-                        "    if detail: message += '\\n' + str(detail)[-2000:]\n"
-                        "    raise RuntimeError(message) from None\nPY_GUEST\n")
+            wrapped = task_boot_program(body, item['instance_id'], scope)
             return wrapped, completion
 
 

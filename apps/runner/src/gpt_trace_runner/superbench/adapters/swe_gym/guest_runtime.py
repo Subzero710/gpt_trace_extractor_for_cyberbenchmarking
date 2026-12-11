@@ -151,6 +151,7 @@ def run(*args, cwd=None, env=None, input=None, elementary=False):
 
 
 SHARED_WARM_CACHE_ROOT = Path("/mnt/gpt-trace-warm-cache")
+COMPILER_HASHES_PATH = Path("/run/gpt-trace-compiler-hashes.json")
 TASK_INPUT_ROOT = Path("/opt/swe-gym-task")
 BUILDER_WHEEL_STORE = TASK_INPUT_ROOT / "wheel-cas"
 TASK_RUNTIME_SCHEMA = 9
@@ -286,6 +287,27 @@ def _compiler_conda_closure(prefix, records, executables):
     return dict(sorted(result.items()))
 
 
+def _compiler_command(arguments, ccache):
+    """Normalize our explicit launcher syntax, never a masquerading compiler."""
+    executable = shutil.which(arguments[0])
+    if executable is None:
+        raise RuntimeError('configured target compiler is missing: ' + arguments[0])
+    if os.path.samefile(executable, ccache):
+        # Exports use the explicit ccache executable followed by the actual
+        # compiler and its arguments. Reactivation can retain that export.
+        if Path(executable).name != Path(ccache).name or len(arguments) < 2 or arguments[1].startswith('-'):
+            raise RuntimeError('ambiguous compiler cache launcher: ' + shlex.join(arguments))
+        arguments = arguments[1:]
+        executable = shutil.which(arguments[0])
+        if executable is None:
+            raise RuntimeError('configured target compiler is missing: ' + arguments[0])
+        if os.path.samefile(executable, ccache):
+            raise RuntimeError('nested compiler cache launcher')
+    if Path(executable).name == Path(ccache).name:
+        raise RuntimeError('configured compiler cache launcher differs from the selected executable')
+    return [executable, *arguments[1:]]
+
+
 def compiler_cache_exports():
     shared = _shared_warm_cache()
     if shared is None or not os.environ.get('CONDA_PREFIX'):
@@ -300,7 +322,7 @@ def compiler_cache_exports():
     if folder.is_symlink():
         raise RuntimeError('unsafe shared compiler cache directory')
     folder.mkdir(exist_ok=True)
-    hashes_path = Path('/run/gpt-trace-compiler-hashes.json')
+    hashes_path = COMPILER_HASHES_PATH
     if hashes_path.is_symlink():
         raise RuntimeError('unsafe guest compiler digest cache')
     hashes = json.loads(hashes_path.read_bytes()) if hashes_path.exists() else {}
@@ -349,13 +371,12 @@ def compiler_cache_exports():
             if name == 'CC':
                 raise RuntimeError('target interpreter has no configured C compiler')
             continue
-        executable = shutil.which(arguments[0])
-        if executable is None:
-            raise RuntimeError('configured target compiler is missing: ' + arguments[0])
-        if Path(executable).resolve() == Path(ccache).resolve():
-            raise RuntimeError('nested compiler cache launcher')
-        command = [executable, *arguments[1:]]
-        toolchain = {'command': command, 'compiler': file_hash(executable), 'programs': {}}
+        command = _compiler_command(arguments, ccache)
+        executable = command[0]
+        compiler_hash = file_hash(executable)
+        if compiler_hash == identity['compiler_cache']:
+            raise RuntimeError('configured compiler is a copy of the compiler cache launcher')
+        toolchain = {'command': command, 'compiler': compiler_hash, 'programs': {}}
         executables.add(executable)
         for program in ('cc1', 'cc1plus', 'as'):
             result = subprocess.check_output(command + ['-print-prog-name=' + program], text=True).strip()
@@ -407,28 +428,40 @@ def _with_compiler_cache(commands, prefix):
 
 
 class RecipeFailure(RuntimeError):
-    def __init__(self, message, observations):
-        super().__init__(message)
+    def __init__(self, context, observations, *, diagnostic, command=None):
+        super().__init__(context + ': ' + diagnostic)
         self.native_observations = observations
+        self.recipe_context = context
+        self.recipe_diagnostic = diagnostic
+        self.recipe_command = command
 
 
-def _recipe_observations(output, marker):
+def _recipe_failure_details(output, marker, commands, *, native):
     output.seek(0)
-    observations = set()
+    observations = set() if native else None
+    failed = None
+    start = 0
+    offset = 0
     with _template_operation('scan-native-diagnostics'):
+        pattern = re.compile(re.escape(marker) + r'([0-9]+)\r?\n')
         for raw in output:
+            offset += len(raw)
             line = raw.decode(errors='replace')
-            if line.startswith(marker):
-                observations.clear()
-            else:
+            match = pattern.fullmatch(line)
+            if match is not None and int(match[1]) < len(commands):
+                failed = int(match[1])
+                start = offset
+                if observations is not None:
+                    observations.clear()
+            elif observations is not None:
                 observations.update(_native_diagnostics(line))
-    return observations
+    return failed, start, observations
 
 
-def _template_script(commands, *, marker=None):
+def _template_script(commands, *, marker=None, failure_events=False):
     for index, command in enumerate(commands):
         if marker is not None:
-            yield 'printf "%s\\n" ' + shlex.quote(marker + str(index))
+            yield 'printf "\\n%s\\n" ' + shlex.quote(marker + str(index))
         # Each pinned recipe entry is a complete Bash fragment. Keep it in the
         # same shell so activation, variables, cwd and failure semantics persist.
         if command.startswith(str(CONDA) + " create "):
@@ -436,10 +469,10 @@ def _template_script(commands, *, marker=None):
             continue
         label = f"recipe-{index}"
         yield f"printf 'GPTTRACE_TEMPLATE begin {label}\\n' >/dev/ttyS0"
-        if marker is not None:
+        if failure_events:
             yield "trap " + shlex.quote(f"printf 'GPTTRACE_TEMPLATE end {label}\\n' >/dev/ttyS0") + " EXIT"
         yield command
-        if marker is not None:
+        if failure_events:
             yield "trap - EXIT"
         yield f"printf 'GPTTRACE_TEMPLATE end {label}\\n' >/dev/ttyS0"
 
@@ -448,16 +481,16 @@ def shell(commands, *, cwd, env=None, offline=False, log=None):
     marker = None
     traced = os.environ.get("GPTTRACE_TEMPLATE_TRACE") == "1"
     elementary = False
+    native = bool(os.environ.get('GPT_TRACE_NATIVE_ROUND'))
     if traced:
-        commands = list(commands)
-        if os.environ.get('GPT_TRACE_NATIVE_ROUND'):
-            marker = 'GPTTRACE_RECIPE_' + os.urandom(16).hex() + '_'
-        if any(command.startswith(str(CONDA) + ' create ') for command in commands):
-            commands = _template_script(commands, marker=marker)
+        recipe_commands = list(commands)
+        marker = 'GPTTRACE_RECIPE_' + os.urandom(16).hex() + '_'
+        if any(command.startswith(str(CONDA) + ' create ') for command in recipe_commands):
+            commands = _template_script(recipe_commands, marker=marker, failure_events=native)
         else:
             elementary = True
-            commands = [fragment for index, command in enumerate(commands)
-                        for fragment in ((['printf "%s\\n" ' + shlex.quote(marker + str(index))] if marker else []) + [command])]
+            commands = [fragment for index, command in enumerate(recipe_commands)
+                        for fragment in (['printf "\\n%s\\n" ' + shlex.quote(marker + str(index)), command])]
     script = "set -eo pipefail\n" + "\n".join(commands) + "\n"
     if offline:
         script = "ip link set lo up\n" + script
@@ -471,10 +504,22 @@ def shell(commands, *, cwd, env=None, offline=False, log=None):
             status = (_run_elementary_pip(argv, cwd=cwd, env=env, input=None, log=output) if elementary else
                       subprocess.run(argv, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT).returncode)
             if status:
-                observations = _recipe_observations(output, marker) if marker is not None else None
+                context = f"official setup failed ({status})"
+                if log is not None:
+                    context += f"; log={log}"
+                start = 0
+                observations = None
+                command = None
+                if marker is not None:
+                    failed, start, observations = _recipe_failure_details(
+                        output, marker, recipe_commands, native=native)
+                    if failed is not None:
+                        context += f"; command_index={failed}"
+                        command = recipe_commands[failed]
                 output.seek(0, os.SEEK_END)
-                output.seek(max(0, output.tell()-16384))
-                raise RecipeFailure(f"official setup failed ({status}): {output.read().decode(errors='replace')}", observations)
+                output.seek(max(start, output.tell()-16384))
+                raise RecipeFailure(context, observations, diagnostic=output.read().decode(errors='replace'),
+                                    command=command)
 
 
 def stream_digest(path):
