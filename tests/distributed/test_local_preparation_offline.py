@@ -166,6 +166,8 @@ class WheelCacheFormatTests(unittest.TestCase):
             (payload / "identity.json").write_text(json.dumps({key: item[key]
                 for key in ("instance_id", "repo", "base_commit", "env_hash")}))
             (payload / "wheel-files.json").write_text(json.dumps(manifest, sort_keys=True))
+            (payload / "task-provenance" / (item["instance_id"] + ".wheel-provenance.json")).write_text(
+                json.dumps({"schema": 1, "receipts": {}}))
             archive = root / "cache.tar.gz"
             integrity = self.pack(payload, archive)
             artifact = {**integrity, "path": str(archive), "cache_format": 2,

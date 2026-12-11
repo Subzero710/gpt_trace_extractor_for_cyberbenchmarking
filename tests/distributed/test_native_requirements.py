@@ -577,7 +577,8 @@ def test_actual_pip_install_capture_retains_ephemeral_wheel_bytes(tmp_path):
     record_path = prefix/receipt['record']
     installed = record_path.parent.parent/'fixture/__init__.py'
     installed.write_bytes(b'changed')
-    assert runtime._captured_install_wheel(prefix, directory, 'fixture', Requirement('fixture==1')) is None
+    with pytest.raises(RuntimeError, match='installed wheel member (size|hash) differs: fixture:'):
+        runtime._captured_install_wheel(prefix, directory, 'fixture', Requirement('fixture==1'))
     assert not list(prefix.rglob('gpttrace-capture-*.pth'))
 
 

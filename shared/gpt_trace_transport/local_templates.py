@@ -24,7 +24,7 @@ RUNTIME = PINS.parent
 BUILDER = Path("scripts/build_local_templates.py")
 GOLDEN_BUILDER = Path("infra/workstation/image/build.py")
 TEMPLATE_ABI = 1
-TASK_RUNTIME_SCHEMA = 9
+TASK_RUNTIME_SCHEMA = 10
 FETCH_SOURCE_FILES = (
     "scripts/superbench_pool.py",
     "scripts/conda_abi_lock.py",
