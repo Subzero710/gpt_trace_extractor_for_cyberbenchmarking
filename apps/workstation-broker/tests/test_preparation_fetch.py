@@ -16,11 +16,13 @@ from gpt_trace_transport import local_templates as templates
 
 
 def _source_tree(root: Path) -> None:
+    repository = Path(__file__).resolve().parents[3]
+    native_validator = (templates.RUNTIME / "os_packages.py").as_posix()
     for relative in jobs.FETCH_SOURCE_FILES:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        if relative.endswith('/Cargo.toml'):
-            path.write_bytes((Path(__file__).resolve().parents[3] / relative).read_bytes())
+        if relative.endswith('/Cargo.toml') or relative == native_validator:
+            path.write_bytes((repository / relative).read_bytes())
         else:
             path.write_text(relative + "\n")
     for relative in jobs.fetch_runtime_executables(root):
@@ -69,7 +71,15 @@ def test_known_pre_download_failures_retry_only_before_any_pool_bytes(tmp_path, 
     assert not jobs.pre_download_fetch_retryable(state, base)
 
 
-def test_fetch_sources_are_staged_outside_private_repo_and_sealed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("requirements, optional, expected", [
+    ({}, (), {"requirements": {}, "optional": []}),
+    ({"header:fixture.h": ["usr/include/fixture.h", "usr/include/fixture.h"],
+      "tool:fixture-tool": ["usr/bin/fixture-tool"]}, ("header:fixture.h",),
+     {"requirements": {"header:fixture.h": ["usr/include/fixture.h"],
+                       "tool:fixture-tool": ["usr/bin/fixture-tool"]},
+      "optional": ["header:fixture.h"]}),
+])
+def test_fetch_sources_are_staged_outside_private_repo_and_sealed(tmp_path, monkeypatch, requirements, optional, expected):
     if os.geteuid() != 0:
         pytest.skip("root ownership is required for fetch source sealing")
     private = tmp_path / "private-repo"
@@ -101,7 +111,8 @@ def test_fetch_sources_are_staged_outside_private_repo_and_sealed(tmp_path, monk
         expected_sources = {name: hashlib.sha256((private/name).read_bytes()).hexdigest()
                             for name in jobs.FETCH_SOURCE_FILES}
         source_root, program = jobs.stage_fetch_sources(manager, pool, golden_dependency=dependency,
-                                                       expected_sources=expected_sources)
+                                                       expected_sources=expected_sources, native_requests=requirements,
+                                                       native_optional=optional)
     finally:
         jobs.golden_dependency_identity = original_identity
     assert source_root == pool / "source"
@@ -133,7 +144,7 @@ def test_fetch_sources_are_staged_outside_private_repo_and_sealed(tmp_path, monk
     assert (source_root / "golden-dpkg-status").read_bytes() == status
     assert stat.S_IMODE((source_root / "golden-dpkg-status").stat().st_mode) == 0o444
     assert not (source_root / "golden-include.tar").exists()
-    assert (source_root / "native-requests.json").read_bytes() == b"{}\n"
+    assert (source_root / "native-requests.json").read_bytes() == templates.canonical(expected) + b"\n"
     assert stat.S_IMODE((source_root / "native-requests.json").stat().st_mode) == 0o444
     assert stat.S_IMODE(source_root.stat().st_mode) == 0o555
 

@@ -85,6 +85,8 @@ jobs:
       - name: Install test dependencies in this isolated environment
         run: |
           python -m pip install -e ./shared -e './apps/workstation-broker[test]' -e './apps/runner[test]' cryptography
+      - name: Exercise root-owned fetch source staging and attestation
+        run: sudo "$(command -v python)" -m pytest -q -rs apps/workstation-broker/tests/test_preparation_fetch.py
       - name: Exercise offline recovery, CAS, network and transport behavior
         run: |
           sudo "$(command -v python)" -m coverage run --branch --source=scripts,shared/gpt_trace_transport,apps/workstation-broker/src -m pytest -vv -rs tests/distributed --ignore=tests/distributed/test_golden_resume.py
