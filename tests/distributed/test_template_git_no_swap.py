@@ -82,7 +82,8 @@ def test_task_boot_preserves_native_stderr():
     namespace = {'TASK_RUNTIME_SCHEMA': builder.TASK_RUNTIME_SCHEMA, 'TASK_COMPLETION': builder.TASK_COMPLETION,
                  'job': {'compatibility': {'golden_sha256': golden}},
                  'identity': {'pool_inputs_sha256': pool_inputs},
-                 'digest': builder.digest, 'GUEST': builder.GUEST}
+                 'digest': builder.digest, 'GUEST': builder.GUEST,
+                 'task_boot_program': builder.task_boot_program}
     exec(compile(ast.Module(body=[node], type_ignores=[]), '<task_boot>', 'exec'), namespace)
     script, completion = namespace['task_boot']({'instance_id': 'sample'}, {}, pool_inputs, mode='warm')
     assert completion['scope'] == pool_inputs

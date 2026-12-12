@@ -957,21 +957,25 @@ def prepare_evaluator_repository(item, artifact, folder, *, destination="/testbe
                    wheel_capture=capture)
 
 
-def finish_evaluator_setup(item, artifact, setup, folder, *, destination="/testbed"):
+def _complete_evaluator_setup(item, artifact, setup, folder, prefix, *, destination):
     folder = Path(folder)
     capture = folder / 'installed-wheel-capture'
     if capture.is_symlink() or not capture.is_dir():
         raise RuntimeError('missing evaluator installation capture')
-    evaluation_setup(item, recovery_env_prefix(item), setup, folder, destination=destination,
+    evaluation_setup(item, prefix, setup, folder, destination=destination,
                      wheel_capture=capture)
     shutil.rmtree(capture)
     return {"base_commit": item["base_commit"], "env_hash": item["env_hash"], "source_sha256": artifact["sha256"]}
 
 
+def finish_evaluator_setup(item, artifact, setup, folder, *, destination="/testbed"):
+    return _complete_evaluator_setup(item, artifact, setup, folder, recovery_env_prefix(item),
+                                     destination=destination)
+
+
 def prepare_evaluator(item, artifact, setup, folder, *, destination="/testbed"):
     prefix = prepare_evaluator_repository(item, artifact, folder, destination=destination)
-    evaluation_setup(item, prefix, setup, Path(folder), destination=destination)
-    return {"base_commit": item["base_commit"], "env_hash": item["env_hash"], "source_sha256": artifact["sha256"]}
+    return _complete_evaluator_setup(item, artifact, setup, folder, prefix, destination=destination)
 
 
 def evaluate_clean(item, artifact, candidate, *, candidate_sha256, candidate_size,

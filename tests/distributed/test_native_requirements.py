@@ -490,7 +490,12 @@ def test_full_recipe_log_discovers_only_failing_command(tmp_path):
     marker = 'GPTTRACE_RECIPE_fixture_'
     data = (marker+'0\nfatal error: optional.h: No such file or directory\n'+marker+'1\n'
             'fatal error: required.h: No such file or directory\n'+'x'*20000+'\n').encode()
-    assert runtime._recipe_observations(io.BytesIO(data), marker) == {('header','required.h')}
+    commands = ['optional probe', 'required build']
+    failed, start, observations = runtime._recipe_failure_details(io.BytesIO(data), marker, commands, native=True)
+    assert failed == 1
+    assert data[start:].startswith(b'fatal error: required.h:')
+    assert observations == {('header', 'required.h')}
+    assert runtime._recipe_failure_details(io.BytesIO(data), marker, commands, native=False) == (failed, start, None)
 
 
 def test_cross_context_wheel_reuse_requires_exact_installed_payload(tmp_path, monkeypatch):

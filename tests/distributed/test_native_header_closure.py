@@ -662,12 +662,14 @@ def test_native_common_stage_requires_exact_incomplete_image_proof(tmp_path):
     assert builder.select_native_common_stage([stage],next_identity,current,archives) is None
 
 
-def test_completed_common_donor_requires_unchanged_inputs_and_independent_copy(tmp_path, monkeypatch):
+def test_completed_common_donor_requires_verified_inputs_and_shared_immutable_ancestry(tmp_path, monkeypatch):
     if os.geteuid() != 0:
         pytest.skip('root-owned donor required')
     builder = load(ROOT/'scripts/build_local_templates.py')
     previous, current = _additive_manifest_fixture()
     folder = tmp_path/'donor'; folder.mkdir()
+    golden = tmp_path/'golden.qcow2'; golden.write_bytes(b'fixture golden'); golden.chmod(0o444)
+    monkeypatch.setattr(builder, 'BASE', golden)
     compatibility = {'template_abi': 1, 'source_fingerprint': 'a'*64}
     identity = {'compatibility': compatibility, 'nonapt_inputs_sha256': 'b'*64,
                 'pool_inputs_sha256': 'c'*64, 'apt_inputs_sha256': 'd'*64}
@@ -688,7 +690,8 @@ def test_completed_common_donor_requires_unchanged_inputs_and_independent_copy(t
     options = dict(archive_provenance=markers['/opt/swe-gym-lite/environment-cache-provenance.json'],
                    completion_matches=lambda image,path,value: markers.get(path)==value,
                    guest_json=lambda image,path: markers[path],
-                   image_info=lambda image: {'format':'qcow2','backing-filename':str(builder.BASE)})
+                   image_info=lambda image: {'format':'qcow2','backing-filename-format':'qcow2',
+                                             'backing-filename':str(golden)})
     assert builder._completed_common_candidate([folder], identity, previous, **options) == (True,folder,identity,previous,None)
     next_identity = {**identity, 'pool_inputs_sha256':'e'*64,'apt_inputs_sha256':'f'*64}
     assert builder._completed_common_candidate([folder], next_identity,current,**options) == (False,folder,identity,previous,None)
@@ -697,16 +700,25 @@ def test_completed_common_donor_requires_unchanged_inputs_and_independent_copy(t
     assert builder._completed_common_candidate([folder],changed_plan,previous,**options) == (False,folder,identity,previous,None)
     assert builder._completed_common_candidate([folder],changed_plan,current,**{**options,'archive_provenance':{'kind':'changed'}}) is None
     assert builder._completed_common_candidate([folder],next_identity,{**current,'installed_after': {**current['installed_after'],'first':{'version':'2','architecture':'all'}}},**options) is None
-    monkeypatch.setattr(builder, 'free_space', lambda *_: None)
-    copy = tmp_path/'common-copy.qcow2'
-    builder._copy_completed_common(common,copy,builder.digest(common),margin=0)
-    assert copy.read_bytes() == common.read_bytes()
-    assert not copy.samefile(common)
-    copy.write_bytes(b'changed')
-    assert common.read_bytes().startswith(b'fixture')
+    imported = tmp_path/'imported/common.qcow2'
+    imported.parent.mkdir()
+    original_sha = builder.digest(common)
+    builder._import_completed_common(common, imported, original_sha, exact=True, base=golden,
+                                     image_info=options['image_info'], create=lambda *_: pytest.fail('copied common'))
+    assert imported.samefile(common)
+    assert not imported.stat().st_mode & 0o222
+    with pytest.raises(RuntimeError, match='mutation of a shared image'):
+        builder._require_private_image(imported)
+    assert builder.digest(common) == original_sha
+    bad = tmp_path/'bad/common.qcow2'
+    bad.parent.mkdir()
     with pytest.raises(RuntimeError, match='bytes differ'):
-        builder._copy_completed_common(common,tmp_path/'bad.qcow2','0'*64,margin=0)
-    assert not (tmp_path/'bad.qcow2').exists()
+        builder._import_completed_common(common, bad, '0'*64, exact=True, base=golden,
+                                         image_info=options['image_info'], create=lambda *_: pytest.fail('copied common'))
+    assert not bad.exists()
+    golden.chmod(0o644)
+    with pytest.raises(ValueError):
+        builder._completed_common_candidate([folder], identity, previous, **options)
 
 
 def test_completed_task_cache_uses_the_environment_native_scope():

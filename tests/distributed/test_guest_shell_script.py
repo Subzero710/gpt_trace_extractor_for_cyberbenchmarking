@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import re
 import runpy
 import subprocess
 from pathlib import Path
@@ -49,7 +50,25 @@ def test_large_recipe_preserves_shell_state_and_cleans_script(tmp_path, monkeypa
         commands.append('sleep 1.2')
     log = tmp_path / 'recipe.log'
     shell(commands, cwd=tmp_path, log=log)
-    assert log.read_text().splitlines() == ['preserved', str(tmp_path / 'subdir'), '']
+    lines = log.read_text().splitlines()
+    if trace:
+        # The diagnostic stream frames each command with a unique recipe marker.
+        # Remove only verified framing, preserving empty lines from the recipe.
+        markers, payload = [], []
+        index = 0
+        while index < len(lines):
+            match = (re.fullmatch(r'(GPTTRACE_RECIPE_[0-9a-f]{32}_)([0-9]+)', lines[index + 1])
+                     if lines[index] == '' and index + 1 < len(lines) else None)
+            if match:
+                markers.append((match[1], int(match[2])))
+                index += 2
+            else:
+                payload.append(lines[index])
+                index += 1
+        assert [number for _, number in markers] == list(range(len(commands)))
+        assert len({prefix for prefix, _ in markers}) == 1
+        lines = payload
+    assert lines == ['preserved', str(tmp_path / 'subdir'), '']
     assert not Path((tmp_path / 'script-path').read_text().strip()).exists()
     if trace:
         events = [line.split() for line in serial.read_text().splitlines()]

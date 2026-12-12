@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import json
 import shlex
+import venv
 from pathlib import Path
+
+import pytest
 
 from test_swe_gym_sources_v2 import history
 from gpt_trace_runner.superbench.adapters.swe_gym import guest_runtime as guest, task_sources
 
 
-def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_hidden(history, tmp_path, monkeypatch):
+@pytest.fixture
+def replay_prefix(tmp_path):
+    prefix = tmp_path / "frozen-environment"
+    venv.EnvBuilder(with_pip=True).create(prefix)
+    return prefix
+
+
+@pytest.mark.parametrize("missing_provenance", [False, True])
+def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_hidden(
+        history, tmp_path, monkeypatch, replay_prefix, missing_provenance):
     _, item, archive, record, *_ = history
     artifact = {**record,"path":str(archive)}
     teacher = tmp_path / "teacher"
@@ -22,13 +34,17 @@ def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_
     (root / "task-provenance").mkdir(parents=True)
     (root / "task-provenance" / (item["instance_id"] + ".json")).write_text("{}")
     monkeypatch.setattr(guest, "ROOT", root)
+    if not missing_provenance:
+        guest._wheel_provenance_path(item).write_text(json.dumps({"schema": 1, "receipts": {}}))
     monkeypatch.setattr(guest, "env_inventory", lambda prefix: {})
     monkeypatch.setattr(guest, "verify_os_packages", lambda: None)
     events = []
     def prepare(item, *, artifact, **kwargs):
         guest.clean_checkout(item, artifact, evaluator)
-        events.append("base")
-        return tmp_path / "frozen-environment"
+        with guest._capture_pip_installations(replay_prefix, kwargs["wheel_capture"], {}) as env:
+            assert env["GPT_TRACE_PIP_CAPTURE_PHASE"] == "repo_setup"
+            events.append("base")
+        return replay_prefix
     monkeypatch.setattr(guest, "prepare", prepare)
     original_apply, original_shell = guest.apply_candidate, guest.shell
     def apply(*args, **kwargs):
@@ -39,6 +55,8 @@ def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_
         stage = Path(kwargs["log"]).name
         if stage == "eval-setup.log":
             events.append("setup")
+            assert kwargs["env"]["GPT_TRACE_PIP_CAPTURE_PHASE"] == "eval_setup"
+            assert Path(kwargs["env"]["GPT_TRACE_PIP_CAPTURE_DIR"]) == logs / "installed-wheel-capture"
             assert (evaluator / "setup.py").read_text() == "BASE SETUP\n"
             # An official setup mutation is restored after install, so applying
             # the exact base-relative persisted candidate remains well defined.
@@ -53,9 +71,18 @@ def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_
             (logs / "tests.exit").write_text("1\n")
             (logs / "tests.log").write_text("FAILED native_test\n")
     monkeypatch.setattr(guest, "shell", shell)
-    proof = guest.evaluate_clean(item, artifact, patch, candidate_sha256=captured["sha256"], candidate_size=captured["size"],
+    arguments = dict(candidate_sha256=captured["sha256"], candidate_size=captured["size"],
         setup=["cat setup.py > " + shlex.quote(str(observed)), "printf 'OFFICIAL SETUP MUTATION\\n' > setup.py"],
         hidden=["printf 'hidden after candidate\\n' > hidden-test.txt"], test_command="native test command", folder=logs, destination=evaluator)
+    if missing_provenance:
+        with pytest.raises(RuntimeError, match="missing frozen installed wheel provenance"):
+            guest.evaluate_clean(item, artifact, patch, **arguments)
+        assert events == ["base", "setup"]
+        assert (logs / "installed-wheel-capture").is_dir()
+        assert not (evaluator / "hidden-test.txt").exists()
+        return
+    proof = guest.evaluate_clean(item, artifact, patch, **arguments)
+    assert not (logs / "installed-wheel-capture").exists()
     assert events == ["base","setup","candidate","hidden","tests"]
     assert observed.read_text() == "BASE SETUP\n"
     assert (evaluator / "setup.py").read_text() == "CANDIDATE SETUP\n"
@@ -109,7 +136,7 @@ def test_warming_freezes_repo_and_eval_install_inventories_separately(history, t
     assert json.loads((records / (item["instance_id"] + ".json")).read_text()) == {"pip_freeze": "repo-dependency==1\neval-dependency==2"}
 
 
-def test_clean_replay_verifies_each_install_against_its_own_frozen_phase(history, tmp_path, monkeypatch):
+def test_clean_replay_verifies_each_install_against_its_own_frozen_phase(history, tmp_path, monkeypatch, replay_prefix):
     _, item, archive, record, *_ = history
     item = {**item, "repo_script_list": []}
     root, logs, checkout = tmp_path / "runtime", tmp_path / "logs", tmp_path / "checkout"
@@ -120,17 +147,25 @@ def test_clean_replay_verifies_each_install_against_its_own_frozen_phase(history
     (root / "task-provenance" / (item["instance_id"] + ".json")).write_text(json.dumps(after))
     monkeypatch.setattr(guest, "ROOT", root)
     monkeypatch.setattr(guest, "configure_vcs_cache", lambda item: None)
-    monkeypatch.setattr(guest, "clone_env", lambda *args, **kwargs: tmp_path / "environment")
+    guest._wheel_provenance_path(item).write_text(json.dumps({"schema": 1, "receipts": {}}))
+    monkeypatch.setattr(guest, "clone_env", lambda *args, **kwargs: replay_prefix)
     monkeypatch.setattr(guest, "setup_commands", lambda *args: ["official repo setup"])
     monkeypatch.setattr(guest, "verify_os_packages", lambda: None)
     phase = {"inventory": None}
     def install(commands, **kwargs):
         assert (checkout / "setup.py").read_text() == "BASE SETUP\n"
-        phase["inventory"] = before if commands == ["official repo setup"] else after
+        is_repo = commands == ["official repo setup"]
+        assert kwargs["env"]["GPT_TRACE_PIP_CAPTURE_PHASE"] == ("repo_setup" if is_repo else "eval_setup")
+        assert Path(kwargs["env"]["GPT_TRACE_PIP_CAPTURE_DIR"]) == capture
+        phase["inventory"] = before if is_repo else after
         (checkout / "setup.py").write_text("OFFICIAL INSTALL MUTATION\n")
     monkeypatch.setattr(guest, "shell", install)
     monkeypatch.setattr(guest, "env_inventory", lambda prefix: phase["inventory"])
-    prefix = guest.prepare(item, artifact={**record, "path": str(archive)}, destination=checkout, log=logs / "setup.log")
-    guest.evaluation_setup(item, prefix, ["official evaluation install"], logs, destination=checkout)
+    capture = logs / "installed-wheel-capture"
+    prefix = guest.prepare(item, artifact={**record, "path": str(archive)}, destination=checkout,
+                           log=logs / "setup.log", wheel_capture=capture)
+    assert capture.is_dir()
+    guest.evaluation_setup(item, prefix, ["official evaluation install"], logs, destination=checkout,
+                           wheel_capture=capture)
     assert phase["inventory"] == after
     assert (checkout / "setup.py").read_text() == "BASE SETUP\n"
