@@ -4,12 +4,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import types
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
-from .harness import ROOT, PINS, load
+from gpt_trace_transport.local_templates import safe, sync_directory
+from gpt_trace_transport.object_store import ObjectStore
+
+from .harness import ROOT, PINS, load, _eval_setup_function
 
 PARQUET = "train-00000-of-00001.parquet"
 
@@ -60,6 +64,7 @@ def validate_rows(rows):
     if len({row["instance_id"] for row in rows}) != len(data["tasks"]):
         raise RuntimeError("duplicate Lite instance IDs")
     official = harness(data)
+    evaluate_setup = _eval_setup_function()
     seen = set()
     for row in rows:
         item = data["tasks"].get(row["instance_id"])
@@ -72,6 +77,10 @@ def validate_rows(rows):
             specs, row["repo"].lower(), "/testbed", row["base_commit"], "testbed")
         if repo_script != item["repo_script_list"]:
             raise RuntimeError("official SWE-Gym repository setup drift")
+        evaluation = official.test_spec.make_eval_script_list(
+            row, specs, "testbed", "/testbed", row["base_commit"], row["test_patch"])
+        if evaluate_setup(specs, "testbed", "/testbed", row["base_commit"]) != evaluation[:-4]:
+            raise RuntimeError("official evaluation preparation prefix differs")
         original = official.test_spec.make_env_script_list(row, specs, "testbed")
         env_hash = hashlib.sha256(str(original).encode("utf-8")).hexdigest()[:22]
         if env_hash != item["env_hash"] or original != data["environments"][env_hash]["original_script"]:
@@ -105,24 +114,69 @@ def fetch(root):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     target = root / PARQUET
-    if target.exists():
-        read_rows(root)
+    sha = PINS['parquet_sha256']
+    store = ObjectStore(root.parent)
+    with store.acquisition(sha):
+        _fetch_parquet(store, target, sha)
+    read_rows(root)
+
+
+def _fetch_parquet(store, target, sha):
+    partial = target.with_suffix('.part')
+    if target.exists() or target.is_symlink():
+        canonical = store.publish(target, sha, seal_owned=True)
+        if partial.is_file() and not partial.is_symlink() and partial.samefile(canonical):
+            partial.unlink()
+            sync_directory(target.parent)
+        return
+    cached = store.find(sha)
+    if cached is not None:
+        os.link(cached, target)
+        sync_directory(target.parent)
         return
     url = ("https://huggingface.co/datasets/SWE-Gym/SWE-Gym-Lite/resolve/"
            + PINS["dataset_revision"] + "/data/" + PARQUET)
-    partial = target.with_suffix(".part")
-    with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as output:
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
-        output.flush()
-        os.fsync(output.fileno())
-    if digest(partial) != PINS["parquet_sha256"]:
-        raise RuntimeError("public Lite parquet does not match the pinned SHA256")
-    os.replace(partial, target)
-    fd = os.open(root, os.O_DIRECTORY)
-    try: os.fsync(fd)
-    finally: os.close(fd)
-    read_rows(root)
+    retained = partial.exists() or partial.is_symlink()
+    if retained:
+        safe(partial, owner=os.geteuid())
+        if partial.stat().st_nlink != 1:
+            raise RuntimeError('parquet partial has multiple references')
+    if not retained or digest(partial) != sha:
+        _receive_parquet(url, partial, retained)
+    canonical = store.publish(partial, sha, seal_owned=True)
+    os.link(canonical, target)
+    partial.unlink()
+    sync_directory(target.parent)
+
+
+def _receive_parquet(url, partial, retained):
+    offset = partial.stat().st_size if retained else 0
+    headers = {'Accept-Encoding': 'identity'}
+    if offset:
+        headers['Range'] = f'bytes={offset}-'
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=120) as response:
+        if not response.geturl().startswith('https://'):
+            raise RuntimeError('parquet source redirected outside HTTPS')
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            raise RuntimeError('parquet source changed its transfer encoding')
+        if offset:
+            range_header = response.headers.get('Content-Range', '')
+            match = re.fullmatch(r'bytes ([0-9]+)-([0-9]+)/([0-9]+)', range_header)
+            if response.status != 206 or match is None:
+                raise RuntimeError('parquet source did not resume the retained range')
+            start, end, size = map(int, match.groups())
+            if (start != offset or end < start or end + 1 != size
+                    or response.headers.get('Content-Length') != str(size - offset)):
+                raise RuntimeError('parquet source range differs from the retained bytes')
+        elif response.status != 200:
+            raise RuntimeError('parquet source did not supply the complete response')
+        mode = 'ab' if retained else 'xb'
+        with partial.open(mode) as output:
+            while chunk := response.read(1024 * 1024):
+                output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
 
 
 def source_fingerprint():

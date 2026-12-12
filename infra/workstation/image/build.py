@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 HERE = ROOT / "infra/workstation/image"
 sys.path[:0] = [str(HERE), str(ROOT / "shared")]
 from gpt_trace_transport.operation_watch import OperationWatch, host_operation, run_host_entry
+from gpt_trace_transport.object_store import ObjectStore
 from golden_assets import (CACHE_TAG, CACHE_MOUNT, atomic_bytes, atomic_json,
                            digest, download, download_policy, mkdir, operation_timeout, read_json, safe, sync)
 import golden_lock
@@ -330,7 +331,8 @@ def repo_commit():
     if re.fullmatch(r"[0-9a-f]{40}", value) is None:
         raise ValueError("repository commit identity is invalid")
     for path in (*input_files(), HERE / "build.py", HERE / "host_cache.py", HERE / "python-metadata.json",
-                 HERE / "host-controller-input.json", ROOT / "config/preparation.toml"):
+                 HERE / "host-controller-input.json", ROOT / "config/preparation.toml",
+                 ROOT / "shared/gpt_trace_transport/object_store.py"):
         recorded = subprocess.check_output(["git", "show", value + ":" + path.relative_to(ROOT).as_posix()],
                                            cwd=ROOT, timeout=timeout)
         if recorded != path.read_bytes():
@@ -339,14 +341,26 @@ def repo_commit():
 
 
 def cached_archive():
+    store = ObjectStore(CACHE_DIR.parent)
+    with store.acquisition(ARCHIVE_SHA256) as lock:
+        return _acquire_archive(store, lock)
+
+
+def _acquire_archive(store, lock):
+    cached = store.find(ARCHIVE_SHA256)
+    if cached is not None:
+        return cached
     # Explicit schema-1 cache permission migration, after path validation.
     if CACHE_DIR.exists() or CACHE_DIR.is_symlink():
         safe(CACHE_DIR, directory=True)
         CACHE_DIR.chmod(0o700)
     else:
         mkdir(CACHE_DIR)
-    return download(SOURCE + ARCHIVE, CACHE_ARCHIVE, ARCHIVE_SHA256, policy=_golden_download_policy(),
-                    pass_fds=() if BUILD_LOCK is None else (BUILD_LOCK,))
+    archive = download(SOURCE + ARCHIVE, CACHE_ARCHIVE, ARCHIVE_SHA256, policy=_golden_download_policy(),
+                       pass_fds=(lock,) if BUILD_LOCK is None else (lock, BUILD_LOCK))
+    # Older complete archives can be mode 0644. The builder owns the
+    # cache and holds its exclusive build lock during this transition.
+    return store.publish(archive, ARCHIVE_SHA256, seal_owned=True)
 
 
 def image_info(image):
@@ -626,6 +640,23 @@ def _copy_qcow2(source, target):
         run("qemu-img", "compare", source_slice, target_slice)
 
 
+def _release_extracted_source(stage):
+    """The converted image and conversion receipt are durable before this call."""
+    extracted = stage / "extracted"
+    if not extracted.exists() and not extracted.is_symlink():
+        return
+    safe(stage, directory=True)
+    safe(extracted, directory=True)
+    for path in extracted.rglob('*'):
+        safe(path, directory=path.is_dir())
+        if path.is_mount() or (path.is_file() and path.stat().st_nlink != 1):
+            raise ValueError('extracted source has external references: ' + str(path))
+    if extracted.is_mount():
+        raise ValueError('extracted source is a mount')
+    shutil.rmtree(extracted)
+    sync(stage)
+
+
 def _convert(archive, stage, state):
     image = stage / DEST.name
     receipt = stage / "conversion.json"
@@ -639,6 +670,7 @@ def _convert(archive, stage, state):
             source.rename(image)
             sync(stage)
         image_info(image)
+        _release_extracted_source(stage)
         return
     if image.exists() or image.is_symlink():
         raise ValueError("unproved converted QCOW2 destination; preserved")
@@ -669,6 +701,7 @@ def _convert(archive, stage, state):
     atomic_json(receipt, {"fingerprint": state["fingerprint"], "image": row(part)})
     part.rename(image)
     sync(stage)
+    _release_extracted_source(stage)
 
 
 def collect_manifests(image, stage, state):

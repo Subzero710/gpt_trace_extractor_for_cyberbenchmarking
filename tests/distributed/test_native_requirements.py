@@ -857,6 +857,7 @@ def test_sealed_cas_guest_links_only_admitted_immutable_inodes(tmp_path):
     import os
     import socket
     import types
+    from gpt_trace_transport.object_store import ObjectStore
     if os.geteuid() != 0:
         pytest.skip('root-owned sealed CAS fixture required')
     broker = load(ROOT/'scripts/native_guest_broker.py')
@@ -868,7 +869,7 @@ def test_sealed_cas_guest_links_only_admitted_immutable_inodes(tmp_path):
     scratch = stage/'.native-pip-fixture'; scratch.mkdir()
     path = tmp_path/'links.sock'
     account = types.SimpleNamespace(pw_uid=os.getuid(),pw_gid=os.getgid())
-    service = broker.SealedCasLinks(path,stage,account,2)
+    service = broker.SealedCasLinks(path,stage,account,2,ObjectStore(tmp_path))
     def link(destination, digest=sha):
         with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as connection:
             connection.settimeout(2)

@@ -47,8 +47,9 @@ def _open_dir(root, components):
 
 class SealedCasLinks:
     """Admit links to read-only, previously verified CAS bytes, never arbitrary files."""
-    def __init__(self, path, stage, account, limit):
+    def __init__(self, path, stage, account, limit, store):
         self.stage, self.uid, self.limit = Path(stage), account.pw_uid, limit
+        self.store = store
         self.admitted = {}
         for artifact in (self.stage/'objects'/'sha256').glob('*/*'):
             info = artifact.lstat()
@@ -75,7 +76,8 @@ class SealedCasLinks:
         parts = relative.parts
         if (not parts or relative.is_absolute() or '..' in parts or relative.as_posix() != raw
                 or not (parts[0].startswith('.native-pip-') or parts[0] == 'downloads' or parts[0] == 'objects'
-                        or (len(parts) == 3 and parts[:2] == ('apt', 'isolated') and parts[-1].endswith('.deb')))):
+                        or (len(parts) == 3 and parts[0] == 'apt' and parts[1] in {'archives', 'isolated'}
+                            and parts[-1].endswith('.deb')))):
             raise ValueError('sealed CAS link destination is outside acquisition scratch')
         source = _open_dir(self.stage, ('objects', 'sha256', sha[:2]))
         try:
@@ -94,6 +96,83 @@ class SealedCasLinks:
                 os.close(destination)
         finally:
             os.close(source)
+
+    def lookup(self, sha):
+        source = self.store.find(sha)
+        if source is None:
+            return False
+        self._admit_object(source)
+        return True
+
+    def lookup_checksum(self, integrity):
+        if not isinstance(integrity, list) or len(integrity) != 2 or not all(isinstance(s, str) for s in integrity):
+            raise ValueError('invalid object checksum lookup')
+        source = self.store.find_checksum(*integrity)
+        if source is None:
+            return {'available': False}
+        self._admit_object(source)
+        return {'available': True, 'sha256': source.name}
+
+    def _admit_object(self, source):
+        sha = source.name
+        parent = _open_dir(self.stage, ('objects', 'sha256'))
+        try:
+            parent_info = os.fstat(parent)
+            if parent_info.st_uid != self.uid:
+                raise ValueError('object lookup requires a stage-owned destination')
+            try:
+                os.mkdir(sha[:2], mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                created = False
+            else:
+                created = True
+            destination = os.open(sha[:2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if created:
+                    os.fchown(destination, self.uid, parent_info.st_gid)
+                    os.fsync(parent)
+                if os.fstat(destination).st_uid != self.uid:
+                    raise ValueError('object lookup shard has a different owner')
+                try:
+                    os.link(source, sha, dst_dir_fd=destination, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+                actual = os.stat(sha, dir_fd=destination, follow_symlinks=False)
+                expected = source.lstat()
+                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+                    raise ValueError('stage object differs from the verified store inode')
+                os.fsync(destination)
+                self.admitted[sha] = (actual.st_dev, actual.st_ino)
+            finally:
+                os.close(destination)
+        finally:
+            os.close(parent)
+
+    def lookup_abi_result(self, identity):
+        from gpt_trace_transport.result_store import ResultStore
+        source = ResultStore(self.store.storage).find('conda-abi', identity)
+        if source is None:
+            return False
+        directory = _open_dir(self.stage, ('metadata', 'conda-abi-checkpoints'))
+        try:
+            if os.fstat(directory).st_uid != self.uid:
+                raise ValueError('ABI checkpoint directory has another owner')
+            os.link(source, identity + '.json', dst_dir_fd=directory, follow_symlinks=False)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return True
+
+    def handle(self, value):
+        if isinstance(value, dict):
+            if set(value) == {'lookup'}:
+                return {'available': self.lookup(value['lookup'])}
+            if set(value) == {'lookup_abi_result'}:
+                return {'available': self.lookup_abi_result(value['lookup_abi_result'])}
+            if set(value) == {'lookup_checksum'}:
+                return self.lookup_checksum(value['lookup_checksum'])
+        self.link(value)
+        return {'ok': True}
 
     def serve(self):
         while not self.stop.is_set():
@@ -115,8 +194,7 @@ class SealedCasLinks:
                         raw = wire.readline(8192)
                     if not raw.endswith(b'\n'):
                         raise ValueError('incomplete sealed CAS link request')
-                    self.link(json.loads(raw))
-                    response = {'ok': True}
+                    response = self.handle(json.loads(raw))
                 except (OSError, ValueError, TypeError) as exc:
                     response = {'error': str(exc)}
                 try:
@@ -132,16 +210,14 @@ class SealedCasLinks:
             raise RuntimeError('sealed CAS link service did not terminate')
 
 
-def seed_sealed_cas(stage, donor, inventory, account, *, seed_git=True):
+def seed_sealed_cas(stage, donor, inventory, account, store, *, seed_git=True):
     from gpt_trace_transport.local_templates import safe
     stage, donor = Path(stage), Path(donor)
     for sha, record in inventory['objects'].items():
         relative = 'objects/sha256/' + sha[:2] + '/' + sha
         if record['path'] != relative or record['sha256'] != sha:
             raise RuntimeError('invalid sealed donor CAS inventory')
-        original = safe(donor / relative, immutable=True)
-        if original.stat().st_size != record['size']:
-            raise RuntimeError('sealed donor CAS size differs')
+        original = store.publish(safe(donor / relative, immutable=True), sha, size=record['size'])
         target = stage / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         for directory in (target.parent, target.parent.parent, target.parent.parent.parent):
@@ -150,6 +226,7 @@ def seed_sealed_cas(stage, donor, inventory, account, *, seed_git=True):
         os.link(original, target)
     # Git refs and configuration are mutable, but existing Git object bytes
     # need not be copied or transferred again.
+    verified = {row['path']: row for row in inventory['files']}
     for kind in ('git', 'git-extra') if seed_git else ():
         original = donor / kind
         if not original.is_dir():
@@ -159,8 +236,11 @@ def seed_sealed_cas(stage, donor, inventory, account, *, seed_git=True):
             src, dst = Path(src), Path(dst)
             safe(src, immutable=True)
             parts = src.relative_to(original).parts
-            if len(parts) >= 4 and parts[1] == 'objects':
-                os.link(src, dst)
+            if len(parts) == 4 and parts[1] == 'objects' and (
+                    parts[2] == 'pack' or len(parts[2]) == 2):
+                row = verified[src.relative_to(donor).as_posix()]
+                canonical = store.publish(src, row['sha256'], size=row['size'])
+                os.link(canonical, dst)
             else:
                 shutil.copyfile(src, dst)
                 os.chown(dst, account.pw_uid, account.pw_gid)
@@ -172,10 +252,12 @@ def seed_sealed_cas(stage, donor, inventory, account, *, seed_git=True):
 
 
 @contextlib.contextmanager
-def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, retained=()):
+def metadata_guest(manager, stage, source, account, *, owner, donor=None, reuse=None, retained=()):
     from gpt_trace_transport.local_templates import safe
+    from gpt_trace_transport.object_store import ObjectStore
     root = Path(manager.source_root)
     controls = tomllib.loads((root / 'config/preparation.toml').read_text())
+    store = ObjectStore(manager.base.parent)
     limit = controls['acquisition']['timeout_seconds']
     cadence = controls['acquisition']['progress_interval_seconds']
     cleanup = controls['acquisition']['broker_read_timeout_seconds']
@@ -196,7 +278,7 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
     sync_directory(stage)
     sync_directory(stage.parent)
     if donor is not None:
-        seed_sealed_cas(stage, donor[0], donor[2], account, seed_git=reuse is None)
+        seed_sealed_cas(stage, donor[0], donor[2], account, store, seed_git=reuse is None)
         hints = stage/'retained-urls.json'
         with hints.open('x') as stream:
             json.dump(donor[2]['url_index'], stream, sort_keys=True, separators=(',', ':'))
@@ -227,7 +309,8 @@ def metadata_guest(manager, stage, source, account, *, donor=None, reuse=None, r
         os.chown(control, 0, account.pw_gid)
         control.chmod(0o750)
         # Image is disposable, not a persistent template or a donor volume.
-        with tempfile.TemporaryDirectory(prefix='.native-guest-', dir=manager.base.parent) as temporary:
+        from gpt_trace_transport.resource_lifecycle import metadata_workspace
+        with metadata_workspace(manager.base.parent, manager.base, owner=owner, timeout=limit) as temporary:
             image = Path(temporary) / 'metadata.qcow2'
             subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(safe(manager.base, immutable=True)), str(image)], check=True, timeout=limit)
             subprocess.run(['virt-customize', '--no-network', '-a', str(image),
@@ -315,7 +398,7 @@ except KeyError:
                            'tmpfs', receipts])
                 # Grow the guest filesystem using the existing builder's exact
                 # root-device logic, not assumptions about partition numbers.
-                links = SealedCasLinks(link_path, stage, account, cleanup)
+                links = SealedCasLinks(link_path, stage, account, cleanup, store)
                 yield {'GPT_TRACE_NATIVE_GUEST_AGENT': str(agent_path), 'GPT_TRACE_NATIVE_GUEST_UID': str(account.pw_uid),
                        'GPT_TRACE_NATIVE_GUEST_GID': str(account.pw_gid), 'GPT_TRACE_NATIVE_GUEST_LOCAL': local,
                        'GPT_TRACE_SEALED_CAS_LINKS': str(link_path)}

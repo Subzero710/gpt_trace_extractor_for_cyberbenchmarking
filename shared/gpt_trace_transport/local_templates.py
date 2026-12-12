@@ -36,6 +36,10 @@ FETCH_SOURCE_FILES = (
     "infra/workstation/image/apt_downloads.py",
     "infra/workstation/image/template_conda_trace.py",
     "shared/gpt_trace_transport/local_templates.py",
+    "shared/gpt_trace_transport/object_store.py",
+    "shared/gpt_trace_transport/result_store.py",
+    "shared/gpt_trace_transport/resource_lifecycle.py",
+    "shared/gpt_trace_transport/workspace.py",
     "rust/verified-resolver/Cargo.toml",
     "rust/verified-resolver/Cargo.lock",
     "rust/verified-resolver/src/main.rs",
@@ -193,6 +197,10 @@ def canonical(value):
 
 
 def digest(path):
+    return content_digests(path, ('sha256',))['sha256']
+
+
+def content_digests(path, algorithms, *, immutable=False):
     path = Path(path)
     before = path.lstat()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -200,14 +208,20 @@ def digest(path):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
             raise ValueError("file changed or is not regular during SHA-256 verification")
-        value = hashlib.sha256()
+        if immutable and info.st_mode & 0o222:
+            raise ValueError("immutable digest input is writable")
+        hashes = {algorithm: hashlib.new(algorithm) for algorithm in algorithms}
         with os.fdopen(fd, "rb", closefd=False) as handle:
             for chunk in iter(lambda: handle.read(1048576), b""):
-                value.update(chunk)
+                for value in hashes.values():
+                    value.update(chunk)
         after = os.fstat(fd)
-        if (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        signature = (info.st_size, info.st_mtime_ns, info.st_mode, info.st_uid, info.st_gid)
+        after_signature = (after.st_size, after.st_mtime_ns, after.st_mode, after.st_uid, after.st_gid)
+        # A new hardlink changes ctime on an already sealed inode.
+        if signature != after_signature or (not immutable and info.st_ctime_ns != after.st_ctime_ns):
             raise ValueError("file changed during SHA-256 verification")
-        return value.hexdigest()
+        return {algorithm: value.hexdigest() for algorithm, value in hashes.items()}
     finally: os.close(fd)
 
 
@@ -276,7 +290,7 @@ def pool_acquisition(inventory, available):
     }
 
 
-def acquire_locked_objects(plan, stage, transfer):
+def acquire_locked_objects(plan, stage, transfer, *, satisfied=()):
     """Fill the existing CAS using only exact authenticated transfer records."""
     rows = plan['transfers']
     for sha, row in rows.items():
@@ -288,9 +302,14 @@ def acquire_locked_objects(plan, stage, transfer):
     remaining = plan['remaining_bytes']
     if type(remaining) is not int or sum(row['size'] for row in rows.values()) != remaining:
         raise ValueError('locked transfer sizes differ from the planned volume')
+    satisfied = frozenset(satisfied)
+    if not satisfied <= rows.keys():
+        raise ValueError('completed identities differ from the locked plan')
 
     stage = Path(stage)
     for sha, row in sorted(rows.items()):
+        if sha in satisfied:
+            continue
         target = stage / 'objects' / 'sha256' / sha[:2] / sha
         for parent in (target.parent, *target.parent.parents):
             if parent.is_symlink():
@@ -339,14 +358,14 @@ def wheel_files(value):
     return checked
 
 
-def safe(path, *, immutable=False, directory=False):
+def safe(path, *, immutable=False, directory=False, owner=0):
     path = Path(path).absolute()
     for parent in (path, *path.parents):
         if parent.is_symlink():
             raise ValueError("symlink in template local generation path")
     info = path.lstat()
-    if info.st_uid != 0 or info.st_mode & 0o022:
-        raise ValueError("template local generation must be root-owned and protected")
+    if info.st_uid != owner or info.st_mode & 0o022:
+        raise ValueError("local resource owner or permissions differ: " + str(path))
     if directory and not stat.S_ISDIR(info.st_mode):
         raise ValueError("local generation directory is missing")
     if not directory and not stat.S_ISREG(info.st_mode):

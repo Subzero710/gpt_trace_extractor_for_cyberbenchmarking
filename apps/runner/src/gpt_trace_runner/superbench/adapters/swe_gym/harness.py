@@ -58,3 +58,60 @@ def load(get):
     grading = module("grading")
     return types.SimpleNamespace(constants=constants, utils=utils, test_spec=test_spec,
                                  parsers=parsers, grading=grading)
+
+
+def _eval_setup_function():
+    """Compile the preparation-only prefix of the verified upstream function."""
+    path = ROOT / 'upstream/test_spec.py'
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != PINS['upstream_files']['test_spec.py']:
+        raise RuntimeError('pinned evaluation script producer changed')
+    source = next(node for node in ast.parse(raw).body
+                  if isinstance(node, ast.FunctionDef) and node.name == 'make_eval_script_list')
+    start = [index for index, node in enumerate(source.body)
+             if isinstance(node, ast.Assign) and len(node.targets) == 1
+             and isinstance(node.targets[0], ast.Name) and node.targets[0].id == 'eval_commands']
+    if len(start) != 1:
+        raise RuntimeError('official evaluation setup boundary is ambiguous')
+    tail, returned = source.body[-2:]
+    if (not isinstance(tail, ast.AugAssign) or not isinstance(tail.target, ast.Name)
+            or tail.target.id != 'eval_commands' or not isinstance(tail.op, ast.Add)
+            or not isinstance(tail.value, ast.List)
+            or [getattr(node, 'id', None) for node in tail.value.elts] != [
+                'reset_tests_command', 'apply_test_patch_command', 'test_command', 'reset_tests_command']
+            or not isinstance(returned, ast.Return) or getattr(returned.value, 'id', None) != 'eval_commands'):
+        raise RuntimeError('official evaluation test-only boundary changed')
+    body = source.body[start[0]:-2]
+    names = {node.id for statement in body for node in ast.walk(statement)
+             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    parameters = ['specs', 'env_name', 'repo_directory', 'base_commit']
+    if names - {*parameters, 'eval_commands'}:
+        raise RuntimeError('official preparation prefix depends on evaluator-only inputs')
+    producer = ast.parse('def evaluate_setup(' + ','.join(parameters) + '):\n    pass')
+    producer.body[0].body = [*body, returned]
+    namespace = {}
+    exec(compile(ast.fix_missing_locations(producer), str(path), 'exec'), namespace)
+    return namespace['evaluate_setup']
+
+
+def build_inputs():
+    """Derive safe build inputs exclusively from the pinned local recipe contract."""
+    raw = (ROOT / 'contract.json').read_bytes()
+    if hashlib.sha256(raw).hexdigest() != PINS['contract_sha256']:
+        raise RuntimeError('pinned recipe contract changed')
+    contract = json.loads(raw)
+    def get(url):
+        if url not in contract['snapshots']:
+            raise RuntimeError('unmapped pinned source URL: ' + url)
+        return types.SimpleNamespace(**contract['snapshots'][url])
+    official = load(get)
+    evaluate_setup = _eval_setup_function()
+    tasks = {}
+    for key, task in contract['tasks'].items():
+        specs = official.constants.MAP_REPO_VERSION_TO_SPECS[task['repo'].lower()][task['version']]
+        commands = evaluate_setup(specs, 'testbed', '/testbed', task['base_commit'])
+        tasks[key] = {**task, 'eval_setup_commands': commands}
+    fingerprint = hashlib.sha256(json.dumps(PINS, sort_keys=True, separators=(',', ':'),
+                                            ensure_ascii=False).encode()).hexdigest()
+    return {'pins': PINS, 'source_fingerprint': fingerprint, 'tasks': tasks,
+            'environments': contract['environments'], 'snapshots': contract['snapshots']}

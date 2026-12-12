@@ -37,6 +37,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlparse, quote
 
+from gpt_trace_transport.resource_inventory import physical_bytes
+
 ROOT = Path(__file__).resolve().parents[1]
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -130,7 +132,10 @@ def _discard(path):
     if path.is_symlink():
         raise RuntimeError("unsafe disposable path: " + str(path))
     if path.is_dir():
-        shutil.rmtree(_owned_tree(path))
+        owned = _owned_tree(path)
+        if any(item.suffix == '.qcow2' for item in owned.rglob('*')):
+            raise RuntimeError('image-containing tree requires explicit retirement evidence: ' + str(path))
+        shutil.rmtree(owned)
     elif path.exists():
         from gpt_trace_transport.local_templates import safe
         safe(path)
@@ -328,6 +333,27 @@ def _completed_common_candidate(candidates, identity, os_manifest, *, archive_pr
     return max(eligible, key=lambda row: (row[0], _stage_score(row[1])))
 
 
+def _link_completed_common(source, destination, expected_sha):
+    """Share an immutable completed image without creating another allocation."""
+    from gpt_trace_transport.local_templates import safe, content_digests, sync_directory
+    source = safe(source, immutable=True)
+    before = source.stat()
+    if expected_sha is not None and content_digests(source, ('sha256',), immutable=True)['sha256'] != expected_sha:
+        raise RuntimeError('completed donor common bytes differ from verified identity')
+    os.link(source, destination, follow_symlinks=False)
+    current = safe(destination, immutable=True).stat()
+    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+        raise RuntimeError('completed donor common changed during publication')
+    sync_directory(Path(destination).parent)
+
+
+def _require_private_image(image):
+    # Mutating a shared inode would invalidate every dependent generation.
+    if image.stat().st_nlink != 1:
+        raise RuntimeError('refusing mutation of a shared image: ' + str(image))
+
+
 def _copy_completed_common(source, destination, expected_sha, *, margin):
     """Copy only allocated/nonzero bytes, with a separate inode and bounded batches."""
     from gpt_trace_transport.local_templates import safe, file_signature, sync_directory
@@ -337,6 +363,7 @@ def _copy_completed_common(source, destination, expected_sha, *, margin):
     if destination.exists() or destination.is_symlink():
         raise RuntimeError('completed common import requires an absent destination')
     before = file_signature(source)
+    free_space(destination.parent, margin + before[2])
     batch_bytes = _CONTROLS['golden_qcow2_copy_mib'] * 1024 ** 2
     limit = _versioned_host_subprocess_timeout()
     value = hashlib.sha256()
@@ -692,6 +719,8 @@ def select_native_common_stage(candidates, identity, closure, packages):
         if receipt != {'schema': 1, 'pool_inputs_sha256': prior['pool_inputs_sha256'],
                         'image': list(file_signature(common)), 'os_manifest_sha256': digest(previous)}:
             # A stale receipt is never authority to mutate another image.
+            continue
+        if common.stat().st_nlink != 1:
             continue
         if ((stage / 'repos').exists() or any((stage / '.checkpoints').glob('task-*.json'))):
             raise RuntimeError('native common continuation has dependent task or repository state; preserved')
@@ -1201,22 +1230,11 @@ def generation_identity(resolved):
     return hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
-def physical_bytes(paths):
-    seen, total = set(), 0
-    for path in paths:
-        info = path.stat()
-        key = info.st_dev, info.st_ino
-        if key not in seen:
-            seen.add(key)
-            total += info.st_blocks * 512
-    return total
-
-
 def select_task_scratch(path, *, matches, completed):
     """Find completed work before considering any incomplete attempt."""
     from gpt_trace_transport.local_templates import safe
     path = Path(path)
-    attempts = [(0, path)]
+    attempts = [(0, path), (float("inf"), path.with_name(path.stem + ".active" + path.suffix))]
     for candidate in path.parent.glob(path.stem + '.retry-*' + path.suffix):
         number = candidate.stem.removeprefix(path.stem + '.retry-')
         if not number.isascii() or not number.isdecimal() or int(number) < 1 or str(int(number)) != number:
@@ -1429,10 +1447,9 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
     rows = archives.metadata(closure_relative)
     payload_identity = effective_pool_inputs(pool_record, rows, {})
     apt_packages = published_apt_archives(archives, rows)
-    from workstation_broker.preparation_resources import source_container_arguments
     if (args.virtual_gib, args.free_space_gib) != (VIRTUAL_GIB, FREE_SPACE_GIB):
         raise RuntimeError("local preparation capacity/deadline differs from the versioned recipe")
-    for executable in ("docker", "git", "qemu-img", "virt-customize", "virt-cat", "virt-copy-out", "virt-tar-in", qemu_system_binary(), "dpkg-deb"):
+    for executable in ("git", "qemu-img", "virt-customize", "virt-cat", "virt-copy-out", "virt-tar-in", qemu_system_binary(), "dpkg-deb"):
         if shutil.which(executable) is None:
             raise RuntimeError("missing host build executable: " + executable)
     golden = load_module("swe_gym_kali_builder", ROOT / "infra/workstation/image/build.py")
@@ -1590,27 +1607,24 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             cmd("qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", relative, image.name,
                 str(args.virtual_gib) + "G", cwd=image.parent)
 
-        def reset_scratch_overlay(image, backing):
-            """Allocate a brand-new overlay; NEVER rewrite an existing QCOW2.
-        
-            Existing images may hold the only reusable copy of an expensive setup.
-            A failed metadata/recovery check does not authorize truncating them.
-            """
-            if image.is_symlink() or (image.exists() and not image.is_file()):
-                raise RuntimeError("unsafe scratch QCOW2 volume: " + str(image))
-            image.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            candidate = image
-            retry = 0
-            while candidate.exists() or candidate.is_symlink():
-                retry += 1
-                candidate = image.with_name(image.stem + ".retry-" + str(retry) + image.suffix)
-                if retry > 1000:
-                    raise RuntimeError("too many preserved task scratch attempts: " + str(image))
-            if retry:
-                print("preserving unrecognized task QCOW2; allocating a NEW scratch: "
-                      + str(candidate), flush=True)
-            overlay(candidate, backing)
-            return candidate
+        from gpt_trace_transport.workspace import Workspace, durable_file
+
+        def validate_workspace_image(image, backing):
+            # The builder owns the private leaf exclusively under build.lock;
+            # qemu-img also rejects an image still opened for writing by QEMU.
+            info = json.loads(capture('qemu-img', 'info', '--output=json', str(image)))
+            name = info.get('full-backing-filename') or info.get('backing-filename')
+            if (info.get('format') != 'qcow2' or not name
+                    or not (image.parent / name).samefile(backing)):
+                raise RuntimeError('workspace backing identity changed: ' + str(image))
+
+        def reset_scratch_overlay(workspace, backing):
+            return workspace.allocate(backing, create=overlay, validate_image=validate_workspace_image)
+
+        def preserve_rejected_workspace(image, logical, scope, evidence_dir):
+            from gpt_trace_transport.resource_lifecycle import preserve_rejected_workspace as retain
+            return retain(BASE.parent, image, logical, scope, evidence_dir,
+                          timeout=_versioned_host_subprocess_timeout())
 
         def runtime_upload_arguments():
             return [
@@ -1685,6 +1699,7 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                     raise RuntimeError("guest stage-specific completion proof is missing or differs: " + path)
 
         def refresh_overlay_runtime(image):
+            _require_private_image(image)
             original_mode = stat.S_IMODE(image.stat().st_mode)
             image.chmod(0o600)
             try:
@@ -1781,34 +1796,18 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
         try:
             inputs_root = staged / "build-inputs"
             inputs_root.mkdir(exist_ok=True)
-            # execution host has no control-plane deployment,
-            # credentials, Compose services or persistent campaign volumes.
-            # Build only a source-fetch image and bind its private build cache.
-            image = "gpt-trace-lite-local-source:" + digest(PINS)[:32]
-            if not (inputs_root / "inputs.json").is_file():
-                from workstation_broker.fetch_egress import source_network, source_builder
-                build_steps = load_module("swegym_host_build_steps", ROOT / "scripts/distributed.py")
-                report("Image de collecte des sources")
-                dns = build_steps.configure_fetch_builder_dns()
-                build_steps._run_buildkit(
-                    ["docker", "buildx", "build", "--builder", source_builder(), "--progress", "rawjson", "--load",
-                     "--label", "io.gpttrace.local-preparation=source-fetch", "-t", image,
-                     "-f", "apps/runner/Dockerfile", "."],
-                    monitor=lambda: free_space(staged, margin),
-                    progress=lambda done, total, detail: report(
-                        "Image de collecte des sources", done, total, "étapes", detail))
-                source_cache = cache_root / "dataset"
-                source_cache.mkdir(mode=0o700, exist_ok=True)
-                report("Collecte des métadonnées sources")
-                cmd("docker", "run", "--rm", *source_container_arguments(job), "--network", source_network(),
-                    *(flag for address in dns for flag in ("--dns", address)),
-                    "--pull", "never", "--cap-drop", "ALL",
-                    "--security-opt", "no-new-privileges:true", "--entrypoint", "python",
-                    "--mount", "type=bind,source=" + str(inputs_root) + ",target=/build-inputs",
-                    "--mount", "type=bind,source=" + str(source_cache) + ",target=/source-cache",
-                    image, "-m", "gpt_trace_runner.superbench.adapters.swe_gym.source",
-                    "--export", "/build-inputs", "--source-root", "/source-cache", cwd=ROOT)
-            inputs = json.loads((inputs_root / "inputs.json").read_text())
+            # The preparation-only prefix is derived from the authenticated
+            # contract and pinned upstream producer. No evaluator dataset or
+            # networked runner container is required on the execution host.
+            report("Collecte des métadonnées sources")
+            source_builder = load_module("swegym_pinned_build_inputs", GUEST.with_name("harness.py"))
+            inputs = source_builder.build_inputs()
+            input_file = inputs_root / "inputs.json"
+            if input_file.exists() or input_file.is_symlink():
+                if json.loads(safe(input_file).read_bytes()) != inputs:
+                    raise RuntimeError("persisted build inputs differ from pinned preparation contract")
+            else:
+                atomic_json(input_file, inputs)
             pins = json.loads(PINS.read_text())
             if inputs["pins"] != pins or pins["recipe_version"] != 2 or pins["schema_version"] != 2:
                 raise RuntimeError("host/fetch container recipe differs; rebuild the runner image")
@@ -1902,6 +1901,8 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                         os.link(persistent, target)
                         with target.open("rb") as stream:
                             os.fsync(stream.fileno())
+                    from gpt_trace_transport.local_templates import sync_directory
+                    sync_directory(shared_wheel_pool)
                     fd = os.open(wheel_cas, os.O_DIRECTORY)
                     try: os.fsync(fd)
                     finally: os.close(fd)
@@ -2110,7 +2111,13 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                     if donor_record is None:
                         write_checkpoint('common-completed-donor.json', record)
                     donor_record = record
-                    _copy_completed_common(folder / 'common.qcow2', common, expected_sha, margin=margin)
+                    donor_image = folder / 'common.qcow2'
+                    if same and guest_json(donor_image, '/opt/swe-gym-lite/os-manifest.json') == os_manifest:
+                        _link_completed_common(donor_image, common, expected_sha)
+                    else:
+                        # A distinct installed OS or proof requires a private
+                        # writable image; never mutate the immutable donor.
+                        _copy_completed_common(donor_image, common, expected_sha, margin=margin)
                     print('imported verified completed common: ' + str(folder), flush=True)
             if donor_record is not None:
                 prior, previous_os = donor_record['prior'], donor_record['previous_os']
@@ -2239,6 +2246,8 @@ cp /opt/swe-gym-build/environment-cache-provenance.json /opt/swe-gym-lite/
                 subprocess.run(["qemu-img", "check", str(common)], check=True, timeout=_versioned_host_subprocess_timeout())
                 print("reused verified complete immutable common QCOW2", flush=True)
             else:
+                if not initial_common:
+                    _require_private_image(common)
                 if archive_data is None:
                     archive_data = archive_inputs()
                 lock_source, lock_payload, npm_urls, archive_provenance = archive_data
@@ -2429,7 +2438,9 @@ PY_APT_VALIDATE
                     if _transient_failure(exc):
                         raise RecoverableBuildError("transient guest download; common checkpoint retained: " + str(exc)) from exc
                     raise
-            common.chmod(0o444)
+            if stat.S_IMODE(common.stat().st_mode) != 0o444:
+                _require_private_image(common)
+                common.chmod(0o444)
             if payload.exists():
                 _discard(payload)
             environments = {key: guest_json(common, "/opt/swe-gym-lite/environments/" + key + ".json") for key in inputs["environments"]}
@@ -2470,7 +2481,7 @@ PY_APT_VALIDATE
                 if not backing_name:
                     return False
                 backing_path = Path(backing_name) if Path(backing_name).is_absolute() else image.parent / backing_name
-                return info.get("format") == "qcow2" and backing_path.resolve() == common.resolve()
+                return info.get("format") == "qcow2" and backing_path.is_file() and backing_path.samefile(common)
 
             def ensure_warm_cache_volume(task_slot):
                 context = hashlib.sha256((identity["pool_inputs_sha256"] + task_slot).encode()).hexdigest()
@@ -2692,6 +2703,10 @@ PY_APT_VALIDATE
                 free_space(staged, margin)
                 task_scratch = scratch_tasks_root / ("task-" + quote(logical, safe="-_.")) / scope
                 warm_path = task_scratch / "warm.qcow2"
+                workspace = Workspace(BASE.parent, warm_path.with_name('warm.active.qcow2'),
+                                      {'task': logical, 'scope': scope})
+                if task_scratch.exists():
+                    workspace.reconcile(validate_image=validate_workspace_image)
                 source_record = artifacts[mapping[logical]["task_source"]]
                 ckpt_name = "task-v" + str(TASK_RUNTIME_SCHEMA) + "-" + variant_key + ".json"
                 downloads = variant_downloads / (variant_key + ".json")
@@ -2711,6 +2726,13 @@ PY_APT_VALIDATE
                         raise RuntimeError("verified task checkpoint changed; refusing unsafe reuse")
                     ensure_cache_wheels(cache_record, staged)
                     record_recipe(logical, scope, done, safe(downloads, immutable=True))
+                    if workspace.image.exists():
+                        warm_completion = task_boot(item, source_record, scope, mode="warm")[1]
+                        if (scratch_uses_common(workspace.image)
+                                and guest_json_optional(workspace.image, "/opt/swe-gym-task/item.json") == item
+                                and completion_matches(workspace.image, TASK_COMPLETION, warm_completion)
+                                and guest_json(workspace.image, "/opt/swe-gym-task/cache-proof.json")["sha256"] == cache_record["sha256"]):
+                            workspace.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
                     print("reused verified recipe: " + logical, flush=True)
                     continue
 
@@ -2729,11 +2751,29 @@ PY_APT_VALIDATE
                     elif warm is not None:
                         recovery_boot, _ = task_boot(item, source_record, scope, mode="warm-recover")
                         print("recovering completed work from interrupted task warm scratch: " + logical, flush=True)
-                        provision(warm, recovery_boot, serial_log=warm_serial, refresh_runtime=True)
+                        if warm == workspace.image:
+                            evidence = task_scratch / ('retained-' + uuid.uuid4().hex)
+                            rejected_proof = preserve_rejected_workspace(warm, logical, scope, evidence)
+                        provision(warm, recovery_boot, serial_log=warm_serial.with_name(warm_serial.stem + '-recovery-' + uuid.uuid4().hex + '.log'), refresh_runtime=True)
                         recovery = guest_json_optional(warm, "/opt/swe-gym-task/recovery.json")
                         warm_ready = (recovery == {"reusable": True} and
                                       completion_matches(warm, TASK_COMPLETION, warm_completion))
                     if not warm_ready:
+                        if warm is None and workspace.image.exists():
+                            if not scratch_uses_common(workspace.image):
+                                raise RuntimeError('existing workspace has a different common image; retained')
+                            if guest_json_optional(workspace.image, "/opt/swe-gym-task/item.json") is not None:
+                                raise RuntimeError('existing workspace task identity differs; retained')
+                            evidence = task_scratch / ('retained-' + uuid.uuid4().hex)
+                            rejected = preserve_rejected_workspace(workspace.image, logical, scope, evidence)
+                            workspace.retire(rejected, validate_image=validate_workspace_image)
+                        if warm == workspace.image:
+                            if recovery != {"reusable": False}:
+                                raise RuntimeError('workspace recovery outcome is indeterminate')
+                            rejection = rejected_proof.with_name('rejected.json')
+                            atomic_json(rejection, {'schema': 1, 'recovery': recovery,
+                                'evidence_sha256': digest(rejected_proof), 'evidence': rejected_proof.name})
+                            workspace.retire(rejection, validate_image=validate_workspace_image)
                         _discard(incoming)
                         incoming.mkdir(mode=0o700)
                         (incoming / "item.json").write_text(json.dumps(item))
@@ -2751,7 +2791,8 @@ PY_APT_VALIDATE
                         atomic_json(incoming / "pip-inputs.json", injected)
                         warm_cache = ensure_warm_cache_volume(variant_key)
                         cache_volumes.add(warm_cache)
-                        warm = reset_scratch_overlay(warm_path, common)
+                        warm = reset_scratch_overlay(workspace, common)
+                        warm_serial = warm_serial.with_name(warm_serial.stem + '-' + uuid.uuid4().hex + '.log')
                         provision(warm, warm_boot, incoming,
                                   completion=(TASK_COMPLETION, warm_completion),
                                   cache_disk=warm_cache, serial_log=warm_serial, refresh_runtime=True)
@@ -2788,13 +2829,16 @@ PY_APT_VALIDATE
                     "repo_setup": guest_json(warm, "/opt/swe-gym-lite/task-provenance/" + logical + ".setup.json"),
                     "eval_setup": guest_json(warm, "/opt/swe-gym-lite/task-provenance/" + logical + ".json")}
                 archive.chmod(0o444)
+                durable_file(archive)
                 done = {"logical_task_id": logical, "scope": scope, "task_runtime_schema": TASK_RUNTIME_SCHEMA,
                         "cache_record": cache_record, "vcs": vcs, "inventories": inventories,
                         "prepared": prepared_setup_proof(item, cache_record)}
                 write_checkpoint(ckpt_name, done)
                 record_recipe(logical, scope, done, downloads)
-                # Per-task scratch disks remain addressable and are never truncated.
-                # A later fetch can salvage interrupted setups without reinstallation.
+                if warm == workspace.image:
+                    if warm_serial.is_file():
+                        durable_file(warm_serial)
+                    workspace.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
                 _discard(incoming)
             print(f"recipe cache volumes used={len(cache_volumes)} "
                   f"physical_bytes={physical_bytes(cache_volumes)}", flush=True)

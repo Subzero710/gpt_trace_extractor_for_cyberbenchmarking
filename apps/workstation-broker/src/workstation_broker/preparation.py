@@ -30,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from gpt_trace_transport.operation_watch import host_operation
+from gpt_trace_transport.object_store import ObjectStore
 from gpt_trace_transport.local_templates import (ROOT, SHA, atomic_json, canonical,
     file_signature, golden_dependency_identity, safe, activate, FETCH_SOURCE_FILES,
     digest, relative as pool_relative, pool_acquisition,
@@ -568,6 +569,29 @@ class PreparationManager:
         return {"operation_id": hashlib.sha256(canonical(expected)).hexdigest(),
                 "compatibility": expected, "deployment": self.deployment}
 
+    def storage_capacity(self):
+        """Measure the execution host's configured image volume."""
+        policy = self.source_root / 'config/preparation.toml'
+        if policy.is_symlink() or not policy.is_file():
+            raise RuntimeError('missing versioned preparation storage policy')
+        with policy.open('rb') as stream:
+            gib = tomllib.load(stream)['build']['free_space_gib']
+        if type(gib) is not int or gib <= 0:
+            raise RuntimeError('invalid preparation free-space safety margin')
+        path = self.base.parent
+        return {'path': str(path), 'free_bytes': shutil.disk_usage(path).free,
+                'minimum_bytes': gib * 1024**3}
+
+    def require_storage_capacity(self, *, additional_bytes=0):
+        if type(additional_bytes) is not int or additional_bytes < 0:
+            raise ValueError('invalid additional storage requirement')
+        capacity = self.storage_capacity()
+        required = capacity['minimum_bytes'] + additional_bytes
+        if capacity['free_bytes'] < required:
+            raise RuntimeError('host free-space safety margin reached before preparation: '
+                f"{capacity['free_bytes']} < {required} bytes on {capacity['path']} "
+                f"(margin={capacity['minimum_bytes']}, additional={additional_bytes})")
+
     def _path(self, operation_id):
         return self.root / identifier(operation_id) / "state.json"
 
@@ -807,14 +831,17 @@ class PreparationManager:
             state = self._read(operation_id)
             if state is None:
                 return {"operation_id": operation_id, "phase": "not_started",
-                        "deployment": self.deployment}
+                        "deployment": self.deployment, "storage_capacity": self.storage_capacity()}
             if (state['phase'] in {'starting', 'running', 'validating'}
                     and JobScope.leader_active(state)):
                 return self._public(state)
             state = self._reconcile(state)
             if state['phase'] == 'ready':
                 state = self._verify_ready(state)
-            return self._public(state)
+            result = self._public(state)
+            if result['phase'] in {'failed', 'interrupted', 'canceled'}:
+                result['storage_capacity'] = self.storage_capacity()
+            return result
 
     @staticmethod
     def _status_observation(status):
@@ -907,6 +934,8 @@ class PreparationManager:
                     if other is None: raise RuntimeError("unowned partial preparation directory; preserved")
                     if JobScope.members(other) or self._containers(other):
                         raise RuntimeError("owned preparation children remain; reconcile before a new build")
+                _reconcile_metadata_workspaces(self, previous)
+                self.require_storage_capacity()
                 directory = self._path(operation_id).parent
                 directory.mkdir(mode=0o700, exist_ok=True)
                 safe(directory, directory=True)
@@ -1197,6 +1226,38 @@ def verify_published_inventory(folder, state, proof):
                 for key in ('kind', 'tasks', 'repos', 'conda_recipes', 'python_versions'))):
         raise RuntimeError('published pool identity differs from its publication proof')
     return inventory
+
+
+def _retain_authenticated_objects(storage, stage, inventory):
+    store = ObjectStore(storage)
+    checksums = {}
+    for sha, algorithm, value in inventory.get('integrity_checksums', ()):
+        if sha not in inventory['objects']:
+            raise RuntimeError('checksum proof has no sealed object')
+        checksums.setdefault(sha, []).append((algorithm, value))
+    for sha, row in inventory['objects'].items():
+        if row['path'] != f'objects/sha256/{sha[:2]}/{sha}' or row['sha256'] != sha:
+            raise RuntimeError('sealed exploration object identity differs: ' + sha)
+        store.publish(stage / pool_relative(row['path']), sha, size=row['size'], checksums=checksums.get(sha, ()))
+
+
+    # The ABI transaction receipt is keyed by the exact target, immutable
+    # Conda lock, verifier and scoped native closure. Only sealed inventory
+    # members are eligible; a partial exploration cannot publish a result.
+    from gpt_trace_transport.result_store import ResultStore
+    results = ResultStore(storage)
+    for row in inventory['files']:
+        relative = pool_relative(row['path'])
+        if relative.parent != Path('metadata/conda-abi-checkpoints'):
+            continue
+        identity = relative.stem
+        if relative.suffix != '.json' or not SHA.fullmatch(identity):
+            raise RuntimeError('invalid ABI result checkpoint path')
+        path = safe(stage / relative, immutable=True)
+        evidence = json.loads(path.read_bytes())
+        if set(evidence) != {'identity', 'receipt'} or evidence['identity'] != identity:
+            raise RuntimeError('invalid ABI result checkpoint identity')
+        results.publish('conda-abi', identity, path, row['sha256'], size=row['size'])
 
 
 def _retired_pool(root, operation_id):
@@ -1700,7 +1761,24 @@ def _acquire_plan_transfers(manager, state, root, account, plan, path, candidate
     plan_sha = hashlib.sha256(canonical(plan) + b'\n').hexdigest()
     if digest(manifest) != plan_sha:
         raise RuntimeError('acquisition transfer plan differs from its manifest')
-    staging = root / ('transfer-' + identifier(state['operation_id']) + '-' + plan_sha)
+    store = ObjectStore(root.parent)
+    pending = {}
+    for sha, row in plan['transfers'].items():
+        target = candidate_stage / pool_relative(plan['objects'][sha]['path'])
+        if target.exists() or target.is_symlink():
+            store.publish(safe(target, immutable=True), sha, size=row['size'])
+            continue
+        source = store.find(sha, size=row['size'])
+        if source is None:
+            pending[sha] = row
+        else:
+            _make_pool_parent(target, candidate_stage)
+            os.link(source, target)
+            sync_directory(target.parent)
+    if not pending:
+        return
+
+    staging = root / 'transfer-objects'
     if not staging.exists() and not staging.is_symlink():
         staging.mkdir(mode=0o700)
     info = staging.lstat()
@@ -1717,33 +1795,94 @@ def _acquire_plan_transfers(manager, state, root, account, plan, path, candidate
     def transferred(sha):
         return staging / 'objects' / 'sha256' / sha[:2] / sha
 
+    # A previous version names its transfer directory by this exact frozen
+    # plan. Move its authenticated complete objects or resumable partials on
+    # the same filesystem before attempting any network transfer.
+    legacy = root / ('transfer-' + identifier(state['operation_id']) + '-' + plan_sha)
+    if legacy.exists() or legacy.is_symlink():
+        info = legacy.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+            raise RuntimeError('untrusted historical transfer stage')
+        for sha, row in pending.items():
+            target = transferred(sha)
+            for suffix in ('', '.part'):
+                previous = legacy / 'objects' / 'sha256' / sha[:2] / (sha + suffix)
+                destination = target.with_name(sha + suffix)
+                if not previous.exists() and not previous.is_symlink():
+                    continue
+                for directory in previous.parents:
+                    if directory == legacy:
+                        break
+                    info = directory.lstat()
+                    if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+                        raise RuntimeError('untrusted historical transfer directory')
+                info = previous.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != account.pw_uid
+                        or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_size > row['size']):
+                    raise RuntimeError('untrusted historical transfer member')
+                if suffix == '' and (info.st_size != row['size'] or digest(previous) != sha):
+                    raise RuntimeError('historical complete transfer differs from its plan')
+                if target.exists() or destination.exists() or destination.is_symlink():
+                    continue
+                for directory in (staging / 'objects', staging / 'objects' / 'sha256', target.parent):
+                    if not directory.exists() and not directory.is_symlink():
+                        directory.mkdir(mode=0o700)
+                        os.chown(directory, account.pw_uid, account.pw_gid)
+                        sync_directory(directory.parent)
+                    info = directory.lstat()
+                    if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+                        raise RuntimeError('untrusted transfer destination')
+                os.rename(previous, destination)
+                sync_directory(previous.parent)
+                sync_directory(destination.parent)
+
+    # Reserve the complete known missing payload. Unverified partial lengths
+    # do not prove that the corresponding bytes will remain reusable.
+    additional = 0
+    for sha, row in pending.items():
+        received = transferred(sha)
+        if received.exists() or received.is_symlink():
+            info = received.lstat()
+            if (not stat.S_ISREG(info.st_mode)
+                    or not (info.st_uid == account.pw_uid and stat.S_IMODE(info.st_mode) in (0o444, 0o600)
+                            or info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o444)
+                    or info.st_nlink != 1 or info.st_size != row['size'] or digest(received) != sha):
+                raise RuntimeError('retained transfer does not match frozen acquisition')
+        else:
+            additional += row['size']
+    manager.require_storage_capacity(additional_bytes=additional)
+
     # The unprivileged transfer worker may be interrupted between atomic writes.
     # Fully received objects remain available even before publication.
-    if any(not transferred(sha).exists() for sha in plan['transfers']):
-        snapshot = root / ('transfer-source-' + identifier(state['operation_id']) + '-' + str(state['attempt']))
+    if any(not transferred(sha).exists() for sha in pending):
+        satisfied = canonical(sorted(plan['transfers'].keys() - pending.keys()))
+        snapshot = root / ('transfer-source-' + identifier(state['operation_id']) + '-' + str(state['attempt']) + '-' + plan_sha)
         _copy_fetch_sources(manager.source_root.resolve(strict=True), snapshot, state['compatibility']['fetch_sources'])
         for directory in sorted((path for path in snapshot.rglob('*') if path.is_dir()), reverse=True):
             directory.chmod(0o555)
         snapshot.chmod(0o555)
-        with manifest.open('rb') as stream:
+        memfd = os.memfd_create('acquisition-satisfied', os.MFD_CLOEXEC)
+        with os.fdopen(memfd, 'wb') as available:
+            available.write(satisfied)
+            available.flush()
+            os.fchmod(memfd, 0o400)
+            evidence = os.open(PROC / 'self' / 'fd' / str(memfd), os.O_RDONLY | os.O_CLOEXEC)
+        with os.fdopen(evidence, 'rb'), manifest.open('rb') as stream:
             descriptor = stream.fileno()
             status = _run_fetch_worker(manager, state, root, account, trusted_fetch_python(),
                                        snapshot, snapshot / 'scripts/superbench_pool.py', staging, [
                 '--execute-acquisition', '--plan-fd', str(descriptor),
                 '--plan-sha256', plan_sha, '--stage', str(staging),
-            ], extra_fds=(descriptor,))
+                '--satisfied-fd', str(evidence),
+            ], extra_fds=(descriptor, evidence))
         if status != 0 or any(member['pid'] != os.getpid() for member in JobScope.members(state)):
             _kill_verified_fetch_descendants(state, _broker_cleanup_timeout(manager.source_root),
                                              _preparation_timeout(manager.source_root, 'progress_interval_seconds'))
             raise RuntimeError('locked acquisition did not complete cleanly, status ' + str(status))
         remove_fetch_sources(snapshot)
 
-    for sha, row in plan['transfers'].items():
+    for sha, row in pending.items():
         target = candidate_stage / pool_relative(plan['objects'][sha]['path'])
-        if target.exists() or target.is_symlink():
-            if safe(target, immutable=True).stat().st_size != row['size'] or digest(target) != sha:
-                raise RuntimeError('retained locked artifact differs: ' + sha)
-            continue
         received = transferred(sha)
         for directory in received.parents:
             if directory == staging:
@@ -1755,14 +1894,18 @@ def _acquire_plan_transfers(manager, state, root, account, plan, path, candidate
         info = received.lstat()
         mode = stat.S_IMODE(info.st_mode)
         admitted = mode == 0o444 if info.st_uid == 0 else info.st_uid == account.pw_uid and mode in (0o444, 0o600)
-        if (not stat.S_ISREG(info.st_mode) or info.st_size != row['size'] or info.st_nlink != 1
-                or not admitted or digest(received) != sha):
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != row['size'] or info.st_nlink != 1 or not admitted):
             raise RuntimeError('locked acquisition bytes differ: ' + sha)
         _make_pool_parent(target, candidate_stage)
         received.chmod(0o444)
         os.chown(received, 0, 0)
-        os.link(received, target)
+        source = store.publish(received, sha, size=row['size'])
+        os.link(source, target)
         sync_directory(target.parent)
+        # The canonical store and the candidate are durable. The transfer name
+        # is no longer needed, and could otherwise retain a duplicate inode.
+        received.unlink()
+        sync_directory(received.parent)
 
 
 def _make_pool_parent(path, stage):
@@ -2012,7 +2155,32 @@ class _FetchOperationWatch:
             raise TimeoutError('acquisition worker blocked outside a registered operation')
 
 
+def _reconcile_metadata_workspaces(manager, state):
+    from gpt_trace_transport.resource_lifecycle import metadata_owner, retire_metadata_workspace
+    storage = manager.base.parent
+    for directory in sorted(storage.glob('.native-guest-*')):
+        marker = directory / 'owner.json'
+        if not marker.exists() and not marker.is_symlink():
+            # Historical unregistered guests require the offline migration's
+            # reference analysis; their names alone grant no deletion authority.
+            continue
+        owner = metadata_owner(directory)
+        previous = manager._read(owner['operation_id'])
+        if previous is None or previous['attempt'] < owner['attempt']:
+            raise RuntimeError('metadata workspace lacks a matching preparation journal')
+        if previous['attempt'] > owner['attempt']:
+            journal = manager._path(owner['operation_id']).parent / f"attempt-{owner['attempt']:04d}.json"
+            previous = json.loads(safe(journal).read_bytes())
+        if (previous['operation_id'] != owner['operation_id'] or previous['attempt'] != owner['attempt']
+                or previous['phase'] not in TERMINAL or JobScope.members(previous) or manager._containers(previous)):
+            raise RuntimeError('metadata workspace producer is not proven stopped')
+        retire_metadata_workspace(storage, directory, manager.base, owner=owner,
+                                  timeout=_preparation_timeout(manager.source_root, 'timeout_seconds'))
+
+
 def _prepare(manager, state):
+    _reconcile_metadata_workspaces(manager, state)
+    manager.require_storage_capacity()
     import pwd
 
     name = "gpttrace-fetch"
@@ -2040,6 +2208,9 @@ def _prepare(manager, state):
         ready = root / 'ready'
         if (ready.exists() or ready.is_symlink()) and (migration is None or migration[0] != ready):
             raise RuntimeError('published pool is incompatible with the admitted preparation')
+        if migration is not None:
+            predecessor, _, previous_inventory = migration
+            _retain_authenticated_objects(manager.base.parent, predecessor, previous_inventory)
         if state.get('exploration_proof') is None:
             state = _explore_preparation(manager, state, root, account, migration)
         state = _lock_acquisition_plan(manager, state, root, migration)
@@ -2217,7 +2388,9 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
     guest_broker = importlib.util.module_from_spec(guest_spec)
     guest_spec.loader.exec_module(guest_broker)
     retained_cas = (*retained, _exploration_objects(root, state))
-    with guest_broker.metadata_guest(manager, stage, source_root, account,
+    owner = {'operation_id': state['operation_id'], 'attempt': state['attempt'],
+             'round': state.get('exploration_round', 0), 'uid': account.pw_uid}
+    with guest_broker.metadata_guest(manager, stage, source_root, account, owner=owner,
                                      donor=donor, reuse=reuse, retained=retained_cas) as guest_env:
         exitcode = _run_fetch_worker(manager, state, root, account, interpreter, source_root, program, stage, [
             '--repo-root', str(source_root), '--stage', str(stage), '--operation-id', state['operation_id'],
@@ -2470,7 +2643,8 @@ def _seal_exploration_candidate(manager, state, root):
     # File contents, directory entries and permission changes must all be
     # durable before a state record can authorize recovery of this generation.
     seal(stage)
-    _candidate_inventory(root, state, candidate)
+    _, inventory = _candidate_inventory(root, state, candidate)
+    _retain_authenticated_objects(root.parent, stage, inventory)
     with manager.lock():
         updated = {**manager._read(state['operation_id']), 'exploration_candidate': candidate}
         if updated.pop('exploration_sealing') != candidate:

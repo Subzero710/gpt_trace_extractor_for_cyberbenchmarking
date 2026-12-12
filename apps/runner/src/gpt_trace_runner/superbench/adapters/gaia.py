@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 
 from ...models import CapturedConversation
 from ..models import EvaluationResult, TaskSpec
+from ._hub_artifacts import fetch_artifact
 from .base import BenchmarkAdapter, PreparedBenchmarkContext
 
 
@@ -215,22 +216,10 @@ class GAIAAdapter(BenchmarkAdapter):
 
     def _fetch_file(self, filename: str) -> Path:
         destination = self._local_path(filename)
-        if destination.is_file():
-            return destination
-
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_suffix(destination.suffix + ".part")
-        headers = {"Authorization": f"Bearer {self._source_token()}"}
-
-        with httpx.Client(follow_redirects=True, timeout=120.0) as client:
-            with client.stream("GET", self._remote_url(filename), headers=headers) as response:
-                response.raise_for_status()
-                with temporary.open("wb") as handle:
-                    for chunk in response.iter_bytes():
-                        handle.write(chunk)
-
-        temporary.replace(destination)
-        return destination
+        with httpx.Client(timeout=120.0) as client:
+            return fetch_artifact(self.source_root.parent, destination, url=self._remote_url(filename),
+                                  revision=GAIA_REVISION, client=client,
+                                  authorization=lambda: f'Bearer {self._source_token()}')
 
     def _require_file(self, filename: str) -> Path:
         path = self._local_path(filename)

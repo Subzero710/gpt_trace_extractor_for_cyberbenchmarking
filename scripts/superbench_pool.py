@@ -1256,6 +1256,22 @@ def fetch(url, path, *, sha=None, sri=None, limit=2**37, integrity_digests=None,
         raise RuntimeError('unidentified prior artifact bytes cannot be resumed')
     if path.exists() and path.stat().st_size > limit:
         raise RuntimeError('retained partial exceeds download size limit')
+    if path.exists() and (sha is not None or sri is not None):
+        # An interrupted producer may already have written the entire object.
+        # Only the pinned digest authorizes promotion, never its length alone.
+        hashes = {algorithm: hashlib.new(algorithm) for algorithm in ('sha256', 'sha384', 'sha512')}
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1048576), b''):
+                for value in hashes.values():
+                    value.update(block)
+        actual = hashes['sha256'].hexdigest()
+        checks = sri_parts(sri) or ()
+        if ((sha is None or actual == sha) and
+                (not checks or any(hashes[algorithm].digest() == expected for algorithm, expected in checks))):
+            if integrity_digests is not None:
+                integrity_digests.update({algorithm: hashes[algorithm].digest()
+                                          for algorithm in ('sha384', 'sha512')})
+            return actual
 
     def transfer():
         offset = path.stat().st_size if path.exists() else 0
@@ -3639,8 +3655,9 @@ def apt_recipe_operations(commands):
 
 
 class Pool:
-    def __init__(self, stage):
+    def __init__(self, stage, *, sealed_links=None):
         self.stage = Path(stage)
+        self.sealed_links = sealed_links
         self.objects = self.stage / 'objects' / 'sha256'
         self.objects.mkdir(parents=True,exist_ok=True)
         self.links = {}
@@ -3694,18 +3711,60 @@ class Pool:
         if source.stat().st_uid == os.geteuid():
             os.link(source, destination)
             return
-        path = os.environ.get('GPT_TRACE_SEALED_CAS_LINKS')
-        if not path:
+        if self.sealed_links is None:
             raise RuntimeError('sealed CAS alias requires its broker link service')
         request = {'sha256': sha, 'destination': Path(destination).relative_to(self.stage).as_posix()}
+        response = self._cas_request(request)
+        if response != {'ok': True}:
+            raise RuntimeError('sealed CAS link refused: ' + repr(response))
+
+    def _cas_request(self, request):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
             channel.settimeout(_operation_timeout())
-            channel.connect(path)
+            channel.connect(self.sealed_links)
             channel.sendall(json.dumps(request).encode()+b'\n')
             with channel.makefile('rb') as wire:
-                response = json.loads(wire.readline(8192))
-            if response != {'ok': True}:
-                raise RuntimeError('sealed CAS link refused: ' + repr(response))
+                return json.loads(wire.readline(8192))
+
+    def available(self, sha):
+        if not isinstance(sha, str) or not SHA.fullmatch(sha):
+            raise RuntimeError('invalid CAS SHA-256 identity')
+        path = self.objects / sha[:2] / sha
+        if path.exists() or path.is_symlink():
+            self.verify_object(sha)
+            return True
+        if self.sealed_links is None:
+            return False
+        with _registered_operation('verified shared CAS lookup'):
+            response = self._cas_request({'lookup': sha})
+        if response == {'available': False}:
+            return False
+        if response != {'available': True}:
+            raise RuntimeError('verified CAS lookup refused: ' + repr(response))
+        self.verify_object(sha)
+        return True
+
+    def lookup_sri(self, candidates):
+        with _bounded_lock(self._state_lock):
+            cached = next((self.by_sri[token] for token in candidates if token in self.by_sri), None)
+        if cached is not None or not candidates or self.sealed_links is None:
+            return cached
+        for algorithm, expected in candidates:
+            with _registered_operation('verified shared CAS checksum lookup'):
+                response = self._cas_request({'lookup_checksum': [algorithm, expected.hex()]})
+            if response == {'available': False}:
+                continue
+            if (not isinstance(response, dict) or set(response) != {'available', 'sha256'}
+                    or response['available'] is not True):
+                raise RuntimeError('verified CAS checksum lookup refused: ' + repr(response))
+            sha = response['sha256']
+            self.verify_object(sha)
+            with _bounded_lock(self._state_lock):
+                previous = self.by_sri.setdefault((algorithm, expected), sha)
+                if previous != sha:
+                    raise RuntimeError('conflicting cached object checksum')
+            return sha
+        return None
 
     def link_verified_object(self, sha, destination):
         """Link a SHA-verified CAS object without racing another link's ctime.
@@ -3823,15 +3882,14 @@ class Pool:
         if sha is not None and not SHA.fullmatch(str(sha)):
             raise RuntimeError('invalid expected artifact SHA-256')
         sri_value = tuple(sri_parts(sri) or ())
+        sha_available = sha is not None and self.available(sha)
+        sri_cached = self.lookup_sri(sri_value) if not sha_available else None
         with _bounded_lock(self._state_lock):
             cached = None
-            if sha is not None and (self.objects / sha[:2] / sha).is_file():
+            if sha_available:
                 cached = sha
             elif sri_value:
-                for item in sri_value:
-                    if item in self.by_sri:
-                        cached = self.by_sri[item]
-                        break
+                cached = sri_cached
                 if cached is None:
                     prior = self.retained_urls.get(url)
                     if prior is not None and (self.objects/prior[:2]/prior).is_file():
@@ -4357,7 +4415,7 @@ def _sha_archive_plan(pool, entries, phase, *, measured=None):
     _pool_progress(phase+' size discovery',0,len(entries),'archives')
     def measure(item):
         sha, (url, raw) = item
-        cached = (pool.objects/sha[:2]/sha).is_file()
+        cached = pool.available(sha)
         size = (pool.verify_object(sha) if cached else measured[sha]['size'] if measured is not None
                 else _archive_content_length(url))
         if measured is not None and measured[sha]['size'] is not None and measured[sha]['size'] != size:
@@ -4410,8 +4468,7 @@ def _locked_conda_volume(pool, entries):
 
 def _acquire_conda_archives(pool, artifacts, references, *, category, volume=None):
     """Durably admit immutable historical archive bytes before using them."""
-    missing=[sha for sha in sorted(references)
-             if not (pool.objects/sha[:2]/sha).is_file()]
+    missing=[sha for sha in sorted(references) if not pool.available(sha)]
     print('[pool] Conda archives: ' + str(len(references)) + ' unique archives for ' + category, flush=True)
     if _POOL_PROGRESS is not None:
         if volume is None:
@@ -4710,6 +4767,10 @@ def _reuse_signed_apt_artifact(pool, sha, size, destination, *, archive_name=Non
         if destination.stat().st_size != size or digest(destination) != sha:
             raise RuntimeError('signed APT cache destination differs: '+str(destination))
         return True
+    if pool.available(sha) and destination == current:
+        if pool.verify_object(sha) != size:
+            raise RuntimeError('signed APT CAS object size differs: '+sha)
+        return True
     retained = getattr(pool, 'apt_reuse_sources', ())
     donor = getattr(pool, 'apt_repair_source', None)
     # A current or retained CAS name is already a SHA-256 identity. A historical
@@ -4744,9 +4805,13 @@ def _reuse_signed_apt_artifact(pool, sha, size, destination, *, archive_name=Non
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
         with _registered_operation('reuse signed APT artifact'):
-            # APT's mutable archive cache must not share inodes with a CAS.
             if destination == current and same_account:
                 os.link(source, destination)
+            elif (archive_name is not None and destination == pool.stage/'apt'/'archives'/archive_name
+                  and source == current and source.stat().st_uid == 0 and not source.stat().st_mode & 0o222):
+                # The download account can replace an archive directory entry,
+                # while the sealed store inode remains read-only to APT.
+                pool.link_verified_object(sha, destination)
             else:
                 shutil.copyfile(source, destination)
         if destination.stat().st_size != size or digest(destination) != sha:
@@ -8083,6 +8148,17 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
     completed = {}
     for key, identity in sorted(identities.items()):
         relative = Path('metadata/conda-abi-checkpoints') / (identity + '.json')
+        if getattr(pool, 'sealed_links', None) is not None:
+            with _registered_operation('verified shared ABI result lookup'):
+                response = pool._cas_request({'lookup_abi_result': identity})
+            if response == {'available': True}:
+                value = json.loads((pool.stage / relative).read_bytes())
+                if value['identity'] != identity:
+                    raise RuntimeError('shared ABI result identity changed')
+                completed[key] = value['receipt']
+                continue
+            if response != {'available': False}:
+                raise RuntimeError('shared ABI result lookup refused: ' + repr(response))
         for origin in pool.checkpoint_sources:
             path = origin / relative
             if path.is_symlink() or not path.resolve().is_relative_to(origin.resolve()):
@@ -8185,8 +8261,7 @@ def _native_locked_python(pool, target):
 def _native_acquired_archive(pool,runtime,url,sha,category,key):
     """Import pip's HTTP-cache bytes into CAS instead of fetching them twice."""
     already=pool.objects/sha[:2]/sha
-    if already.is_file():
-        pool.verify_object(sha)
+    if pool.available(sha):
         with _bounded_lock(pool._state_lock):pool.by_url[url]=sha
         return pool.reference(sha,category,key,already.stat().st_size)
     with _bounded_lock(_NATIVE_POOL_LOCK):
@@ -11300,8 +11375,7 @@ def _sri_archive_plan(pool, ordered, phase, category, owner):
     def measure(item):
         identity, rows = item
         for url, sri in rows:
-            with _bounded_lock(pool._state_lock):
-                cached=next((pool.by_sri[token] for token in sri_parts(sri) if token in pool.by_sri),None)
+            cached = pool.lookup_sri(sri_parts(sri))
             if cached is not None:
                 return identity, {'size':pool.verify_object(cached),'cached':True,'retained_bytes':0}
             prior = pool.retained_urls.get(url)
@@ -11715,6 +11789,9 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
              'operation_id':operation_id,'tasks':len(task_plan),'repos':len(gitplan),
              'conda_recipes':len(envplan),'python_versions':list(PYTHONS),
              'files':files,'issues':issues,'objects':pool.links,
+             'integrity_checksums': [[sha, algorithm, value.hex()]
+                                     for sha, (algorithm, value) in sorted(pool.sri_verified)
+                                     if sha in pool.links and algorithm != 'sha256'],
              'url_index':dict(sorted(pool.by_url.items())),
              'provenance':pool.provenance,'task_plan':task_plan,
              'environment_plan':envplan,'conda_transactions':conda_transactions,
@@ -11792,10 +11869,7 @@ def _restore_explored_apt(pool, donor, evidence):
         destination = pool.stage / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         with _registered_operation('restore verified APT archive'):
-            if relative.parent.name == 'isolated':
-                pool.link_verified_object(sha, destination)
-            else:
-                shutil.copyfile(cas, destination)
+            pool.link_verified_object(sha, destination)
         observed.add(sha)
     if observed != expected:
         raise RuntimeError('sealed APT transaction lacks its archive inventory')
@@ -11877,7 +11951,7 @@ def main(argv=None):
     verified=set()
     if args.reuse_from is not None:
         verified=salvage_verified_stage(args.reuse_from,stage,conda_artifacts=_conda_abi_module().historical_artifacts(conda_lock), reuse_plans=False)
-    pool=Pool(stage)
+    pool=Pool(stage, sealed_links=os.environ['GPT_TRACE_SEALED_CAS_LINKS'])
     retained_urls = stage/'retained-urls.json'
     if retained_urls.exists():
         hints = json.loads(retained_urls.read_bytes())
@@ -12622,6 +12696,7 @@ def execute_locked_acquisition(argv):
     parser.add_argument('--plan-fd', required=True, type=int)
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--stage', required=True, type=Path)
+    parser.add_argument('--satisfied-fd', type=int)
     parser.add_argument('--operation-events-fd', required=True, type=int)
     args = parser.parse_args(argv)
     if os.geteuid() == 0:
@@ -12645,6 +12720,18 @@ def execute_locked_acquisition(argv):
     plan = json.loads(raw)
     if plan.get('schema') != 2:
         raise RuntimeError('unsupported locked acquisition schema')
+    satisfied = ()
+    if args.satisfied_fd is not None:
+        import fcntl
+        fd = args.satisfied_fd
+        info = os.fstat(fd)
+        if (fd <= 2 or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o222
+                or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY):
+            raise RuntimeError('locked acquisition lacks sealed local-object evidence')
+        with os.fdopen(fd, 'rb') as stream:
+            satisfied = json.load(stream)
+        if not isinstance(satisfied, list) or not all(isinstance(sha, str) for sha in satisfied):
+            raise RuntimeError('invalid locked local-object evidence')
     transport = Path(__file__).resolve().parents[1] / 'shared/gpt_trace_transport/local_templates.py'
     import runpy
     module = runpy.run_path(str(transport))
@@ -12653,7 +12740,7 @@ def execute_locked_acquisition(argv):
         _validate_https_endpoint(url)
         return fetch(url, path, sha=sha, limit=limit)
 
-    module['acquire_locked_objects'](plan, args.stage, transfer)
+    module['acquire_locked_objects'](plan, args.stage, transfer, satisfied=satisfied)
 
 def _pool_cli_entry():
     try:

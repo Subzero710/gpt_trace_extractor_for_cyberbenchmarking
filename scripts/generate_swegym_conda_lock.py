@@ -369,6 +369,9 @@ def validate_abi(root, lock, environments, args):
     if type(validation_deadline) is not int or validation_deadline < 1:
         raise ValueError('ABI validation deadline must be positive')
     base = Path(tomllib.loads((root / 'config/distributed.toml').read_text())['paths']['base_image'])
+    sys.path.insert(0, str(root / 'shared'))
+    from gpt_trace_transport.object_store import ObjectStore
+    store = ObjectStore(base.parent)
     cas = base.parent / 'dependency-pool' / 'ready' / 'objects' / 'sha256'
     info = json.loads(subprocess.check_output(['qemu-img', 'info', '--output=json', str(image)], timeout=deadline))
     if info.get('format') != 'qcow2':
@@ -405,27 +408,34 @@ def validate_abi(root, lock, environments, args):
             subprocess.run(['virt-tar-in', '-a', str(overlay), str(bundle), '/opt'], check=True, timeout=deadline)
         batch.clear()
         size = 0
-    with tempfile.TemporaryDirectory(dir=work, prefix='acquisition-') as directory:
-        for sha, record in sorted(catalogue.items()):
-            target = archive_path(archive_root, record)
-            validate_url(record['url'])
-            if sha in existing:
-                continue
-            path = cas / sha[:2] / sha
-            if not path.exists():
-                path = Path(directory) / sha
-                with urllib.request.urlopen(record['url'], timeout=config['acquisition']['timeout_seconds']) as response, path.open('xb') as stream:
-                    if urllib.parse.urlsplit(response.url).scheme != 'https':
-                        raise RuntimeError('untrusted archive redirect')
-                    shutil.copyfileobj(response, stream)
-            if path.is_symlink() or not path.is_file() or digest(path) != sha:
-                raise RuntimeError('archive bytes differ from historical lock: ' + sha)
-            length = path.stat().st_size
-            if batch and (size + length > limit or len(batch) >= members):
-                upload()
-            batch.append((path, target))
-            size += length
-        upload()
+    sys.path.insert(0, str(root / 'infra/workstation/image'))
+    from golden_assets import download, download_policy
+    policy = download_policy(config['acquisition'])
+    for sha, record in sorted(catalogue.items()):
+        target = archive_path(archive_root, record)
+        validate_url(record['url'])
+        if sha in existing:
+            continue
+        with store.acquisition(sha) as acquisition_fd:
+            path = store.find(sha)
+            if path is None:
+                legacy = cas / sha[:2] / sha
+                if legacy.exists() or legacy.is_symlink():
+                    path = store.publish(legacy, sha)
+                else:
+                    partials = store._directory('acquisitions', create=True)
+                    destination = partials / sha
+                    downloaded = download(record['url'], destination, sha, policy=policy, pass_fds=(acquisition_fd,))
+                    path = store.publish(downloaded, sha)
+                    downloaded.unlink()
+                    from gpt_trace_transport.local_templates import sync_directory
+                    sync_directory(partials)
+        length = path.stat().st_size
+        if batch and (size + length > limit or len(batch) >= members):
+            upload()
+        batch.append((path, target))
+        size += length
+    upload()
     runtime = root / ADAPTER / 'guest_runtime.py'
     os_packages = runtime.with_name('os_packages.py')
     worker = root / 'scripts/conda_abi_lock.py'
@@ -452,7 +462,30 @@ def validate_abi(root, lock, environments, args):
         'runtime_sha256': digest(runtime), 'os_packages_sha256': digest(os_packages), 'validator_sha256': digest(worker)}
     if result.get('target') != expected_target:
         raise RuntimeError('ABI validation target/source identity differs')
-    return integrate_abi_result(lock, result)
+    updated = integrate_abi_result(lock, result)
+    from gpt_trace_transport.local_templates import atomic_json, sync_directory, safe
+    from gpt_trace_transport.workspace import durable_file
+    from gpt_trace_transport.resource_lifecycle import verify_disposable_backing
+    for evidence in (request_path, work / 'result.json'):
+        evidence.chmod(0o444)
+        durable_file(evidence)
+    log = work / 'validation.log'
+    with log.open('xb') as output:
+        subprocess.run(['virt-cat', '-a', str(overlay), guest_work + '/validation.log'],
+                       stdout=output, check=True, timeout=deadline)
+        output.flush()
+        os.fchmod(output.fileno(), 0o444)
+        os.fsync(output.fileno())
+    verify_disposable_backing(overlay, image, timeout=deadline)
+    info = safe(overlay).stat()
+    if info.st_nlink != 1:
+        raise RuntimeError('ABI validation overlay is not private')
+    atomic_json(work / 'retirement.json', {'schema': 1, 'backing': str(image),
+        'inode': [info.st_dev, info.st_ino], 'files': {
+            p.name: digest(p) for p in (request_path, work / 'result.json', log)}})
+    overlay.unlink()
+    sync_directory(work)
+    return updated
 
 
 def write_lock(lock_path, lock, previous_bytes):

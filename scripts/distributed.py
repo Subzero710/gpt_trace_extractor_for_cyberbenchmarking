@@ -1268,6 +1268,23 @@ def _fetch_failure_detail(status):
     return str(phase)+': '+cause+('\n'+detail if detail else '')
 
 
+def _require_remote_storage(status):
+    capacity = status.get('storage_capacity')
+    if (not isinstance(capacity, dict)
+            or set(capacity) != {'path', 'free_bytes', 'minimum_bytes'}
+            or not isinstance(capacity['path'], str)
+            or not Path(capacity['path']).is_absolute()
+            or type(capacity['free_bytes']) is not int or capacity['free_bytes'] < 0
+            or type(capacity['minimum_bytes']) is not int or capacity['minimum_bytes'] <= 0):
+        raise RuntimeError('missing or invalid execution host storage capacity proof')
+    free, minimum = capacity['free_bytes'], capacity['minimum_bytes']
+    if free < minimum:
+        raise RuntimeError('host free-space safety margin reached before benchmark acquisition: '
+            f"{free} < {minimum} bytes on {capacity['path']}")
+    print(f'fetch | stockage hôte d’exécution : {free / 1024**3:.3f} GiB libres '
+          f'| minimum {minimum / 1024**3:.3f} GiB', flush=True)
+
+
 def preparation_fetch(cfg, *, fetch_source=None):
     """Only explicit Lite fetch triggers a job; reads rediscover lost responses."""
     from gpt_trace_transport.local_templates import pool_contract, atomic_json
@@ -1366,6 +1383,7 @@ def preparation_fetch(cfg, *, fetch_source=None):
                 if phase != "not_started" and not retryable_preflight_failure:
                     raise RuntimeError("fetch zombie preserved (" + str(phase) + "): " +
                                        str(error) + "; administrative cleanup required")
+                _require_remote_storage(status)
                 if not source_fetched and fetch_source is not None:
                     fetch_source()
                     source_fetched = True
