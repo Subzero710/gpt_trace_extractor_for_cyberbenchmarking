@@ -656,6 +656,24 @@ def activate(root, base, generation, registry_factory, source_root=ROOT):
     atomic_json(current, {"schema_version": 2, "generation": generation})
     return generation
 
+COMMON_IMAGE = 'common.qcow2'
+COMMON_PARENT = 'common-parent'
+
+
+def template_chain_layout(chain):
+    """The chain is relocatable within a generation, except for Golden."""
+    if (not isinstance(chain, list) or len(chain) < 3
+            or any(not isinstance(row, dict) for row in chain)):
+        raise ValueError('local template chain shape differs')
+    relative(chain[0].get('path'))
+    for depth, row in enumerate(chain[1:-1]):
+        expected = (PurePosixPath(*([COMMON_PARENT] * depth)) / COMMON_IMAGE).as_posix()
+        if row.get('path') != expected:
+            raise ValueError('local template common ancestry differs')
+    if not isinstance(chain[-1].get('path'), str) or not Path(chain[-1]['path']).is_absolute():
+        raise ValueError('local template chain must end in Golden')
+
+
 def verify_manifest(folder, expected, *, source_root=ROOT):
     """Check resolved identities and complete recipe coverage before activation."""
     folder = Path(folder)
@@ -809,10 +827,9 @@ def verify_manifest(folder, expected, *, source_root=ROOT):
         raise ValueError("local golden provenance differs")
     for template_id, row in manifest["templates"].items():
         chain = row.get("chain") if isinstance(row, dict) else None
-        if (not isinstance(chain, list) or len(chain) != 3 or chain[1].get("path") != "common.qcow2"
-                or chain[2].get("sha256") != expected["golden_sha256"]):
-            raise ValueError("local template chain shape differs")
-        relative(chain[0].get("path"))
+        template_chain_layout(chain)
+        if chain[-1].get('sha256') != expected['golden_sha256']:
+            raise ValueError('local template Golden identity differs')
     return manifest
 
 

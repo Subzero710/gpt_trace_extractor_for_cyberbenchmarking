@@ -812,7 +812,7 @@ class AdministrativeAndShutdownTests(unittest.TestCase):
             "PROJECT": "gpt-trace-extractor", "CONTROLLER_ACTIONS": CONTROLLER_ACTIONS,
             "JSONResponse": lambda body, status_code=200, **kw: SimpleNamespace(body=body, status_code=status_code)}
         exec(compile(program, str(path), "exec"), namespace)
-        actions = {"template_preparation_probe", "prepare_templates", "template_preparation_status", "shutdown", "shutdown_status", "begin_shutdown"}
+        actions = {"template_preparation_probe", "template_preparation_preflight", "prepare_templates", "template_preparation_status", "shutdown", "shutdown_status", "begin_shutdown"}
         self.assertFalse(actions & CONTROLLER_ACTIONS)
         class NeverPrepare:
             def probe(self, payload): raise AssertionError("controller reached administrative preparation")
@@ -854,6 +854,8 @@ class AdministrativeAndShutdownTests(unittest.TestCase):
 
     def test_single_explicit_fetch_polls_and_never_repeats_a_lost_start(self):
         with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / 'config').mkdir()
+            (Path(temp) / 'config/preparation.toml').write_bytes((ROOT / 'config/preparation.toml').read_bytes())
             cfg = {"deployment": {"control_id": "fixture-control", "execution_id": "fixture-execution"}}
             recipe = local.pool_contract(ROOT)
             from test_superbench_pool import fixture_target
@@ -871,6 +873,8 @@ class AdministrativeAndShutdownTests(unittest.TestCase):
                 calls.append(action)
                 if action == "probe": return {"status": "ok"}
                 if action == "template_preparation_probe": return identified
+                if action == "template_preparation_preflight":
+                    return {**identified, "storage_capacity": {"path": temp, "free_bytes": 1, "minimum_bytes": 1}}
                 if action == "prepare_templates": return {"phase": "starting"}
                 phase = next(phases)
                 return {"operation_id": operation_id, "deployment": cfg["deployment"], "phase": phase,
@@ -886,6 +890,8 @@ class AdministrativeAndShutdownTests(unittest.TestCase):
                 calls.append(action)
                 if action == "probe": return {}
                 if action == "template_preparation_probe": return identified
+                if action == "template_preparation_preflight":
+                    return {**identified, "storage_capacity": {"path": temp, "free_bytes": 1, "minimum_bytes": 1}}
                 if action == "template_preparation_status": return {"operation_id": operation_id, "deployment": cfg["deployment"], "phase": "not_started"}
                 raise TransportFailure("lost reply after remote start")
             with patch.object(self.dispatch, "ROOT", Path(temp)), patch.object(local, "pool_contract", return_value=recipe), patch.object(self.dispatch, "broker", side_effect=lost), contextlib.redirect_stdout(io.StringIO()):

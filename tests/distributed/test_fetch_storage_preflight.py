@@ -112,16 +112,24 @@ def control(tmp_path, monkeypatch, minimum):
     identity = {'operation_id': operation, 'deployment': cfg['deployment']}
     events = []
     states = []
+    admission = {}
     def read(_cfg, action, payload=None, **kwargs):
         events.append(action)
         if action == 'probe': return {'status': 'ok'}
         if action == 'template_preparation_probe': return {**identity, 'compatibility': expected}
         assert action == 'template_preparation_status'
-        return {**identity, **states.pop(0)}
+        state = states.pop(0)
+        admission.clear()
+        admission.update(state)
+        return {**identity, **state}
     def mutate(_cfg, action, payload, **kwargs):
-        assert action == 'prepare_templates'
         events.append(action)
+        if action == 'template_preparation_preflight':
+            return {**identity, 'storage_capacity': admission.get('storage_capacity')}
+        assert action == 'prepare_templates'
         return {'phase': 'starting'}
+    (tmp_path / 'config').mkdir()
+    (tmp_path / 'config/preparation.toml').write_bytes((ROOT / 'config/preparation.toml').read_bytes())
     monkeypatch.setattr(dispatch, 'ROOT', tmp_path)
     monkeypatch.setattr(local, 'pool_contract', lambda root: recipe)
     monkeypatch.setattr(dispatch, 'broker_read_resilient', read)
@@ -157,7 +165,7 @@ def test_source_fetch_occurs_only_after_valid_storage_proof(control):
     control.states.extend([{'phase': 'not_started', 'storage_capacity': control.capacity}, control.ready])
     dispatch.preparation_fetch(control.cfg, fetch_source=control.fetch)
     assert control.events == ['probe', 'template_preparation_probe', 'template_preparation_status',
-                              'source-acquisition', 'prepare_templates', 'template_preparation_status']
+                              'template_preparation_preflight', 'source-acquisition', 'prepare_templates', 'template_preparation_status']
 
 
 @pytest.mark.parametrize('running', [False, True])
@@ -175,3 +183,51 @@ def test_admission_accounts_for_known_missing_payload(manager, minimum, monkeypa
     manager.require_storage_capacity(additional_bytes=100)
     with pytest.raises(RuntimeError, match='additional=101'):
         manager.require_storage_capacity(additional_bytes=101)
+
+
+def test_preflight_reconciles_before_measuring(manager, minimum, monkeypatch):
+    expected = {'fixture': True}
+    manager.expected = lambda: expected
+    manager._lock_file = lambda name: os.open(manager.root / name, os.O_CREAT | os.O_RDWR, 0o600)
+    monkeypatch.setattr(jobs.JobScope, 'audit_unknown', lambda states: None)
+    events = []
+    monkeypatch.setattr(jobs, '_reconcile_metadata_workspaces', lambda *_: events.append('reconcile'))
+    def usage(path):
+        assert path == manager.base.parent and events == ['reconcile']
+        return SimpleNamespace(free=minimum + 1)
+    monkeypatch.setattr(jobs.shutil, 'disk_usage', usage)
+    operation = hashlib.sha256(local.canonical(expected)).hexdigest()
+    result = manager.preflight({'operation_id': operation})
+    assert result['storage_capacity']['free_bytes'] == minimum + 1
+    manager._write.assert_not_called()
+
+
+def test_preflight_refuses_active_build(manager, monkeypatch):
+    import fcntl
+    expected = {'fixture': True}
+    manager.expected = lambda: expected
+    manager._lock_file = lambda name: os.open(manager.root / name, os.O_CREAT | os.O_RDWR, 0o600)
+    retire = Mock(side_effect=AssertionError('active build must not be reconciled'))
+    monkeypatch.setattr(jobs, '_reconcile_metadata_workspaces', retire)
+    fd = manager._lock_file('build-slot.lock')
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match='active; preflight blocked'):
+            manager.preflight({'operation_id': hashlib.sha256(local.canonical(expected)).hexdigest()})
+    finally:
+        os.close(fd)
+    retire.assert_not_called()
+
+
+def test_fresh_admission_supersedes_stale_low_space_status(control, monkeypatch):
+    original = dispatch.broker
+    def mutate(cfg, action, payload, **kwargs):
+        result = original(cfg, action, payload, **kwargs)
+        if action == 'template_preparation_preflight':
+            return {**result, 'storage_capacity': control.capacity}
+        return result
+    monkeypatch.setattr(dispatch, 'broker', mutate)
+    control.states.extend([{'phase': 'not_started', 'storage_capacity': {
+        **control.capacity, 'free_bytes': control.capacity['minimum_bytes'] - 1}}, control.ready])
+    dispatch.preparation_fetch(control.cfg, fetch_source=control.fetch)
+    assert control.events.index('template_preparation_preflight') < control.events.index('source-acquisition')

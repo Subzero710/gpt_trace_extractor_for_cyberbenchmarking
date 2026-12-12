@@ -102,6 +102,28 @@ class Workspace:
         self._write({**row, 'phase': 'active', 'inode': _inode(self.image)})
         return self.image
 
+    def adopt_completed(self, backing, *, validate_image):
+        """Register a verified private historical leaf for retirement.
+
+        The caller must have proved completion and exclusive ownership under
+        the producer lock, exactly as for a newly allocated workspace.
+        """
+        backing = safe(backing, immutable=True).absolute()
+        if self.journal.exists() or self.journal.is_symlink():
+            row = self._read()
+            if row['backing'] != str(backing):
+                raise RuntimeError('completed workspace ownership differs')
+            row = self.reconcile(validate_image=validate_image)
+            if row is None:
+                return False
+        validate_image(self.image, backing)
+        inode = _inode(self.image)
+        if not self.journal.exists():
+            self._write({'schema': 1, 'owner': self.owner, 'phase': 'active',
+                         'image': self.image.relative_to(self.storage).as_posix(),
+                         'backing': str(backing), 'inode': inode})
+        return True
+
     def retire(self, proof, *, validate_image):
         row = self._read()
         if row is None or row['phase'] != 'active' or _inode(self.image) != row['inode']:

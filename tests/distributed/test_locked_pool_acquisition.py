@@ -259,9 +259,17 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         return real_choose(*args, **kwargs)
 
     monkeypatch.setattr(pool, '_global_pip_choose', choose)
-    manager = SimpleNamespace(root=tmp_path / 'journal', source_root=Path(pool.__file__).resolve().parents[1],
-                              template_root=tmp_path, base=tmp_path / 'base',
-                              lock=nullcontext, _containers=lambda state: [])
+    manager = broker.PreparationManager.__new__(broker.PreparationManager)
+    manager.root, manager.source_root = tmp_path / 'journal', Path(pool.__file__).resolve().parents[1]
+    manager.template_root, manager.base = tmp_path, tmp_path / 'base'
+    manager.lock, manager._containers = nullcontext, lambda state: []
+    # The fixture exercises the actual admission contract with sufficient
+    # capacity for its small, generated archive population.
+    capacity = manager.storage_capacity
+    def fixture_capacity():
+        current = capacity()
+        return {**current, 'free_bytes': current['minimum_bytes'] + sum(map(len, payloads.values()))}
+    manager.storage_capacity = fixture_capacity
     manager._read = lambda _: state.copy()
     def write(value):
         value = value.copy()

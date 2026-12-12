@@ -166,8 +166,8 @@ class TemplateRegistry:
                 "template_source_fingerprint": source}
 
     def _verify_chain(self, folder, chain):
-        if len(chain) != 3 or chain[1].get("path") != "common.qcow2":
-            raise ValueError("template must use repo -> common -> Kali chain")
+        from gpt_trace_transport.local_templates import template_chain_layout
+        template_chain_layout(chain)
         paths = []
         for index, record in enumerate(chain):
             raw = record.get("path")
@@ -191,12 +191,13 @@ class TemplateRegistry:
             if self.immutable_sha256(path) != digest:
                 raise ValueError("template image digest mismatch")
             paths.append(path)
-        if len(set(paths)) != len(paths):
+        if len({(path.stat().st_dev, path.stat().st_ino) for path in paths}) != len(paths):
             raise ValueError("cyclic template chain")
         for index, path in enumerate(paths):
             info = self.image_info(path)
             expected = paths[index + 1].resolve() if index + 1 < len(paths) else None
-            if info.get("format") != "qcow2" or backing(info, path) != expected:
+            if (info.get("format") != "qcow2" or backing(info, path) != expected
+                    or info.get('format-specific', {}).get('data', {}).get('data-file')):
                 raise ValueError("template backing chain mismatch")
         return paths
 

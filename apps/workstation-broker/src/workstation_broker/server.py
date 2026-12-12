@@ -1377,12 +1377,13 @@ def create_app(broker: Broker) -> Starlette:
                     return JSONResponse(pending_status(payload))
                 if action == "throw_template_storage":
                     return JSONResponse(await asyncio.to_thread(administer_runtime, action, {}, payload))
-                if action in {"template_preparation_probe", "prepare_templates"}:
+                if action in {"template_preparation_probe", "template_preparation_preflight", "prepare_templates"}:
                     manager = getattr(broker, "preparations", None)
                     if manager is None: raise RuntimeError("native administrative preparation manager is unavailable")
-                    if action == "prepare_templates":
+                    if action in {"template_preparation_preflight", "prepare_templates"}:
                         await reject_runtime_for_template_preparation()
                     handler = {"template_preparation_probe": manager.probe,
+                        "template_preparation_preflight": manager.preflight,
                         "prepare_templates": manager.start}[action]
                     return JSONResponse(await asyncio.to_thread(handler, payload))
                 if action == "probe": return JSONResponse({"status": "ok", "project": PROJECT})

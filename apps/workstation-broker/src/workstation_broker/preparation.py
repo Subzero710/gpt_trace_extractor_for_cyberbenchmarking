@@ -755,7 +755,7 @@ class PreparationManager:
     def _containers(self, state):
         return [row for row in source_containers(self.deployment) if row['operation_id'] == state['operation_id']]
 
-    def _reconcile(self, state):
+    def _reconcile(self, state, *, exclusive_slot=False):
         self._reap()
         stamp = state.get('worker')
         members = JobScope.members(state)
@@ -766,7 +766,7 @@ class PreparationManager:
                     'preparation leader died; owned descendants/containers remain; make down must reconcile them before retry'}
                 self._write(state)
             return state
-        if stamp is None and state['phase'] == 'starting' and self.slot_busy():
+        if stamp is None and state['phase'] == 'starting' and not exclusive_slot and self.slot_busy():
             if time.time() - state['updated_at'] > 30:
                 raise RuntimeError('preparation spawn has no claimed identity; slot is still held; no duplicate permitted')
             return state
@@ -799,7 +799,7 @@ class PreparationManager:
                     state = {**state, 'phase': 'ready', 'result': proof, 'error': None}
                     self._write(state)
         if state['phase'] not in TERMINAL:
-            if self.slot_busy(): raise RuntimeError('unidentified active build slot; outcome unconfirmed')
+            if not exclusive_slot and self.slot_busy(): raise RuntimeError('unidentified active build slot; outcome unconfirmed')
             state = {**state, 'phase': 'interrupted', 'error': 'worker/descendants absent; interrupted preparation retained'}
         closed = JobScope.close(state)
         if closed != state or state['phase'] not in TERMINAL: self._write(closed)
@@ -890,6 +890,40 @@ class PreparationManager:
                     events.refresh()
 
 
+    def _audit_idle_preparations(self):
+        """Called under the manager lock and the exclusive build slot."""
+        states = [self._read(identifier(p.name)) for p in self.root.iterdir() if p.is_dir()]
+        if any(state is None for state in states):
+            raise RuntimeError('unowned preparation directory')
+        JobScope.audit_unknown(states)
+        for state in states:
+            if JobScope.members(state) or self._containers(state):
+                raise RuntimeError('owned preparation children remain; reconcile before a new build')
+        for state in states:
+            if state['phase'] not in TERMINAL:
+                self._reconcile(state, exclusive_slot=True)
+
+    def preflight(self, payload):
+        """Explicit administrative reconciliation before control-host acquisition."""
+        if set(payload) != {'operation_id'}:
+            raise ValueError('invalid preparation preflight fields')
+        operation_id = identifier(payload['operation_id'])
+        if operation_id != hashlib.sha256(canonical(self.expected())).hexdigest():
+            raise ValueError('preflight identity is not the exact local recipe/golden')
+        with self.lock():
+            slot = self._lock_file('build-slot.lock')
+            try:
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError('another local preparation is active; preflight blocked') from None
+                self._audit_idle_preparations()
+                _reconcile_metadata_workspaces(self, None)
+                return {'operation_id': operation_id, 'deployment': self.deployment,
+                        'storage_capacity': self.storage_capacity()}
+            finally:
+                os.close(slot)
+
     def start(self, payload):
         if set(payload) != {"operation_id", "compatibility", "retry"} or type(payload["retry"]) is not bool:
             raise ValueError("invalid preparation start fields")
@@ -924,16 +958,7 @@ class PreparationManager:
             try:
                 try: fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError: raise RuntimeError("another local preparation is active; no duplicate build") from None
-                # Audit every inherited scope before allocating another job.
-                states = [self._read(identifier(p.name)) for p in self.root.iterdir() if p.is_dir()]
-                if any(s is None for s in states): raise RuntimeError('unowned preparation directory')
-                JobScope.audit_unknown(states)
-                for directory in self.root.iterdir():
-                    if not directory.is_dir(): continue
-                    other = self._read(identifier(directory.name))
-                    if other is None: raise RuntimeError("unowned partial preparation directory; preserved")
-                    if JobScope.members(other) or self._containers(other):
-                        raise RuntimeError("owned preparation children remain; reconcile before a new build")
+                self._audit_idle_preparations()
                 _reconcile_metadata_workspaces(self, previous)
                 self.require_storage_capacity()
                 directory = self._path(operation_id).parent

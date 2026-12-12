@@ -1383,7 +1383,12 @@ def preparation_fetch(cfg, *, fetch_source=None):
                 if phase != "not_started" and not retryable_preflight_failure:
                     raise RuntimeError("fetch zombie preserved (" + str(phase) + "): " +
                                        str(error) + "; administrative cleanup required")
-                _require_remote_storage(status)
+                admission = broker(cfg, 'template_preparation_preflight',
+                                   {'operation_id': operation_id}, timeout=_distributed_operation_timeout())
+                if (admission.get('operation_id') != operation_id
+                        or admission.get('deployment') != deployment):
+                    raise RuntimeError('preparation preflight identity differs')
+                _require_remote_storage(admission)
                 if not source_fetched and fetch_source is not None:
                     fetch_source()
                     source_fetched = True

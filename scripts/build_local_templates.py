@@ -281,6 +281,57 @@ def _sealed_generation_donors(target_root, identity):
     return result
 
 
+def _common_chain(image, base, image_info, *, immutable=True):
+    """Validate the self-contained relative parent layout of a common image."""
+    from gpt_trace_transport.local_templates import COMMON_PARENT, COMMON_IMAGE, safe
+    image, base = Path(image).absolute(), Path(base).absolute()
+    layers, seen = [], set()
+    while True:
+        path = safe(image, immutable=immutable or bool(layers))
+        inode = (path.stat().st_dev, path.stat().st_ino)
+        if inode in seen:
+            raise RuntimeError('cyclic common backing chain')
+        seen.add(inode)
+        layers.append(path)
+        info = image_info(path)
+        if (info.get('format') != 'qcow2'
+                or info.get('format-specific', {}).get('data', {}).get('data-file')):
+            raise RuntimeError('invalid common image format: ' + str(path))
+        raw = info.get('backing-filename')
+        if raw == str(base):
+            golden = safe(base, immutable=True)
+            if ((golden.stat().st_dev, golden.stat().st_ino) in seen
+                    or info.get('backing-filename-format') != 'qcow2'
+                    or Path(info.get('full-backing-filename', str(base))).resolve() != base.resolve()):
+                raise RuntimeError('invalid common Golden backing')
+            return [*layers, base]
+        if raw != (Path(COMMON_PARENT) / COMMON_IMAGE).as_posix():
+            raise RuntimeError('completed donor common has a different Golden backing or ancestry')
+        image = path.parent / raw
+        if (info.get('backing-filename-format') != 'qcow2'
+                or Path(info.get('full-backing-filename', str(image))).resolve() != image.resolve()):
+            raise RuntimeError('invalid common ancestor backing')
+
+
+def _common_donor_layers(image, base, image_info):
+    from gpt_trace_transport.local_templates import safe
+    layers = _common_chain(image, base, image_info)
+    validation_path = image.parent / 'local-validation.json'
+    expected = None
+    if validation_path.exists() or validation_path.is_symlink():
+        expected = json.loads(safe(validation_path, immutable=True).read_bytes())['files']
+    records = []
+    for layer in layers[:-1]:
+        sha = None
+        if expected is not None:
+            row = expected.get(layer.relative_to(image.parent).as_posix(), {})
+            sha = row.get('sha256')
+            if row.get('size') != layer.stat().st_size or not SHA.fullmatch(str(sha)):
+                raise RuntimeError('sealed common ancestor inventory differs')
+        records.append((layer, sha))
+    return records
+
+
 def _completed_common_candidate(candidates, identity, os_manifest, *, archive_provenance, completion_matches, guest_json, image_info):
     """Select a complete common without mutating any prior image or task backing."""
     from gpt_trace_transport.local_templates import safe
@@ -313,9 +364,7 @@ def _completed_common_candidate(candidates, identity, os_manifest, *, archive_pr
             continue
         if os_replay_identity(guest_json(image, '/opt/swe-gym-lite/os-manifest.json')) != os_replay_identity(previous):
             raise RuntimeError('completed donor common has different installed OS proof')
-        info = image_info(image)
-        if info.get('format') != 'qcow2' or info.get('backing-filename') != str(BASE):
-            raise RuntimeError('completed donor common has a different Golden backing')
+        _common_donor_layers(image, BASE, image_info)
         expected_sha = None
         if (folder / 'local-validation.json').exists():
             validation = json.loads(safe(folder / 'local-validation.json', immutable=True).read_bytes())
@@ -340,7 +389,11 @@ def _link_completed_common(source, destination, expected_sha):
     before = source.stat()
     if expected_sha is not None and content_digests(source, ('sha256',), immutable=True)['sha256'] != expected_sha:
         raise RuntimeError('completed donor common bytes differ from verified identity')
-    os.link(source, destination, follow_symlinks=False)
+    try:
+        os.link(source, destination, follow_symlinks=False)
+    except FileExistsError:
+        if not safe(destination, immutable=True).samefile(source):
+            raise RuntimeError('completed common import destination differs')
     current = safe(destination, immutable=True).stat()
     if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
             before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
@@ -354,55 +407,51 @@ def _require_private_image(image):
         raise RuntimeError('refusing mutation of a shared image: ' + str(image))
 
 
-def _copy_completed_common(source, destination, expected_sha, *, margin):
-    """Copy only allocated/nonzero bytes, with a separate inode and bounded batches."""
-    from gpt_trace_transport.local_templates import safe, file_signature, sync_directory
-    from gpt_trace_transport.operation_watch import host_operation
-    source = safe(source, immutable=True)
-    destination = Path(destination)
-    if destination.exists() or destination.is_symlink():
-        raise RuntimeError('completed common import requires an absent destination')
-    before = file_signature(source)
-    free_space(destination.parent, margin + before[2])
-    batch_bytes = _CONTROLS['golden_qcow2_copy_mib'] * 1024 ** 2
-    limit = _versioned_host_subprocess_timeout()
-    value = hashlib.sha256()
-    fd, name = tempfile.mkstemp(prefix='.common-import-', dir=destination.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, 'wb') as output, source.open('rb') as stream:
-            remaining = before[2]
-            while remaining:
-                free_space(destination.parent, margin)
-                deadline = time.monotonic() + limit
-                with host_operation('copy-completed-common-batch'):
-                    budget = min(batch_bytes, remaining)
-                    while budget:
-                        data = stream.read(min(budget, 1024 ** 2))
-                        if not data:
-                            raise RuntimeError('completed donor common was truncated')
-                        value.update(data)
-                        if data.count(0) == len(data):
-                            output.seek(len(data), os.SEEK_CUR)
-                        else:
-                            output.write(data)
-                        budget -= len(data)
-                        remaining -= len(data)
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError('completed common copy batch exceeded deadline')
-                    output.flush()
-                    os.fsync(output.fileno())
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError('completed common copy batch exceeded deadline')
-            output.truncate(before[2])
-            output.flush()
-            os.fsync(output.fileno())
-        if file_signature(source) != before or (expected_sha is not None and value.hexdigest() != expected_sha):
-            raise RuntimeError('completed donor common bytes differ from verified identity')
-        os.link(temporary, destination)
+def _import_completed_common(source, destination, expected_sha, *, exact, base, image_info, create):
+    """Link immutable donor layers; changes allocate a private QCOW2 delta only.
+
+    All internal backing names are relative to the owning layer, so sealing,
+    composing and renaming a generation do not invalidate its ancestry.
+    """
+    from gpt_trace_transport.local_templates import COMMON_PARENT, COMMON_IMAGE, safe, sync_directory
+    from gpt_trace_transport.workspace import durable_file
+    source, destination = Path(source).absolute(), Path(destination).absolute()
+    layers = _common_donor_layers(source, base, image_info)
+    root = destination.parent if exact else destination.parent / COMMON_PARENT
+    for layer, sha in reversed(layers):
+        target = root / layer.relative_to(source.parent)
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        safe(target.parent, directory=True)
+        if layer == source and expected_sha is not None:
+            if sha is not None and sha != expected_sha:
+                raise RuntimeError('completed common donor identity changed')
+            sha = expected_sha
+        _link_completed_common(layer, target, sha)
+    # Persist all new directory entries before publishing a dependent image.
+    for layer, _ in layers:
+        path = (root / layer.relative_to(source.parent)).parent
+        while path != destination.parent:
+            sync_directory(path)
+            path = path.parent
+    sync_directory(destination.parent)
+    if not exact:
+        parent = root / COMMON_IMAGE
+        # A partial image creation must never masquerade as an imported common.
+        temporary = destination.with_name('.' + destination.name + '.delta-part')
+        if temporary.exists() or temporary.is_symlink():
+            safe(temporary)
+            if temporary.stat().st_nlink != 1:
+                raise RuntimeError('untrusted interrupted common delta')
+            temporary.unlink()
+            sync_directory(temporary.parent)
+        create(temporary, parent)
+        durable_file(temporary)
+        _common_chain(temporary, base, image_info, immutable=False)
+        if destination.exists() or destination.is_symlink():
+            raise RuntimeError('common delta destination unexpectedly exists')
+        os.rename(temporary, destination)
         sync_directory(destination.parent)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _common_chain(destination, base, image_info, immutable=exact)
 
 
 def _adopt_resumable_stage(target_root, staged, identity):
@@ -468,6 +517,59 @@ def guest_resources(*, metadata_worker_mb=None):
 
 def warm_cache_gib(virtual_gib):
     return max(16, virtual_gib // 4)
+
+
+def shared_warm_cache_volume(root, legacy, virtual_gib, *, command, image_info):
+    """Use one persistent compiler/Pip cache with guest-enforced context keys.
+
+    Adopt the matching historical cache by rename, never by copying its data.
+    Other historical caches remain migration inputs, not new per-task outputs.
+    """
+    from gpt_trace_transport.local_templates import safe, sync_directory
+    from gpt_trace_transport.workspace import durable_file
+    root = safe(root, directory=True)
+    path = root / 'task-warm-cache.qcow2'
+    legacy = Path(legacy)
+    size_gib = warm_cache_gib(virtual_gib)
+
+    def verify(candidate):
+        candidate = safe(candidate)
+        info = image_info(candidate)
+        if (info.get('format') != 'qcow2' or info.get('virtual-size') != size_gib * 1024**3
+                or info.get('backing-filename') is not None
+                or info.get('format-specific', {}).get('data', {}).get('data-file')
+                or candidate.stat().st_mode & 0o077 or candidate.stat().st_nlink != 1):
+            raise RuntimeError('invalid private warm-cache volume: ' + str(candidate))
+        return candidate
+
+    # Preserve the exact historical context until its unique cached work is
+    # migrated. All newly allocated contexts share the canonical volume.
+    if path.exists() or path.is_symlink():
+        verify(path)
+        if legacy.exists() or legacy.is_symlink():
+            return verify(legacy)
+        return path
+    if legacy.exists() or legacy.is_symlink():
+        verify(legacy)
+        command('qemu-img', 'check', str(legacy))
+        os.rename(legacy, path)
+        sync_directory(root)
+    else:
+        temporary = path.with_name('.' + path.name + '.part')
+        if temporary.exists() or temporary.is_symlink():
+            safe(temporary)
+            if temporary.stat().st_nlink != 1:
+                raise RuntimeError('untrusted interrupted warm-cache allocation')
+            temporary.unlink()
+            sync_directory(root)
+        command('qemu-img', 'create', '-f', 'qcow2', str(temporary), str(size_gib) + 'G')
+        temporary.chmod(0o600)
+        durable_file(temporary)
+        verify(temporary)
+        os.rename(temporary, path)
+        sync_directory(root)
+    return verify(path)
+
 
 
 TASK_FAILURE_PREFIX = "GPTTRACE_TASK_FAILURE "
@@ -1230,9 +1332,8 @@ def generation_identity(resolved):
     return hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
-def select_task_scratch(path, *, matches, completed):
-    """Find completed work before considering any incomplete attempt."""
-    from gpt_trace_transport.local_templates import safe
+def task_scratch_attempts(path):
+    """Enumerate only the recorded task scope's supported workspace names."""
     path = Path(path)
     attempts = [(0, path), (float("inf"), path.with_name(path.stem + ".active" + path.suffix))]
     for candidate in path.parent.glob(path.stem + '.retry-*' + path.suffix):
@@ -1240,8 +1341,14 @@ def select_task_scratch(path, *, matches, completed):
         if not number.isascii() or not number.isdecimal() or int(number) < 1 or str(int(number)) != number:
             raise RuntimeError('invalid preserved task scratch attempt: ' + str(candidate))
         attempts.append((int(number), candidate))
+    return [candidate for _, candidate in sorted(attempts, reverse=True)]
+
+
+def select_task_scratch(path, *, matches, completed):
+    """Find completed work before considering any incomplete attempt."""
+    from gpt_trace_transport.local_templates import safe
     incomplete = None
-    for _, candidate in sorted(attempts, reverse=True):
+    for candidate in task_scratch_attempts(path):
         if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
             raise RuntimeError('unsafe preserved task scratch attempt: ' + str(candidate))
         if not candidate.exists():
@@ -1615,6 +1722,8 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             info = json.loads(capture('qemu-img', 'info', '--output=json', str(image)))
             name = info.get('full-backing-filename') or info.get('backing-filename')
             if (info.get('format') != 'qcow2' or not name
+                    or info.get('backing-filename-format') != 'qcow2'
+                    or info.get('format-specific', {}).get('data', {}).get('data-file')
                     or not (image.parent / name).samefile(backing)):
                 raise RuntimeError('workspace backing identity changed: ' + str(image))
 
@@ -1981,7 +2090,29 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             if SHA.fullmatch(status_sha) is None:
                 raise RuntimeError("invalid golden dpkg status identity in APT closure")
             validation_sha = identity["apt_validation_sha256"]
-            resolver = cache_root / ("os-resolver-" + validation_sha + ".qcow2")
+            legacy_resolver = cache_root / ("os-resolver-" + validation_sha + ".qcow2")
+            resolver_workspace = Workspace(BASE.parent, legacy_resolver.with_name(legacy_resolver.stem + '.active.qcow2'),
+                                           {'kind': 'os-resolver', 'identity': validation_sha})
+            resolver_workspace.reconcile(validate_image=validate_workspace_image)
+            for journal in cache_root.glob(legacy_resolver.stem + '*.qcow2.lease.json'):
+                image = journal.with_name(journal.name.removesuffix('.lease.json'))
+                if image == resolver_workspace.image:
+                    continue
+                if image != legacy_resolver and not re.fullmatch(
+                        re.escape(legacy_resolver.stem) + r'\.retry-[1-9][0-9]*' + re.escape(legacy_resolver.suffix), image.name):
+                    raise RuntimeError('unclassified OS resolver lease: ' + str(journal))
+                Workspace(BASE.parent, image, {'kind': 'os-resolver', 'identity': validation_sha}).reconcile(
+                    validate_image=validate_workspace_image)
+            from gpt_trace_transport.result_store import ResultStore
+            from gpt_trace_transport.local_templates import canonical
+            results = ResultStore(BASE.parent)
+            resolver_key = hashlib.sha256(canonical({
+                'apt_validation_sha256': validation_sha,
+                'golden_sha256': identity['compatibility']['golden_sha256'],
+                'source_fingerprint': inputs['source_fingerprint'],
+                'validator_sha256': digest(GUEST.with_name('os_packages.py')),
+            })).hexdigest()
+            retained_os = results.find('os-validation', resolver_key)
             os_parent = staged / "os"
             os_folder = os_parent / "swe-gym-os"
             resolver_completion = {"schema": 3, "kind": "os-resolver",
@@ -1991,15 +2122,23 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             if prior_os is not None and prior_os.get('artifacts') != {name: record for name, (_, record) in apt_packages.items()}:
                 if common_migration is None or prior_os != common_migration['previous_os']:
                     raise RuntimeError('persistent stage OS archive identities differ; preserved')
-            if prior_os is not None and os_validation_matches(prior_os, rows, apt_packages):
+            resolver = None
+            if retained_os is not None:
+                proof = json.loads(safe(retained_os, immutable=True).read_bytes())
+                if (set(proof) != {'completion', 'manifest'} or proof['completion'] != resolver_completion
+                        or not os_validation_matches(proof['manifest'], rows, apt_packages)):
+                    raise RuntimeError('cached OS validation differs from the signed closure')
+                os_manifest = proof['manifest']
+                print('reused verified OS validation result', flush=True)
+            elif prior_os is not None and os_validation_matches(prior_os, rows, apt_packages):
                 os_manifest = prior_os
-                bind_os_archives(os_folder, os_manifest, rows, apt_packages)
                 print("reused verified OS package closure", flush=True)
             else:
                 _purge_apt_partial(staged)
                 # Failed dpkg transactions are not resumable by deleting their
                 # logs: a modified package database is no longer the golden.
-                candidates = [resolver, *sorted(cache_root.glob(resolver.stem + ".retry-*" + resolver.suffix))]
+                candidates = [resolver_workspace.image, legacy_resolver,
+                              *sorted(cache_root.glob(legacy_resolver.stem + ".retry-*" + legacy_resolver.suffix))]
                 resolver_ready = False
                 pristine = None
                 for candidate in candidates:
@@ -2013,7 +2152,21 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                     if hashlib.sha256(capture("virt-cat", "-a", str(candidate), "/var/lib/dpkg/status")).hexdigest() == status_sha:
                         pristine = candidate
                 if not resolver_ready:
-                    resolver = pristine if pristine is not None else reset_scratch_overlay(resolver, BASE)
+                    if pristine is not None:
+                        resolver = pristine
+                    else:
+                        if resolver_workspace.image.exists():
+                            # No completed proof and dpkg no longer has the pristine
+                            # target state. The signed input archives are retained
+                            # on the host; export the failed transaction evidence.
+                            failed = cache_root / ('os-resolver-' + resolver_key + '-failed-' + uuid.uuid4().hex + '.json')
+                            status = capture('virt-cat', '-a', str(resolver_workspace.image), '/var/lib/dpkg/status')
+                            log_bytes = capture('virt-cat', '-a', str(resolver_workspace.image), '/var/log/swe-gym-lite-builder.log')
+                            atomic_json(failed, {'schema': 1, 'completion': resolver_completion,
+                                'dpkg_status': status.decode('utf-8'), 'log': log_bytes.decode('utf-8', errors='replace'),
+                                'reason': 'uncommitted modified dpkg transaction'})
+                            resolver_workspace.retire(failed, validate_image=validate_workspace_image)
+                        resolver = reset_scratch_overlay(resolver_workspace, BASE)
                 if not resolver_ready:
                     # resolve() is intentionally not idempotent.  Keep the QCOW2
                     # volume itself and clear only its incomplete guest scratch.
@@ -2043,17 +2196,34 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                 else:
                     print("reused verified persistent OS resolver volume", flush=True)
                 os_manifest = guest_json(resolver, "/opt/swe-gym-os/manifest.json")
-                if not os_validation_matches(os_manifest, rows, apt_packages):
-                    raise RuntimeError('resolver manifest differs from current signed provider evidence')
-                if prior_os is not None and os_replay_identity(prior_os) != os_replay_identity(os_manifest):
-                    native_tools = load_module('swegym_os_additive_contract', GUEST.with_name('os_packages.py'))
-                    if (common_migration is None or prior_os != common_migration['previous_os']
-                            or native_tools.additive_os_delta(prior_os, os_manifest) is None):
-                        raise RuntimeError('identical OS inputs produced different installed inventories; preserved')
-                os_parent.mkdir(exist_ok=True)
-                os_folder.mkdir(exist_ok=True)
-                bind_os_archives(os_folder, os_manifest, rows, apt_packages)
-                atomic_json(os_folder / "manifest.json", os_manifest)
+            if not os_validation_matches(os_manifest, rows, apt_packages):
+                raise RuntimeError('resolver manifest differs from current signed provider evidence')
+            if prior_os is not None and os_replay_identity(prior_os) != os_replay_identity(os_manifest):
+                native_tools = load_module('swegym_os_additive_contract', GUEST.with_name('os_packages.py'))
+                if (common_migration is None or prior_os != common_migration['previous_os']
+                        or native_tools.additive_os_delta(prior_os, os_manifest) is None):
+                    raise RuntimeError('identical OS inputs produced different installed inventories; preserved')
+            os_parent.mkdir(exist_ok=True)
+            os_folder.mkdir(exist_ok=True)
+            bind_os_archives(os_folder, os_manifest, rows, apt_packages)
+            atomic_json(os_folder / 'manifest.json', os_manifest)
+            # Persist the small verified result, rather than a complete resolver
+            # filesystem. A resumed build can retire the leaf after publication.
+            if retained_os is None:
+                with tempfile.TemporaryDirectory(prefix='.os-result-', dir=cache_root) as temporary:
+                    result = Path(temporary) / 'result.json'
+                    atomic_json(result, {'completion': resolver_completion, 'manifest': os_manifest})
+                    retained_os = results.publish('os-validation', resolver_key, result, digest(result), size=result.stat().st_size)
+            for candidate in (resolver_workspace.image, legacy_resolver,
+                              *sorted(cache_root.glob(legacy_resolver.stem + '.retry-*' + legacy_resolver.suffix))):
+                if not candidate.exists():
+                    continue
+                if (completion_matches(candidate, RESOLVER_COMPLETION, resolver_completion)
+                        and guest_json(candidate, '/opt/swe-gym-os/manifest.json') == os_manifest):
+                    owned = resolver_workspace if candidate == resolver_workspace.image else Workspace(
+                        BASE.parent, candidate, {'kind': 'os-resolver', 'identity': validation_sha})
+                    if owned.adopt_completed(BASE, validate_image=validate_workspace_image):
+                        owned.retire(retained_os, validate_image=validate_workspace_image)
 
             # The OS closure is checked; APT's _apt-owned partial download
             # directory is neither a dependency nor a reusable checkpoint.
@@ -2112,12 +2282,10 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                         write_checkpoint('common-completed-donor.json', record)
                     donor_record = record
                     donor_image = folder / 'common.qcow2'
-                    if same and guest_json(donor_image, '/opt/swe-gym-lite/os-manifest.json') == os_manifest:
-                        _link_completed_common(donor_image, common, expected_sha)
-                    else:
-                        # A distinct installed OS or proof requires a private
-                        # writable image; never mutate the immutable donor.
-                        _copy_completed_common(donor_image, common, expected_sha, margin=margin)
+                    exact = same and guest_json(donor_image, '/opt/swe-gym-lite/os-manifest.json') == os_manifest
+                    _import_completed_common(donor_image, common, expected_sha, exact=exact,
+                        base=BASE, image_info=lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))),
+                        create=overlay)
                     print('imported verified completed common: ' + str(folder), flush=True)
             if donor_record is not None:
                 prior, previous_os = donor_record['prior'], donor_record['previous_os']
@@ -2131,7 +2299,7 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                     if common_migration is None:
                         write_checkpoint('common-native-migration.json', journal)
                         common_migration = journal
-                # The copied volume and, when required, the migration journal
+                # The imported volume and, when required, the migration journal
                 # are now durable. The import receipt must not follow a later
                 # in-place migration to a different pool identity.
                 (checkpoints / 'common-completed-donor.json').unlink()
@@ -2139,7 +2307,7 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                 sync_directory(checkpoints)
             initial_common = not common.exists()
             if not initial_common or common.is_symlink():
-                safe(common)
+                _common_chain(common, BASE, lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))), immutable=False)
             common_completion = {"schema": 3, "kind": "common",
                 "template_abi": job["compatibility"]["template_abi"],
                 "source_fingerprint": inputs["source_fingerprint"],
@@ -2484,21 +2652,10 @@ PY_APT_VALIDATE
                 return info.get("format") == "qcow2" and backing_path.is_file() and backing_path.samefile(common)
 
             def ensure_warm_cache_volume(task_slot):
-                context = hashlib.sha256((identity["pool_inputs_sha256"] + task_slot).encode()).hexdigest()
-                path = cache_root / ("task-warm-cache-" + context + ".qcow2")
-                size_gib = warm_cache_gib(args.virtual_gib)
-                if path.is_symlink() or (path.exists() and not path.is_file()):
-                    raise RuntimeError("unsafe shared task warm-cache volume; preserved")
-                if not path.exists():
-                    cmd("qemu-img", "create", "-f", "qcow2", str(path), str(size_gib) + "G")
-                path.chmod(0o600)
-                info = json.loads(capture("qemu-img", "info", "--output=json", str(path)))
-                if (info.get("format") != "qcow2" or
-                        info.get("virtual-size") != size_gib * 1024**3):
-                    raise RuntimeError("shared task warm-cache volume geometry changed; preserved")
-                if path.stat().st_uid != 0 or path.stat().st_mode & 0o077:
-                    raise RuntimeError("shared task warm-cache volume ownership/mode changed; preserved")
-                return path
+                context = hashlib.sha256((identity['pool_inputs_sha256'] + task_slot).encode()).hexdigest()
+                legacy = cache_root / ('task-warm-cache-' + context + '.qcow2')
+                return shared_warm_cache_volume(cache_root, legacy, args.virtual_gib, command=cmd,
+                    image_info=lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))))
 
             def ensure_cache_wheels(cache_record, stage):
                 cache_format = cache_record.get("cache_format", 1)
@@ -2707,6 +2864,16 @@ PY_APT_VALIDATE
                                       {'task': logical, 'scope': scope})
                 if task_scratch.exists():
                     workspace.reconcile(validate_image=validate_workspace_image)
+                    for journal in task_scratch.glob('*.qcow2.lease.json'):
+                        image = journal.with_name(journal.name.removesuffix('.lease.json'))
+                        if image == workspace.image:
+                            continue
+                        # The journal binds its own image and the exact scope.
+                        if image.name != warm_path.name and not re.fullmatch(
+                                re.escape(warm_path.stem) + r'\.retry-[1-9][0-9]*' + re.escape(warm_path.suffix), image.name):
+                            raise RuntimeError('unclassified task workspace lease: ' + str(journal))
+                        Workspace(BASE.parent, image, {'task': logical, 'scope': scope}).reconcile(
+                            validate_image=validate_workspace_image)
                 source_record = artifacts[mapping[logical]["task_source"]]
                 ckpt_name = "task-v" + str(TASK_RUNTIME_SCHEMA) + "-" + variant_key + ".json"
                 downloads = variant_downloads / (variant_key + ".json")
@@ -2726,13 +2893,21 @@ PY_APT_VALIDATE
                         raise RuntimeError("verified task checkpoint changed; refusing unsafe reuse")
                     ensure_cache_wheels(cache_record, staged)
                     record_recipe(logical, scope, done, safe(downloads, immutable=True))
-                    if workspace.image.exists():
-                        warm_completion = task_boot(item, source_record, scope, mode="warm")[1]
-                        if (scratch_uses_common(workspace.image)
-                                and guest_json_optional(workspace.image, "/opt/swe-gym-task/item.json") == item
-                                and completion_matches(workspace.image, TASK_COMPLETION, warm_completion)
-                                and guest_json(workspace.image, "/opt/swe-gym-task/cache-proof.json")["sha256"] == cache_record["sha256"]):
-                            workspace.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
+                    warm_completion = task_boot(item, source_record, scope, mode="warm")[1]
+                    for candidate in task_scratch_attempts(warm_path):
+                        if not candidate.exists():
+                            continue
+                        if (scratch_uses_common(candidate)
+                                and guest_json_optional(candidate, "/opt/swe-gym-task/item.json") == item
+                                and completion_matches(candidate, TASK_COMPLETION, warm_completion)):
+                            proof = guest_json(candidate, "/opt/swe-gym-task/cache-proof.json")
+                            if (proof['sha256'] != cache_record['sha256'] or proof['size'] != cache_record['size']
+                                    or checked_wheel_files(proof['wheel_files']) != checked_wheel_files(cache_record['wheel_files'])
+                                    or proof['files'] != json.loads(safe(downloads, immutable=True).read_bytes())):
+                                continue
+                            owned = Workspace(BASE.parent, candidate, {'task': logical, 'scope': scope})
+                            if owned.adopt_completed(common, validate_image=validate_workspace_image):
+                                owned.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
                     print("reused verified recipe: " + logical, flush=True)
                     continue
 
@@ -2835,10 +3010,12 @@ PY_APT_VALIDATE
                         "prepared": prepared_setup_proof(item, cache_record)}
                 write_checkpoint(ckpt_name, done)
                 record_recipe(logical, scope, done, downloads)
-                if warm == workspace.image:
-                    if warm_serial.is_file():
-                        durable_file(warm_serial)
-                    workspace.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
+                if warm_serial.is_file():
+                    durable_file(warm_serial)
+                completed_workspace = workspace if warm == workspace.image else Workspace(
+                    BASE.parent, warm, {'task': logical, 'scope': scope})
+                if completed_workspace.adopt_completed(common, validate_image=validate_workspace_image):
+                    completed_workspace.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
                 _discard(incoming)
             print(f"recipe cache volumes used={len(cache_volumes)} "
                   f"physical_bytes={physical_bytes(cache_volumes)}", flush=True)
@@ -2856,7 +3033,10 @@ PY_APT_VALIDATE
             repos.mkdir(exist_ok=True)
             templates, isolations = {}, {"common": common_validation}
             base_record = {"path": str(BASE), "sha256": digest(BASE)}
-            common_record = {"path": "common.qcow2", "sha256": digest(common)}
+            common_layers = _common_chain(common, BASE,
+                lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))))
+            common_records = [{"path": path.relative_to(staged).as_posix(), "sha256": digest(path)}
+                              for path in common_layers[:-1]]
             for repo_index, repo in enumerate(repos_set):
                 report("Templates des dépôts", repo_index, len(repos_set), "dépôts", repo)
                 image = repos / (repo.replace("/", "_") + ".qcow2")
@@ -2900,13 +3080,13 @@ PY_APT_VALIDATE
                 if isolations[repo] != common_validation:
                     raise RuntimeError("repository template leaked source or mirror state")
                 templates["swe-gym-lite/" + repo.replace("/", "_")] = {"chain": [
-                    {"path": image.relative_to(staged).as_posix(), "sha256": digest(image)}, common_record, base_record]}
+                    {"path": image.relative_to(staged).as_posix(), "sha256": digest(image)}, *common_records, base_record]}
             report("Templates des dépôts", len(repos_set), len(repos_set), "dépôts")
             report("Validation des templates")
             sizes = {}
             for image in [common, *sorted(repos.glob("*.qcow2"))]:
                 chain = json.loads(capture("qemu-img", "info", "--backing-chain", "--output=json", str(image)))
-                expected = [image, BASE] if image == common else [image, common, BASE]
+                expected = common_layers if image == common else [image, *common_layers]
                 if len(chain) != len(expected) or any(row.get("format") != "qcow2" or Path(row["filename"]).resolve() != path.resolve()
                                                       for row, path in zip(chain, expected, strict=True)):
                     raise RuntimeError("QCOW2 backing chain failed validation")
@@ -2980,7 +3160,7 @@ PY_APT_VALIDATE
             shutil.rmtree(inputs_root)
             (staged / 'firstboot.sh').unlink(missing_ok=True)
             # Keep verified checkpoints; normal commands never erase persistent template progress.
-            summary = {"common_physical_bytes": common.stat().st_blocks * 512,
+            summary = {"common_physical_bytes": physical_bytes(common_layers[:-1]),
                        "repo_templates_physical_bytes": physical_bytes(repos.glob('*.qcow2')),
                        "task_sources_physical_bytes": physical_bytes(source_folder.glob('*.tar.gz')),
                        "task_sources_logical_bytes": sum(p.stat().st_size for p in source_folder.glob('*.tar.gz')),

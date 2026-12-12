@@ -87,9 +87,9 @@ def image_graph(storage, *, timeout):
         seen = set()
         current = path
         while current is not None:
-            if current not in images or current in seen:
+            if current not in images or images[current]['inode'] in seen:
                 raise RuntimeError('unclassified or cyclic backing chain: ' + str(path))
-            seen.add(current)
+            seen.add(images[current]['inode'])
             current = images[current]['backing']
     return images
 
@@ -166,15 +166,31 @@ def replacement(source, target, sha):
         temp.unlink(missing_ok=True)
 
 
-def plan_images(images):
-    # Never merge identical QCOW2 file bytes across distinct backing identities.
+def plan_images(images, *, graph=None):
+    # A hardlinked backing layer may itself have a relative parent. Compare
+    # the complete inode ancestry, not only the first backing file.
+    graph = images if graph is None else graph
+
+    def ancestry(parent):
+        chain = []
+        while parent is not None:
+            if parent not in graph:
+                return (*chain, ('path', str(parent)))
+            record = graph[parent]
+            node = ('inode', *record['inode'])
+            if node in chain:
+                raise RuntimeError('cyclic image ancestry')
+            chain.append(node)
+            parent = record['backing']
+        return tuple(chain)
+
     groups = {}
     for path, row in images.items():
         info = path.lstat()
         if info.st_uid != 0 or info.st_mode & 0o222 or path.is_symlink():
             continue
         parent = row['backing']
-        key = (info.st_dev, info.st_size, str(parent))
+        key = (info.st_dev, info.st_size, ancestry(parent))
         groups.setdefault(key, []).append(path)
     for group in groups.values():
         if len({images[path]['inode'] for path in group}) < 2:
@@ -300,6 +316,56 @@ def plan_golden_extraction(storage, base, images, protected):
            'source_sha256': sha, 'conversion': str(conversion)}
 
 
+def completed_warm_export(path, backing, item, scope, timeout):
+    """Return the durable export evidence for an exact historical task leaf.
+
+    Never remove an exportable guest merely because it has a completion marker.
+    The backing stage must still own the exact checkpoint, archive and wheels.
+    """
+    from gpt_trace_transport.local_templates import TASK_RUNTIME_SCHEMA, wheel_files as checked_wheel_files, relative
+    from build_local_templates import prepared_setup_proof, TASK_COMPLETION, GUEST, load_module
+    task_sources = load_module('historical_retirement_task_sources', GUEST.with_name('task_sources.py'))
+    logical = item['instance_id']
+    variant = task_sources.artifact_id('setup_cache', logical) + '-' + scope
+    stage = backing.parent
+    checkpoint = stage / '.checkpoints' / ('task-v' + str(TASK_RUNTIME_SCHEMA) + '-' + variant + '.json')
+    downloads = stage / 'audit/recipe-downloads' / (variant + '.json')
+    if not checkpoint.is_file() or not downloads.is_file():
+        return None
+    done = json.loads(safe(checkpoint, immutable=True).read_bytes())
+    cache = done['cache_record']
+    if (done['logical_task_id'] != logical or done['scope'] != scope
+            or done['task_runtime_schema'] != TASK_RUNTIME_SCHEMA
+            or cache['kind'] != 'setup_cache' or cache['logical_task_id'] != logical
+            or cache['allowed_template_id'] != item['template_id'] or cache.get('cache_format') != 2
+            or cache['source_identity'] != {key: item[key] for key in ('instance_id', 'repo', 'base_commit')}
+            or done['prepared'] != prepared_setup_proof(item, cache)
+            or cache['path'] != 'setup-caches/' + variant + '.tar.gz'):
+        return None
+    archive = safe(stage / relative(cache['path']), immutable=True)
+    if archive.stat().st_size != cache['size'] or digest(archive) != cache['sha256']:
+        raise ValueError('historical warm export archive differs')
+    wheels = checked_wheel_files(cache['wheel_files'])
+    for wheel in wheels.values():
+        source = safe(stage / 'wheel-cas' / wheel['sha256'], immutable=True)
+        if source.stat().st_size != wheel['size'] or digest(source) != wheel['sha256']:
+            raise ValueError('historical warm export wheel differs')
+    def guest(name):
+        return json.loads(run(['virt-cat', '-a', path, name], timeout))
+    if (run(['virt-cat', '-a', path, '/etc/gpt-trace-image-build-complete'], timeout).strip() != b'ok'
+            or guest(TASK_COMPLETION) != {'schema': TASK_RUNTIME_SCHEMA, 'kind': 'task-warm',
+                'logical_task_id': logical, 'scope': scope, 'cache_format': 2}
+            or guest('/opt/swe-gym-task/item.json') != item):
+        return None
+    proof = guest('/opt/swe-gym-task/cache-proof.json')
+    if (proof['sha256'] != cache['sha256'] or proof['size'] != cache['size']
+            or checked_wheel_files(proof['wheel_files']) != wheels
+            or proof['files'] != json.loads(safe(downloads, immutable=True).read_bytes())):
+        return None
+    return {'checkpoint': str(checkpoint), 'checkpoint_sha256': digest(checkpoint),
+            'downloads_sha256': digest(downloads), 'item': item}
+
+
 def plan_retirements(storage, base, images, protected, timeout, *, contract=None):
     # Only independently proved terminal resources. Unique old environments
     # without a durable proof are reported, not destroyed on a filename guess.
@@ -325,7 +391,7 @@ def plan_retirements(storage, base, images, protected, timeout, *, contract=None
                    'identity': identity(path)}
         elif (contract is not None and row['backing'] is not None
                 and row['backing'].name == 'common.qcow2'
-                and re.fullmatch(r'warm(?:\.retry-[1-9][0-9]*)?\.qcow2', path.name)
+                and re.fullmatch(r'warm(?:\.retry-[1-9][0-9]*|\.active)?\.qcow2', path.name)
                 and parent.parent.parent.name == 'tasks'
                 and parent.parent.parent.parent.name == '.scratch'
                 and SHA.fullmatch(parent.name)):
@@ -337,7 +403,10 @@ def plan_retirements(storage, base, images, protected, timeout, *, contract=None
             # environment without this marker. Completed/exportable work is
             # not retired by this rule. Preserve its independently identified
             # wheel objects and provenance before deleting the private leaf.
-            if 'item.json' not in task_files or {'warm-state.json', 'build-complete.json', 'cache-proof.json'} & task_files:
+            if 'item.json' not in task_files:
+                continue
+            if path.with_suffix(path.suffix + '.lease.json').exists():
+                # Registered work is reconciled under its own lifecycle journal.
                 continue
             item = json.loads(run(['virt-cat', '-a', path, '/opt/swe-gym-task/item.json'], timeout))
             logical = item['instance_id']
@@ -345,8 +414,14 @@ def plan_retirements(storage, base, images, protected, timeout, *, contract=None
             if (not isinstance(expected, dict) or any(item.get(k) != v for k, v in expected.items())
                     or parent.parent.name != 'task-' + quote(logical, safe='-_.')):
                 continue
-            yield {'kind': 'retire-warm', 'target': str(path), 'backing': str(row['backing']),
-                   'identity': identity(path), 'logical_task_id': logical, 'scope': parent.name}
+            action = {'target': str(path), 'backing': str(row['backing']),
+                      'identity': identity(path), 'logical_task_id': logical, 'scope': parent.name}
+            if {'build-complete.json', 'cache-proof.json'} <= task_files:
+                evidence = completed_warm_export(path, row['backing'], item, parent.name, timeout)
+                if evidence is not None:
+                    yield {**action, 'kind': 'retire-completed-warm', 'export': evidence}
+            elif not {'warm-state.json', 'build-complete.json', 'cache-proof.json'} & task_files:
+                yield {**action, 'kind': 'retire-warm'}
         elif parent.name.startswith('.conda-abi-validation-') and path.name == 'validation.qcow2':
             request, result = parent / 'request.json', parent / 'result.json'
             if not request.is_file() or not result.is_file() or row['backing'] is None:
@@ -408,6 +483,12 @@ def retire(action, journal, images, protected, timeout):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != path.stat().st_uid and info.st_uid != 0:
                 raise RuntimeError('untrusted metadata serial evidence')
             retain_log(serial.read_bytes(), log)
+    elif action['kind'] == 'retire-completed-warm':
+        expected = action['export']
+        actual = completed_warm_export(path, Path(action['backing']), expected['item'], action['scope'], timeout)
+        if actual != expected:
+            raise RuntimeError('historical completed warm retirement evidence differs')
+        retain_log(Path(actual['checkpoint']).read_bytes(), log)
     elif action['kind'] == 'retire-warm':
         evidence = journal / (key + '.warm')
         proof = preserve_rejected_workspace(journal.parent, path, action['logical_task_id'],
@@ -449,7 +530,7 @@ def main(argv=None):
         from gpt_trace_transport.local_templates import template_contract, RUNTIME
         template_contract(ROOT)
         contract = json.loads((ROOT / RUNTIME / 'contract.json').read_bytes())
-        actions = [*plan_images({path: row for path, row in images.items() if path.name == 'common.qcow2'}),
+        actions = [*plan_images({path: row for path, row in images.items() if path.name == 'common.qcow2'}, graph=images),
                    *plan_objects(storage), *plan_golden_extraction(storage, base, images, protected),
                    *plan_retirements(storage, base, images, protected, timeout, contract=contract)]
         # Counting expected releases is done per inode; publishing another

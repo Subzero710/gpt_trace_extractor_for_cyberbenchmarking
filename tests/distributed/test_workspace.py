@@ -73,3 +73,23 @@ def test_retirement_recovers_after_interruption(tmp_path, monkeypatch):
     monkeypatch.setattr(w, 'reconcile', original)
     assert w.reconcile(validate_image=validate) is None
     assert not w.image.exists() and not w.journal.exists()
+
+
+def test_completed_historical_workspace_retirement_is_recoverable(tmp_path, monkeypatch):
+    base = tmp_path / 'base'
+    base.write_text('base')
+    base.chmod(0o444)
+    w = Workspace(tmp_path, tmp_path / 'warm.retry-1.qcow2', {'task': 'fixture'})
+    create(w.image, base)
+    assert w.adopt_completed(base, validate_image=validate)
+    proof = tmp_path / 'done.json'
+    atomic_json(proof, {'verified': True})
+    original = w.reconcile
+    def interrupted(**kwargs):
+        raise InterruptedError('retirement interrupted')
+    monkeypatch.setattr(w, 'reconcile', interrupted)
+    with pytest.raises(InterruptedError):
+        w.retire(proof, validate_image=validate)
+    monkeypatch.setattr(w, 'reconcile', original)
+    assert not w.adopt_completed(base, validate_image=validate)
+    assert not w.image.exists() and not w.journal.exists()
