@@ -545,20 +545,43 @@ def test_effective_pool_identity_excludes_progress_but_not_payload():
                  'files': [row, {'path': 'metadata/fetch-progress.json', 'sha256': sha, 'size': 7}]}
     closure = {'requested': ['fixture'], 'resolved': [{'package': 'fixture', 'architecture': 'all', 'version': '1', 'sha256': sha}],
                'golden_dpkg_status_sha256': sha, 'golden_package_inventory_sha256': sha}
-    first = builder.effective_pool_inputs(inventory, closure)
+    first = builder.effective_pool_inputs(inventory, closure, {})
     inventory['files'][-1]['size'] = 8
     closure['historical_suites'] = ['changed transfer metadata']
-    assert builder.effective_pool_inputs(inventory, closure) == first
+    assert builder.effective_pool_inputs(inventory, closure, {}) == first
     closure['native_discovery'] = {'providers': {'header:fixture.h': {'paths': ['usr/include/fixture.h']}}}
-    proof = builder.effective_pool_inputs(inventory, closure)
+    proof = builder.effective_pool_inputs(inventory, closure, {})
     assert proof['pool_inputs_sha256'] == first['pool_inputs_sha256']
     assert proof['apt_validation_sha256'] != first['apt_validation_sha256']
     closure['resolved'][0]['version'] = '2'
-    second = builder.effective_pool_inputs(inventory, closure)
+    second = builder.effective_pool_inputs(inventory, closure, {})
     assert second['nonapt_inputs_sha256'] == first['nonapt_inputs_sha256']
     assert second['pool_inputs_sha256'] != first['pool_inputs_sha256']
     inventory['task_plan']['fixture'] = {'repo': 'owner/repo'}
-    assert builder.effective_pool_inputs(inventory, closure)['nonapt_inputs_sha256'] != second['nonapt_inputs_sha256']
+    assert builder.effective_pool_inputs(inventory, closure, {})['nonapt_inputs_sha256'] != second['nonapt_inputs_sha256']
+
+
+def test_recipe_reuse_tracks_the_exact_wheelhouse_across_native_discovery():
+    builder = load(ROOT / 'scripts/build_local_templates.py')
+    kept = hashlib.sha256(b'wheel loaded by the guest').hexdigest()
+    cached = hashlib.sha256(b'explored wheel outside the guest').hexdigest()
+    objects = {sha: {'path': f'objects/sha256/{sha[:2]}/{sha}', 'sha256': sha, 'size': 30}
+               for sha in (kept, cached)}
+    plan = {'path': 'metadata/pip-plan-fixture.json', 'sha256': kept, 'size': 59}
+    inventory = {'provenance': {'python': {'fixture': [kept]}}, 'objects': objects,
+                 'url_index': {}, 'task_plan': {}, 'environment_plan': {}, 'git_plan': {},
+                 'conda_transactions': {}, 'conda_lock_sha256': kept, 'files': [plan]}
+    closure = {'requested': [], 'resolved': [], 'golden_dpkg_status_sha256': kept,
+               'golden_package_inventory_sha256': kept}
+    filename = 'fixture-1-py3-none-any.whl'
+    before = builder.effective_pool_inputs(inventory, closure, {filename: kept})
+    inventory['provenance']['python-exploration'] = {'verified-cas': [cached]}
+    plan['sha256'] = cached
+    after = builder.effective_pool_inputs(inventory, closure, {filename: kept})
+    assert before['nonapt_inputs_sha256'] != after['nonapt_inputs_sha256']
+    assert before['recipe_inputs_sha256'] == after['recipe_inputs_sha256']
+    replaced = builder.effective_pool_inputs(inventory, closure, {filename: cached})
+    assert replaced['recipe_inputs_sha256'] != after['recipe_inputs_sha256']
 
 
 def _additive_manifest_fixture():
@@ -613,7 +636,8 @@ def test_native_common_stage_requires_exact_incomplete_image_proof(tmp_path):
     manifest = stage/'os/swe-gym-os/manifest.json'
     manifest.parent.mkdir(parents=True)
     image = stage/'common.qcow2'; image.write_bytes(b'incomplete image fixture')
-    identity = {'nonapt_inputs_sha256': 'd'*64, 'pool_inputs_sha256': 'e'*64, 'apt_inputs_sha256':'f'*64}
+    identity = {'nonapt_inputs_sha256': 'd'*64, 'recipe_inputs_sha256': 'c'*64,
+                'pool_inputs_sha256': 'e'*64, 'apt_inputs_sha256':'f'*64}
     builder.atomic_json(stage/'build-identity.json', identity)
     builder.atomic_json(manifest, prior)
     receipt = {'schema':1,'pool_inputs_sha256': identity['pool_inputs_sha256'],
@@ -622,7 +646,14 @@ def test_native_common_stage_requires_exact_incomplete_image_proof(tmp_path):
     next_identity = {**identity, 'pool_inputs_sha256':'1'*64, 'apt_inputs_sha256':'2'*64}
     archives = {name: (tmp_path/name, record) for name,record in current['artifacts'].items()}
     assert builder.select_native_common_stage([stage],next_identity,current,archives) == (stage,identity,prior)
-    assert builder.select_native_common_stage([stage],{**next_identity,'nonapt_inputs_sha256':'3'*64},current,archives) is None
+    changed_plan = {**next_identity, 'nonapt_inputs_sha256': '3'*64}
+    assert builder.select_native_common_stage([stage],changed_plan,current,archives) == (stage,identity,prior)
+    changed_recipe = {**next_identity, 'recipe_inputs_sha256': '4'*64}
+    assert builder.select_native_common_stage([stage],changed_recipe,current,archives) is None
+    legacy_identity = {key: value for key, value in identity.items() if key != 'recipe_inputs_sha256'}
+    builder.atomic_json(stage/'build-identity.json', legacy_identity)
+    assert builder.select_native_common_stage([stage],next_identity,current,archives) is None
+    builder.atomic_json(stage/'build-identity.json', identity)
     (checkpoints/('task-v' + str(builder.TASK_RUNTIME_SCHEMA) + '-proof.json')).write_text('{}')
     with pytest.raises(RuntimeError, match='dependent task'):
         builder.select_native_common_stage([stage],next_identity,current,archives)
@@ -676,3 +707,91 @@ def test_completed_common_donor_requires_unchanged_inputs_and_independent_copy(t
     with pytest.raises(RuntimeError, match='bytes differ'):
         builder._copy_completed_common(common,tmp_path/'bad.qcow2','0'*64,margin=0)
     assert not (tmp_path/'bad.qcow2').exists()
+
+
+def test_completed_task_cache_uses_the_environment_native_scope():
+    builder = load(ROOT / 'scripts/build_local_templates.py')
+    previous, base = _additive_manifest_fixture()
+    private_scope = packages.native_scope('environment', 'blocked-env')
+    private_key = 'soname:libfixture.so#' + private_scope
+    private_record = {'package': 'fixture-private', 'private_libraries': {private_key: {'sha256': 'd' * 64}}}
+    current = {**previous, 'artifacts': {**previous['artifacts'], 'private.deb': private_record},
+               'native_headers': {private_key: {'placement': 'isolated'}}}
+
+    assert builder.compatible_task_native_inputs(previous, current, 'independent-env', packages)
+    assert not builder.compatible_task_native_inputs(previous, current, 'blocked-env', packages)
+    assert not builder.compatible_task_native_inputs(previous, base, 'independent-env', packages)
+
+
+def test_common_native_probes_are_independently_committed(tmp_path, monkeypatch):
+    runtime = load(ADAPTER / 'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', tmp_path)
+    (tmp_path / 'environments').mkdir()
+    prefix = tmp_path / 'prefix'
+    manifest, changed = _additive_manifest_fixture()
+    inventory = {'conda_explicit': 'fixture', 'pip_freeze': 'fixture'}
+    calls = []
+    monkeypatch.setattr(runtime, '_private_os_tools', lambda: {
+        'install_private_activation': lambda prefix, scope: None,
+        'native_scope': packages.native_scope})
+    missing = {'header:fixture.h': ['usr/include/fixture.h']}
+    def headers(_):
+        calls.append('headers')
+        return dict(missing)
+    def elf(_, **kwargs):
+        calls.append('elf')
+        return {}
+    monkeypatch.setattr(runtime, 'verify_native_python_headers', headers)
+    monkeypatch.setattr(runtime, 'verify_native_elf', elf)
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == (missing, [])
+    assert calls == ['headers', 'elf']
+    assert not (tmp_path / 'environments/env.headers.json').exists()
+    assert (tmp_path / 'environments/env.elf.json').is_file()
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == (missing, [])
+    assert calls == ['headers', 'elf', 'headers']
+    missing.clear()
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == ({}, [])
+    assert calls == ['headers', 'elf', 'headers', 'headers']
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(manifest)) == ({}, [])
+    assert calls == ['headers', 'elf', 'headers', 'headers']
+    # Provider observations alone do not alter any native package bytes.
+    observations = {**manifest, 'native_headers': {'fixture': {'paths': ['usr/include/fixture.h']}}}
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(observations)) == ({}, [])
+    assert len(calls) == 4
+    # New system inputs must not be certified by the old proof.
+    assert runtime.verify_common_native(prefix, 'env', inventory, runtime.common_native_identity(changed)) == ({}, [])
+    assert calls[-2:] == ['headers', 'elf']
+    assert len(calls) == 6
+
+
+def test_task_scratch_selection_recovers_completed_retry_before_newer_partial(tmp_path):
+    if os.geteuid() != 0:
+        pytest.skip('root-owned scratch fixture required')
+    builder = load(ROOT / 'scripts/build_local_templates.py')
+    initial = write(tmp_path / 'warm.qcow2', b'old inputs')
+    completed = write(tmp_path / 'warm.retry-1.qcow2', b'complete')
+    partial = write(tmp_path / 'warm.retry-2.qcow2', b'partial')
+    def matches(path):
+        return path != initial
+    def ready(path):
+        return path == completed
+    assert builder.select_task_scratch(initial, matches=matches, completed=ready) == (completed, True)
+    assert builder.select_task_scratch(initial, matches=matches, completed=lambda path: False) == (partial, False)
+    assert builder.select_task_scratch(initial, matches=lambda path: False, completed=ready) == (None, False)
+    assert initial.read_bytes() == b'old inputs'
+    assert completed.read_bytes() == b'complete'
+    assert partial.read_bytes() == b'partial'
+
+
+def test_uncommitted_conda_environment_cannot_reuse_native_probes(tmp_path):
+    runtime = load(ADAPTER / 'guest_runtime.py')
+    prefix = tmp_path / 'prefix'
+    prefix.mkdir()
+    inventory = tmp_path / 'env.json'
+    recipe = tmp_path / 'env.recipe.json'
+    probes = [inventory.with_suffix('.elf.json'), inventory.with_suffix('.headers.json')]
+    for path in (inventory, *probes):
+        path.write_text('{}')
+    assert not runtime.common_environment_ready(prefix, inventory, recipe, {})
+    assert prefix.is_dir()
+    assert not any(path.exists() for path in (inventory, *probes))

@@ -71,10 +71,10 @@ class PersistentBuilderPolicyTests(unittest.TestCase):
         self.assertEqual(self.builder.TASK_COMPLETION, "/opt/swe-gym-task/build-complete.json")
         self.assertEqual(self.builder.RESOLVER_COMPLETION, "/opt/swe-gym-os-resolver-complete.json")
 
-    def test_task_scratches_skip_trim_and_warm_cache_is_persistent_builder_only(self):
-        task_script = self.builder.firstboot("echo fixture", trim=False, shared_warm_cache=True)
-        permanent_script = self.builder.firstboot("echo fixture", trim=True, shared_warm_cache=False)
-        self.assertNotIn("fstrim -av", task_script)
+    def test_task_scratches_trim_free_blocks_and_warm_cache_is_persistent_builder_only(self):
+        task_script = self.builder.firstboot("echo fixture", shared_warm_cache=True)
+        permanent_script = self.builder.firstboot("echo fixture", shared_warm_cache=False)
+        self.assertIn("fstrim -av", task_script)
         self.assertIn("GPT_TRACE_SHARED_WARM_CACHE", task_script)
         self.assertIn("/dev/vdb", task_script)
         self.assertIn("fstrim -av", permanent_script)
@@ -86,13 +86,14 @@ class PersistentBuilderPolicyTests(unittest.TestCase):
         self.assertNotIn("module['replay_task'](item,artifact,cache)", source)
         self.assertIn('prepared_setup_proof(item, cache_record)', source)
         self.assertIn('audit / "prepared-setups.json"', source)
-        self.assertIn("cache_disk=warm_cache, trim=False", source)
+        self.assertIn("cache_disk=warm_cache, serial_log=warm_serial", source)
         self.assertIn("refresh_runtime=True", source)
 
     def test_final_manifest_propagates_template_abi(self):
         tree = ast.parse((ROOT / "scripts/build_local_templates.py").read_bytes())
+        build = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "build")
         candidates = []
-        for node in ast.walk(tree):
+        for node in ast.walk(build):
             if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Dict):
                 continue
             if not any(isinstance(target, ast.Name) and target.id == "manifest" for target in node.targets):
@@ -165,6 +166,8 @@ class WheelCacheFormatTests(unittest.TestCase):
             (payload / "identity.json").write_text(json.dumps({key: item[key]
                 for key in ("instance_id", "repo", "base_commit", "env_hash")}))
             (payload / "wheel-files.json").write_text(json.dumps(manifest, sort_keys=True))
+            (payload / "task-provenance" / (item["instance_id"] + ".wheel-provenance.json")).write_text(
+                json.dumps({"schema": 1, "receipts": {}}))
             archive = root / "cache.tar.gz"
             integrity = self.pack(payload, archive)
             artifact = {**integrity, "path": str(archive), "cache_format": 2,
@@ -621,10 +624,10 @@ finally:
         name = 'scripts/native_guest_broker.py'
         previous['fetch_sources'][name] = hashlib.sha256(b'earlier broker implementation').hexdigest()
         self.assertTrue(jobs._metadata_artifact_compatible(previous, current))
-        def donor(manager, root, state, *, compatible=jobs._native_apt_repair_compatible):
+        def donor(manager, root, state):
             self.assertIs(manager, self.manager)
             self.assertEqual(root, ready.parent)
-            return (ready, {}, {}) if compatible(previous, state['compatibility']) else None
+            return (ready, {}, {}) if jobs._metadata_artifact_compatible(previous, state['compatibility']) else None
         original_lock = self.manager._lock_file
         def lock(name):
             if name == 'build-slot.lock':

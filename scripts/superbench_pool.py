@@ -1484,6 +1484,45 @@ def _static_task_completions(ordered_tasks, workers, analyze, *, stage='Static t
         yield executor.map(tracked, ordered_tasks)
 
 
+def _explore_static_task(pool, item, analyze, *, targets):
+    """Reuse analysis at the same admitted commit, recipe, targets and resolver policy."""
+    logical, task = item
+    identity = hashlib.sha256(json.dumps(
+        [pool.operation_id, logical, task, [target.as_dict() for target in targets], _resolver_runtime_identity()],
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    relative = Path('metadata/static-recipes') / (identity + '.json')
+    for origin in pool.checkpoint_sources:
+        checkpoint = origin / relative
+        if checkpoint.is_symlink() or not checkpoint.resolve().is_relative_to(origin.resolve()):
+            raise RuntimeError('unsafe static recipe checkpoint')
+        if not checkpoint.is_file():
+            continue
+        raw = checkpoint.read_bytes()
+        row = json.loads(raw)
+        if row['identity'] != identity or row['task'] != logical:
+            raise RuntimeError('static recipe checkpoint identity changed')
+        native = row['native']
+        if native is not None:
+            mirror = Path(native[1])
+            if mirror.is_absolute() or '..' in mirror.parts or mirror.parts[:1] != ('git',):
+                raise RuntimeError('unsafe static recipe mirror checkpoint')
+            native = (_coerce_target(native[0]), pool.stage / mirror, native[2], native[3], native[4])
+        write_new(pool.stage / relative, raw)
+        return (logical, row['plan'], row['groups'], row['apt'], row['upgrades'],
+                row['vcs'], row['issues'], native)
+    result = analyze(item)
+    _, plan, groups, apt, upgrades, vcs, issues, native = result
+    if not issues:
+        if native is not None:
+            target, mirror, commit, commands, extras = native
+            native = (target.as_dict(), mirror.relative_to(pool.stage).as_posix(), commit, commands, sorted(extras))
+        write_new(pool.stage / relative, json.dumps(
+            {'identity': identity, 'task': logical, 'plan': plan, 'groups': groups,
+             'apt': sorted(apt), 'upgrades': sorted(upgrades), 'vcs': sorted(vcs),
+             'issues': issues, 'native': native}, sort_keys=True))
+    return result
+
+
 def _merge_static_task_result(result, task_plan, groups, apt_requested, apt_upgrade_tasks,
                               vcs, issues):
     """Preserve the old sorted-task aggregation order, without shared worker writes."""
@@ -1851,11 +1890,14 @@ def _source_requires_version_refs(mirror, commit):
     return False
 
 
-def ensure_version_refs(folder, repo, commits):
+def ensure_version_refs(folder, repo, commits, *, retained=None):
     """Freeze tag refs only for sources whose build metadata consumes Git refs."""
-    if not any(_source_requires_version_refs(folder,commit) for commit in commits):
+    if retained is None:
+        if not any(_source_requires_version_refs(folder,commit) for commit in commits):
+            return {}
+        _git_fetch(folder,repo,['+refs/tags/*:refs/tags/*'],explicit_tags=True)
+    elif not retained:
         return {}
-    _git_fetch(folder,repo,['+refs/tags/*:refs/tags/*'],explicit_tags=True)
     raw=invoke(['git','--git-dir',folder,'show-ref','--tags','-d'],capture=True)
     refs={}
     for line in raw.splitlines():
@@ -1863,9 +1905,12 @@ def ensure_version_refs(folder, repo, commits):
         if match:refs[match.group(2)]=match.group(1)
     if not refs:
         raise RuntimeError('source version metadata requires Git tags but none were frozen: '+repo)
+    if retained is not None and refs != retained:
+        raise RuntimeError('retained Git version refs differ from the explored source: ' + repo)
     return dict(sorted(refs.items()))
 
-def _acquire_git_mirrors(stage, repositories, *, label='git', freeze_version_refs=False):
+
+def _acquire_git_mirrors(stage, repositories, *, label='git', freeze_version_refs=False, retained_refs=None):
     """Fetch independent repositories concurrently within the acquisition I/O budget."""
     ordered=[(repo,tuple(sorted(commits))) for repo,commits in sorted(repositories.items()) if commits]
     if not ordered:return {},{}
@@ -1886,7 +1931,10 @@ def _acquire_git_mirrors(stage, repositories, *, label='git', freeze_version_ref
         print(f'[pool] {label} mirrors: {len(ordered)} repositories with {workers} workers',flush=True)
     def acquire(repo,commits):
         mirror=mirror_commits(stage,repo,set(commits),label=label)
-        refs=ensure_version_refs(mirror,repo,commits) if freeze_version_refs else {}
+        if retained_refs is not None:
+            refs = ensure_version_refs(mirror, repo, commits, retained=retained_refs[repo])
+        else:
+            refs = ensure_version_refs(mirror, repo, commits) if freeze_version_refs else {}
         return repo,mirror,refs
     futures=[];results={};refs={}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers,
@@ -1905,7 +1953,6 @@ def _acquire_git_mirrors(stage, repositories, *, label='git', freeze_version_ref
 
 
 def ensure_commit(stage,repo,commit,*,label='git-extra'):
-    folder=stage/label/(repo.replace('/','_')+'.git')
     # The same full-tree requirement applies to dynamically discovered VCS
     # dependencies; the old commit-header-only check could accept a broken CAS.
     return mirror_commits(stage,repo,{commit},label=label)
@@ -4052,34 +4099,37 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
     return {value[0] for value in good.values()}
 
 
-def salvage_pip_plans(old, new, good_shas):
+def salvage_pip_plans(old, new, good_shas, *, native_inputs=None):
+    """Import proven graphs and translate historical APT-dependent lookup keys."""
     old, new = Path(old), Path(new)
-    # Reuse a logical pip plan only when it already belongs to this exact
-    # resolver-policy schema and every referenced immutable object survived
-    # SHA-256 validation. Resolver changes invalidate decisions, never CAS bytes.
-    old_metadata=old/'metadata'
-    if old_metadata.is_dir():
-        for plan_path in sorted(old_metadata.glob('pip-plan-*.json')):
-            if plan_path.is_symlink() or not plan_path.is_file() or plan_path.stat().st_size>4*1024*1024:
-                continue
-            try:
-                raw=plan_path.read_bytes(); plan=json.loads(raw)
-                if (plan.get('optional_failed') or plan.get('artifact_model')!=PIP_ARTIFACT_MODEL
-                        or plan.get('plan_schema')!=PIP_PLAN_SCHEMA):
-                    continue
-                if plan.get('resolver_policy', {}).get('runtime') != _resolver_runtime_identity():
-                    continue
-                _coerce_target(plan.get('target'))
-                key = plan_path.name[len('pip-plan-'):-len('.json')]
-                dependencies = _read_pip_plan_tree(old, key)
-                artifact_shas={sha for completed in dependencies.values()
-                               for sha in _pip_plan_artifact_shas(completed)}
-                if not artifact_shas<=good_shas:
-                    continue
-                write_new(new/'metadata'/plan_path.name,raw)
-            except (OSError,ValueError,TypeError,KeyError,json.JSONDecodeError,RuntimeError):
-                continue
-
+    for plan_path in sorted((old / 'metadata').glob('pip-plan-*.json')):
+        if plan_path.is_symlink() or not plan_path.is_file() or plan_path.stat().st_size > 4 * 1024 * 1024:
+            raise RuntimeError('unsafe retained Pip plan')
+        key = plan_path.name[len('pip-plan-'):-len('.json')]
+        try:
+            dependencies = _read_pip_plan_tree(old, key, native_inputs=native_inputs, migrate=True)
+        except (ValueError, KeyError, TypeError):
+            # Incompatible old plan schemas or target evidence cannot authorize reuse.
+            continue
+        if not {row['sha256'] for plan in dependencies.values()
+                for row in plan['packages']} <= good_shas:
+            continue
+        translated = {}
+        for identity, plan in dependencies.items():
+            current = _plan_group_key(plan)
+            children = {translated[child][0]: translated[child][1] for child in plan.get('build_plans', {})}
+            migrated = {**plan, 'build_plans': children,
+                        'resolver_policy': {**plan['resolver_policy'],
+                                            'runtime': _pip_runtime(plan['packages'], native_inputs, plan['target'])}}
+            path = _pip_plan_path(new, current)
+            if path.exists():
+                existing = _read_pip_plan_tree(new, current, native_inputs=native_inputs)[current]
+                if (set(_pip_plan_artifact_shas(existing, native_inputs=native_inputs))
+                        != {row['sha256'] for row in plan['packages']}):
+                    break
+            else:
+                write_new(path, json.dumps(migrated, sort_keys=True, separators=(',', ':')))
+            translated[identity] = current, digest(path)
 
 
 # GPT_TRACE_SWEGYM_CONDA_LOCK_V1
@@ -4358,20 +4408,17 @@ def _locked_conda_volume(pool, entries):
     return volume
 
 
-def acquire_locked_conda(pool,lock):
-    """Download and DURABLY publish each verified Conda artifact immediately."""
-    artifacts=lock['artifacts'];references=defaultdict(set)
-    for env,row in lock['environments'].items():
-        for transaction in row['transactions']:
-            for sha in transaction['packages']:references[sha].add(transaction['key'])
+def _acquire_conda_archives(pool, artifacts, references, *, category, volume=None):
+    """Durably admit immutable historical archive bytes before using them."""
     missing=[sha for sha in sorted(references)
              if not (pool.objects/sha[:2]/sha).is_file()]
-    print('[pool] Conda lock: '+str(len(lock['environments']))+' environments, '
-          +str(sum(len(row['transactions']) for row in lock['environments'].values()))
-          +' transactions, '+str(len(references))+' unique archives',flush=True)
+    print('[pool] Conda archives: ' + str(len(references)) + ' unique archives for ' + category, flush=True)
     if _POOL_PROGRESS is not None:
-        entries = {sha: (artifacts[sha]['url'],pool.stage/'downloads'/('conda-'+sha)) for sha in references}
-        volume = _sha_archive_plan(pool, entries, 'Conda archives',measured=getattr(pool,'conda_volume',None))
+        if volume is None:
+            entries = {sha: (artifacts[sha]['url'],pool.stage/'downloads'/('conda-'+sha)) for sha in references}
+            volume = _sha_archive_plan(pool, entries, 'Conda archives',measured=getattr(pool,'conda_volume',None))
+        if set(volume) != set(references) or {sha for sha, row in volume.items() if not row['cached']} != set(missing):
+            raise RuntimeError('Conda archive acquisition differs from measured population')
         _begin_download_phase(pool,'Conda archives',volume)
     progress=_CondaTransferProgress(len(references),len(references)-len(missing),
                                     _conda_progress_interval())
@@ -4384,7 +4431,7 @@ def acquire_locked_conda(pool,lock):
             if actual!=sha:raise RuntimeError('Conda lock download identity changed')
             # Registration MUST precede raw.unlink() and completion accounting.
             # No other download needs to succeed for these bytes to be reusable.
-            pool.put(raw,'conda',sorted(references[sha])[0],verified_sha=sha,durable=True)
+            pool.put(raw,category,sorted(references[sha])[0],verified_sha=sha,durable=True)
             raw.unlink()
         except BaseException:
             progress.finish(False)
@@ -4417,7 +4464,16 @@ def acquire_locked_conda(pool,lock):
     for sha in sorted(references):
         item=artifacts[sha]
         for identity in sorted(references[sha]):
-            pool.download(item['url'],'conda',identity,sha=sha)
+            pool.download(item['url'],category,identity,sha=sha)
+
+
+def acquire_locked_conda(pool,lock):
+    """Download and DURABLY publish each verified Conda artifact immediately."""
+    artifacts=lock['artifacts'];references=defaultdict(set)
+    for env,row in lock['environments'].items():
+        for transaction in row['transactions']:
+            for sha in transaction['packages']:references[sha].add(transaction['key'])
+    _acquire_conda_archives(pool, artifacts, references, category='conda')
     plans={};base_python={}
     for env,row in sorted(lock['environments'].items()):
         keys=[]
@@ -4974,6 +5030,22 @@ def _native_requirement_paths(requirements):
     return runpy.run_path(str(adapter/'os_packages.py'))['native_requirement_paths'](requirements)
 
 
+def _native_request_batch(requirements, optional):
+    adapter = Path(__file__).resolve().parents[1]/'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    import runpy
+    return runpy.run_path(str(adapter/'os_packages.py'))['native_request_batch'](requirements, optional)
+
+
+def _partition_native_providers(native_matches, historical_matches, roots, optional):
+    # Only an explicitly exploratory lookup may have a negative signed result.
+    unavailable = {key for key in optional if key in native_matches
+                   and not native_matches[key] and not historical_matches.get(key)}
+    discovered = _select_signed_native_providers(
+        {key: rows for key, rows in native_matches.items() if key not in unavailable},
+        historical_matches, roots)
+    return discovered, unavailable
+
+
 def _private_native_providers(discovered, native_matches, declared):
     """Historical SONAME-only demands are file imports, not system roots."""
     system = {row['package'] for key, row in discovered.items()
@@ -5063,7 +5135,7 @@ def _acquire_private_native(pool, apt, opts, providers, deb_arch):
     return records
 
 
-def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None):
+def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None, native_optional=()):
     """One authenticated APT source policy and an iterative native header closure.
 
     Uses an isolated APT state/list/archive directory and only download-only
@@ -5123,9 +5195,13 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
     if target_requests:
         if native_headers is not None or native_probe is not None:
             raise RuntimeError('target observations and host header simulation cannot be combined')
-        native_requests = _native_requirement_paths(native_requests)
+        batch = _native_request_batch(native_requests, native_optional)
+        native_requests = batch['requirements']
+        native_optional = set(batch['optional'])
         native_headers = {'schema': 2, 'scope': 'target-native-observations',
                           'missing': sorted(native_requests), 'candidate_paths': native_requests}
+    elif native_optional:
+        raise RuntimeError('exploratory lookups require observed target requirements')
     elif (native_headers is None) != (native_probe is None):
         raise RuntimeError('native header discovery requires its live probe context')
     pending = set(native_headers['missing']) if native_headers is not None else set()
@@ -5168,11 +5244,14 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
                     indexes.update(evidence)
                     for name, rows in matches.items():
                         historical_matches.setdefault(name, set()).update(rows)
-            discovered = _select_signed_native_providers(native_matches, historical_matches, requested)
+            discovered, unavailable = _partition_native_providers(
+                native_matches, historical_matches, requested, native_optional)
             if target_requests:
+                if unavailable:
+                    native_headers['unavailable'] = {key: sorted(candidates[key]) for key in sorted(unavailable)}
                 for identity, row in discovered.items():
                     row['observed_paths'] = sorted(candidates[identity])
-            if set(discovered) != pending or set(discovered) & set(providers):
+            if set(discovered) | unavailable != pending or set(discovered) & set(providers):
                 raise RuntimeError('native header provider closure did not advance')
             providers.update(discovered)
             native_headers.setdefault('contents_indexes', {}).update(indexes)
@@ -5935,7 +6014,6 @@ def acquire_source_distribution(pool, requirement, plan_key, target, *, constrai
     source=pool.objects/sha[:2]/sha
     candidates=_source_archive_files(source,filename)
     requirements=set();provides_extra=set();dynamic_issues=[]
-    info=metadata.get('info') or {}
     authoritative=False
     if 'PKG-INFO' in candidates:
         _name,_version,embedded_requirements,embedded_extras=_core_metadata_fields(
@@ -6001,7 +6079,6 @@ def acquire_pinned_sdist(pool, requirement, plan_key, python_version, *, constra
 
 
 PIP_PLAN_SCHEMA = 22
-_NATIVE_APT_INPUTS = None
 _NATIVE_STAGE = None
 PIP_RESOLVER_POLICY = 'mandatory-native-rust-solver-v2-global-shared-artifacts'
 
@@ -6277,12 +6354,42 @@ def _canonical_pip_preferences(values):
 
 def pip_group_key(target, reqs, constraints=(), no_deps=False, *, preferred_versions=None):
     """Identity of a logical solve, including exact target and resolver policy."""
-    target=_coerce_target(target)
-    payload={'schema':PIP_PLAN_SCHEMA,'resolver':PIP_RESOLVER_POLICY,'runtime':_resolver_runtime_identity(),
+    return _pip_group_key(target, reqs, constraints, no_deps, preferred_versions,
+                          _resolver_runtime_identity())
+
+
+def _pip_group_key(target, reqs, constraints, no_deps, preferred_versions, runtime):
+    target = _coerce_target(target)
+    payload={'schema':PIP_PLAN_SCHEMA,'resolver':PIP_RESOLVER_POLICY,'runtime':runtime,
              'target':target.as_dict(),'requirements':sorted(set(reqs)),
              'constraints':sorted(set(constraints)),'no_deps':bool(no_deps),
              'preferred_versions':_canonical_pip_preferences(preferred_versions)}
     return hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:20]
+
+
+def _plan_group_key(plan, runtime=None):
+    return _pip_group_key(plan['target'], plan['requested'], plan['constraints'], plan['no_deps'],
+                          plan.get('preferred_versions'), _resolver_runtime_identity() if runtime is None else runtime)
+
+
+def _target_native_inputs(native_inputs, target):
+    if isinstance(native_inputs, dict):
+        return native_inputs['targets'][_target_fingerprint(target)]
+    return native_inputs
+
+
+def _pip_runtime(packages, native_inputs, target=None, *, resolver_runtime=None):
+    runtime = _resolver_runtime_identity() if resolver_runtime is None else resolver_runtime
+    if native_inputs is not None and any(row['kind'] == 'sdist' for row in packages):
+        return {**runtime, 'target_metadata_os_sha256': _target_native_inputs(native_inputs, target)}
+    return runtime
+
+
+def _pip_graph_inputs(packages, native_inputs):
+    # PEP 643 dependency fields and hashed wheel metadata are independent of
+    # installed APT packages. Build hooks still require separate target proof.
+    return native_inputs if any(row['kind'] == 'sdist' and row.get('_verified_static_sdist') is not True
+                               for row in packages) else None
 
 
 @functools.lru_cache(maxsize=1)
@@ -6302,7 +6409,7 @@ def _resolver_runtime_identity():
                     'infra/workstation/image/apt_downloads.py')
     return {'packaging': packaging.__version__,
             'python': '.'.join(map(str, sys.version_info[:3])),
-            'target_metadata_os_sha256': _NATIVE_APT_INPUTS,
+            'target_metadata_os_sha256': None,
             'native_solver_source_sha256': {
                 relative: digest(root / relative) for relative in source_files}}
 
@@ -6370,6 +6477,7 @@ def _native_pool_runtime(pool):
             'PIP_NO_INPUT': '1', 'PIP_INDEX_URL': 'https://pypi.org/simple',
             'PIP_CACHE_DIR': str(pip_cache),
             'CONDARC': '/dev/null', 'CONDA_PKGS_DIRS': str(client.local / 'conda-pkgs'),
+            'CONDA_OFFLINE': 'true', 'CONDA_NO_PLUGINS': 'true', 'CONDA_SOLVER': 'classic',
             'CONDA_ENVS_DIRS': str(client.local / 'envs'),
             'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0',
             'NPM_CONFIG_USERCONFIG': str(npm_configs['user']),
@@ -6409,7 +6517,7 @@ def _native_seed_wheelhouse(pool, runtime):
                 continue
             # This validates the checkpoint tree, solver identity, and every
             # pinned source/artifact record before any wheel is offered to pip.
-            records = _read_pip_plan_tree(pool.stage, key)
+            records = _read_pip_plan_tree(pool.stage, key, native_inputs=getattr(pool, 'native_inputs', None))
             for record in records.values():
                 for artifact in record['packages']:
                     if artifact['kind'] != 'wheel':
@@ -6869,6 +6977,52 @@ import sys
 from pip._internal import build_env
 from pip._internal.cli.main import main
 from pip._internal.utils.subprocess import call_subprocess
+from pip._vendor.pyproject_hooks import BuildBackendHookCaller
+
+# A backend may catch a failed subprocess and discard its stderr. Keep those
+# diagnostics inside the original hook process and expose them only if that
+# hook fails. Do not retry the hook or change its result.
+hook_probe = r'''import os
+import runpy
+import subprocess
+import sys
+
+original_popen = subprocess.Popen
+captured = bytearray()
+
+class ObservedPopen(original_popen):
+    def communicate(self, *args, **kwargs):
+        stdout, stderr = super().communicate(*args, **kwargs)
+        if self.returncode and stderr:
+            data = stderr.encode("utf-8", errors="replace") if isinstance(stderr, str) else stderr
+            captured.extend(data[-65536:] + b"\n")
+            del captured[:-65536]
+        return stdout, stderr
+
+subprocess.Popen = ObservedPopen
+sys.argv = sys.argv[1:]
+sys.path[0] = os.path.dirname(os.path.abspath(sys.argv[0]))
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except BaseException as exc:
+    if captured and (not isinstance(exc, SystemExit) or exc.code not in (None, 0)):
+        sys.__stderr__.buffer.write(captured)
+        sys.__stderr__.buffer.flush()
+    raise
+'''
+call_hook = BuildBackendHookCaller._call_hook
+
+def observed_hook(self, hook_name, kwargs):
+    runner = self._subprocess_runner
+    def observe(command, *, cwd=None, extra_environ=None):
+        if len(command) != 4:
+            raise RuntimeError('locked PEP 517 hook command differs')
+        return runner([command[0], '-c', hook_probe, *command[1:]],
+                      cwd=cwd, extra_environ=extra_environ)
+    with self.subprocess_runner(observe):
+        return call_hook(self, hook_name, kwargs)
+
+BuildBackendHookCaller._call_hook = observed_hook
 
 channel = socket.socket(fileno=int(sys.argv[1]))
 channel.set_inheritable(False)
@@ -6949,9 +7103,6 @@ def _native_build_wheels(pool, target, runtime, requirements):
         selections = getattr(pool, '_native_build_selections', None)
         if selections is None:
             selections = pool._native_build_selections = _SingleFlightCache()
-        built_wheels = getattr(pool, '_native_built_wheels', None)
-        if built_wheels is None:
-            built_wheels = pool._native_built_wheels = _SingleFlightCache()
     records = _memo_get_or_compute(selections, key, lambda: _resolve_registry_plan(
         pool, target, roots, (), key, resolver_cache=inline)) if roots else []
     paths = []
@@ -6965,41 +7116,159 @@ def _native_build_wheels(pool, target, runtime, requirements):
         if record['kind'] == 'wheel':
             path = pool.link_verified_object(sha, folder / filename)
         elif record['kind'] == 'sdist':
-            def build_wheel():
-                archive = pool.link_verified_object(sha, folder / filename)
-                output = folder / 'wheel'
-                output.mkdir()
-                python = _native_locked_python(pool, target)
-                context = {'kind': 'pypi-build-sdist', 'name': record['name'],
-                           'version': record['version'], 'sha256': sha,
-                           'target_python': target.python_full_version}
-                local = _native_metadata_runtime(pool, target, runtime, context)
-                observed = _native_metadata_command(
-                    [python, '-m', 'pip', 'wheel', '--use-pep517', '--no-deps',
-                     '--wheel-dir', output, archive], local, folder)
-                if observed != record['build_requirements']:
-                    raise RuntimeError('build wheel environment differs from verified source metadata')
-                wheels = list(output.glob('*.whl'))
-                if len(wheels) != 1 or wheels[0].is_symlink() or not wheels[0].is_file():
-                    raise RuntimeError('source build did not produce exactly one wheel')
-                wheel = wheels[0]
-                if _wheel_rank(wheel.name, target) is None:
-                    raise RuntimeError('built wheel is incompatible with locked target')
-                requires, extras = _wheel_core_metadata(wheel, expected_name=record['name'],
-                    expected_version=record['version'], target=target)
-                if (sorted({normalize_legacy_source_requirement(row) for row in requires})
-                        != sorted(set(record['requirements']))
-                        or sorted(set(extras)) != sorted(set(record['provides_extra']))):
-                    raise RuntimeError('built wheel dependencies differ from verified source metadata')
-                return wheel, digest(wheel)
-            path, expected = _memo_get_or_compute(built_wheels,
-                (_target_fingerprint(target), sha), build_wheel)
-            if digest(path) != expected:
-                raise RuntimeError('private build wheel changed after construction')
+            path, _ = _native_source_wheel(pool, target, runtime, record)
         else:
             raise RuntimeError('unknown verified build artifact type')
         paths.append(str(path))
     return paths
+
+
+def _native_source_build_context(target, record):
+    return {'kind': 'pypi-build-sdist', 'name': record['name'],
+            'version': record['version'], 'sha256': record['sha256'],
+            'target_python': target.python_full_version,
+            'target_fingerprint': _target_fingerprint(target)}
+
+
+def _native_source_wheel(pool, target, runtime, record):
+    sha, filename = record['sha256'], record['filename']
+    if Path(filename).name != filename or not SHA.fullmatch(sha):
+        raise RuntimeError('invalid verified build artifact identity')
+    with _bounded_lock(pool._state_lock):
+        built_wheels = getattr(pool, '_native_built_wheels', None)
+        if built_wheels is None:
+            built_wheels = pool._native_built_wheels = _SingleFlightCache()
+    fingerprint = _target_fingerprint(target)
+    def build_wheel():
+        folder = runtime['root'] / 'build-wheels' / fingerprint / sha
+        folder.mkdir(parents=True, exist_ok=True)
+        archive = pool.link_verified_object(sha, folder / filename)
+        output = folder / 'wheel'
+        output.mkdir()
+        python = _native_locked_python(pool, target)
+        context = _native_source_build_context(target, record)
+        local = _native_metadata_runtime(pool, target, runtime, context)
+        observed = _native_metadata_command(
+            [python, '-m', 'pip', 'wheel', '--use-pep517', '--no-deps',
+             '--wheel-dir', output, archive], local, folder)
+        if observed != record['build_requirements']:
+            raise RuntimeError('build wheel environment differs from verified source metadata')
+        wheels = list(output.glob('*.whl'))
+        if len(wheels) != 1 or wheels[0].is_symlink() or not wheels[0].is_file():
+            raise RuntimeError('source build did not produce exactly one wheel')
+        wheel = wheels[0]
+        if _wheel_rank(wheel.name, target) is None:
+            raise RuntimeError('built wheel is incompatible with locked target')
+        requires, extras = _wheel_core_metadata(wheel, expected_name=record['name'],
+            expected_version=record['version'], target=target)
+        if (sorted({normalize_legacy_source_requirement(row) for row in requires})
+                != sorted(set(record['requirements']))
+                or sorted(set(extras)) != sorted(set(record['provides_extra']))):
+            raise RuntimeError('built wheel dependencies differ from verified source metadata')
+        return wheel, digest(wheel)
+    path, expected = _memo_get_or_compute(built_wheels, (fingerprint, sha), build_wheel)
+    if digest(path) != expected:
+        raise RuntimeError('private build wheel changed after construction')
+    return path, expected
+
+
+def _source_header_name(line):
+    match = re.fullmatch(r'\s*[^\n]+:\d+(?::\d+)?: fatal error: ([A-Za-z0-9_.+/-]+): No such file or directory', line)
+    return match[1] if match else None
+
+
+def _source_native_rejection(requirements, diagnostics):
+    requirements = _native_requirement_paths(requirements)
+    if not isinstance(diagnostics, (list, tuple)) or not all(isinstance(line, str) for line in diagnostics):
+        raise RuntimeError('invalid source header failure evidence')
+    names = {_source_header_name(line) for line in diagnostics}
+    if (not requirements or None in names
+            or {key.split('@', 1)[0] for key in requirements} != {'header:' + name for name in names}):
+        return None
+    return {'requirements': requirements, 'diagnostics': sorted(set(diagnostics))}
+
+
+def _prove_pip_source_compilation(pool, target, record):
+    operation = getattr(pool, 'operation_id', None)
+    identity = {'operation_id': operation, 'target': target.as_dict(), 'source': record,
+                'runtime': _pip_runtime((record,), getattr(pool, 'native_inputs', None), target)}
+    key = hashlib.sha256(_planned_json(identity)).hexdigest()
+    checkpoint = Path('metadata/source-compilations') / (key + '.json')
+    previous = _native_checkpoint(pool, checkpoint)
+    if previous is not None:
+        valid = (previous['inputs'] == identity and (
+            (set(previous) == {'inputs', 'wheel_sha256'} and SHA.fullmatch(previous['wheel_sha256']))
+            or (set(previous) == {'inputs', 'compiler_rejection'}
+                and isinstance(previous['compiler_rejection'], str)
+                and _source_compilation_error(previous['compiler_rejection']))))
+        if not valid:
+            raise RuntimeError('verified source compilation identity differs')
+        if not (pool.stage / checkpoint).is_file():
+            write_new(pool.stage / checkpoint, _planned_json(previous))
+        return previous.get('compiler_rejection')
+    # An observed compiler failure is not a rejection until the signed lookup
+    # has completed. Preserve it even across native exploration rounds.
+    unavailable = getattr(pool, 'native_unavailable', {})
+    native_path = checkpoint.with_name(checkpoint.stem + '-native.json')
+    previous = _native_checkpoint(pool, native_path)
+    if previous is not None:
+        failed = previous['native_failure']
+        if (previous['inputs'] != identity or set(previous) != {'inputs', 'native_failure'}
+                or _source_native_rejection(failed['requirements'], failed['diagnostics']) != failed):
+            raise RuntimeError('invalid source native failure evidence')
+        if all(unavailable.get(key) == paths for key, paths in failed['requirements'].items()):
+            if not (pool.stage / native_path).is_file():
+                write_new(pool.stage / native_path, _planned_json(previous))
+            return '\n'.join(failed['diagnostics'])
+        if (pool.stage / native_path).is_file():
+            raise _native_guest_module().NativeGuestRequired(failed['requirements'],
+                optional=failed['requirements'], context=_native_source_build_context(target, record),
+                header_failures=failed['diagnostics'])
+    try:
+        _, sha = _native_source_wheel(pool, target, _native_pool_runtime(pool), record)
+    except _native_guest_module().NativeGuestRequired as exc:
+        # Only the actual failed wheel build of this alternative is eligible.
+        # Nested build dependencies and metadata hooks retain their mandatory status.
+        failed = (_source_native_rejection(exc.requirements, exc.header_failures)
+                  if exc.context == _native_source_build_context(target, record) else None)
+        if failed is None:
+            raise
+        if operation is not None:
+            write_new(pool.stage / native_path, _planned_json({'inputs': identity, 'native_failure': failed}))
+        if all(unavailable.get(key) == paths for key, paths in failed['requirements'].items()):
+            return '\n'.join(failed['diagnostics'])
+        exc.optional = frozenset(exc.requirements)
+        raise
+    except _native_guest_module().NativeSourceCompilationRejected as exc:
+        if not _source_compilation_error(exc.diagnostic):
+            raise RuntimeError('invalid source compilation rejection evidence') from exc
+        if operation is not None:
+            write_new(pool.stage / checkpoint, _planned_json({'inputs': identity, 'compiler_rejection': exc.diagnostic}))
+        return exc.diagnostic
+    if operation is not None:
+        write_new(pool.stage / checkpoint, _planned_json({'inputs': identity, 'wheel_sha256': sha}))
+    return None
+
+
+def _source_compilation_error(line):
+    # Admit only source-located language diagnostics. Missing files, tool
+    # failures, compiler crashes and other unclassified errors are not
+    # negative compilation witnesses.
+    match = re.fullmatch(r"\s*[^\n]+:\d+:\d+: error: ([^\n]+)", line.strip())
+    if match is None:
+        return False
+    message = match[1]
+    return any(re.fullmatch(pattern, message) for pattern in (
+        r".+ has no member named .+",
+        r"no member named .+ in .+",
+        r"cannot use keyword .+ as .+",
+        r"expected .+ before ['‘].+['’](?: token)?",
+        r"expected (?:identifier|expression|unqualified-id)",
+        r"conflicting types for .+",
+        r"incompatible types when .+",
+        r"too (?:few|many) arguments to function .+",
+        r"['‘].+['’] undeclared \(first use in this function\)",
+    ))
 
 
 def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=False):
@@ -7026,6 +7295,14 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
     resolver = runtime.get('_native_build_resolver')
     observations = set()
     diagnostics = runtime.get('_native_diagnostics')
+    source_context = runtime.get('_native_source_context')
+    source_build = (metadata_build and command[1:4] == ['-m', 'pip', 'wheel']
+                    and isinstance(source_context, dict) and source_context.get('kind') == 'pypi-build-sdist')
+    compiler_rejection = None
+    wheel_observations = set()
+    header_failures = set()
+    building_wheel = False
+    wheel_failed = False
     try:
         environment = {**environment, 'PIP_DEFAULT_TIMEOUT': str(limit)}
         launch = command
@@ -7049,12 +7326,30 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
         pipe_open = True
 
         def consume(line):
-            nonlocal last_output
+            nonlocal last_output, compiler_rejection, building_wheel, wheel_failed
             if line.strip():
                 last_output = time.monotonic()
             if not meter.observe(identity, line):
+                text = line.decode(errors='replace').strip()
                 if diagnostics is not None:
-                    observations.update(diagnostics(line.decode(errors='replace')))
+                    observed = diagnostics(line.decode(errors='replace'))
+                    observations.update(observed)
+                    if building_wheel:
+                        wheel_observations.update(observed)
+                if source_build:
+                    if re.fullmatch(r'Building wheel for .+: started', text):
+                        building_wheel = True
+                        compiler_rejection = None
+                        wheel_observations.clear()
+                        header_failures.clear()
+                    elif building_wheel and _source_header_name(text) is not None:
+                        header_failures.add(text)
+                    elif building_wheel and _source_compilation_error(text) and compiler_rejection is None:
+                        compiler_rejection = text
+                    elif building_wheel and (finished := re.fullmatch(
+                            r"Building wheel for .+ finished with status '(done|error)'", text)):
+                        building_wheel = False
+                        wheel_failed = finished[1] == 'error'
                 tail.extend(line)
                 if len(tail) > 65536:
                     del tail[:-65536]
@@ -7221,10 +7516,18 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                for row in _native_process_tree_snapshot(process.pid)):
             raise RuntimeError('Pip exited while its process group still has live descendants')
         if process.returncode:
-            error = RuntimeError('native Pip invocation failed (exit '
-                                 + str(process.returncode) + '): '
-                                 + tail[-5000:].decode(errors='replace'))
+            if process.returncode == 1 and wheel_failed:
+                observations = wheel_observations
+            detail = ('native Pip invocation failed (exit ' + str(process.returncode) + '): '
+                      + (json.dumps(source_context, sort_keys=True) + '\n' if source_build else '')
+                      + (compiler_rejection + '\n' if compiler_rejection else '')
+                      + tail[-5000:].decode(errors='replace'))
+            if process.returncode == 1 and wheel_failed and compiler_rejection and not observations:
+                raise _native_guest_module().NativeSourceCompilationRejected(compiler_rejection, detail)
+            error = RuntimeError(detail)
             error.native_observations = observations
+            if process.returncode == 1 and wheel_failed:
+                error.header_failures = sorted(header_failures)
             raise error
         return bytes(tail)
     except BaseException:
@@ -7629,6 +7932,194 @@ def _native_bootstrap(pool, runtime):
     return executable
 
 
+def _locked_metadata_transaction(pool, target):
+    sha = target.python_artifact_sha256
+    fields = target.source.split(':', 2)
+    if len(fields) != 3 or fields[0] != 'locked-conda':
+        raise RuntimeError('native metadata requires an exact locked Conda transaction')
+    env_hash, key = fields[1:]
+    matches = [row for row in pool.conda_lock['environments'][env_hash]['transactions'] if row['key'] == key]
+    if len(matches) != 1 or sha not in matches[0]['packages']:
+        raise RuntimeError('metadata target differs from locked Conda transaction')
+    packages = matches[0]['packages']
+    if pool.conda_lock['artifacts'][sha]['version'] != target.python_full_version:
+        raise RuntimeError('locked native Python differs from target identity')
+    return key, packages, _conda_transaction_identity(packages)
+
+
+def _scoped_metadata_apt_identity(closure, scope):
+    providers = closure.get('native_discovery', {}).get('providers', {})
+    active = {key: row for key, row in providers.items()
+              if (row.get('placement') != 'isolated' or scope is None or '#' not in key
+                  or key.rsplit('#', 1)[1] == scope)}
+    resolved = []
+    for row in closure['resolved']:
+        if 'private_libraries' in row:
+            libraries = {key: record for key, record in row['private_libraries'].items() if key in active}
+            if not libraries:
+                continue
+            row = {**row, 'private_libraries': libraries}
+        resolved.append(row)
+    data = {'golden': closure['golden_dpkg_status_sha256'], 'providers': active,
+            'resolved': sorted(resolved, key=lambda row: (
+                row['package'], row['architecture'], row['version'], row['sha256']))}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _metadata_apt_inputs(pool, closure, targets):
+    import runpy
+    os_packages = Path(__file__).resolve().parents[1] / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/os_packages.py'
+    native_scope = runpy.run_path(str(os_packages))['native_scope']
+    old_shape = {'golden': closure['golden_dpkg_status_sha256'],
+                 'resolved': sorted(closure['resolved'], key=lambda row: (
+                     row['package'], row['architecture'], row['version'], row['sha256']))}
+    legacy = hashlib.sha256(json.dumps(old_shape, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    result = {}
+    for target in targets:
+        target = _coerce_target(target)
+        scope = None
+        if target.python_artifact_sha256 is not None:
+            _, _, identity = _locked_metadata_transaction(pool, target)
+            interpreter = _metadata_prefix(pool.native_guest.local, identity) / 'bin' / 'python'
+            scope = native_scope('metadata', str(interpreter))
+        native = _scoped_metadata_apt_identity(closure, scope)
+        if target.python_artifact_sha256 is not None:
+            native = hashlib.sha256(json.dumps([native, identity], separators=(',', ':')).encode()).hexdigest()
+        result[_target_fingerprint(target)] = native
+    return {'legacy': legacy, 'targets': result}
+
+
+def _metadata_prefix(local, identity):
+    return Path(local) / 'envs' / identity
+
+
+def _conda_archive_path(root, record):
+    return _conda_abi_module().archive_path(root, record)
+
+
+@functools.lru_cache(maxsize=1)
+def _conda_abi_module():
+    spec = importlib.util.spec_from_file_location('pool_conda_abi', Path(__file__).with_name('conda_abi_lock.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _conda_transaction_identity(packages):
+    return hashlib.sha256(json.dumps(packages, separators=(',', ':')).encode()).hexdigest()
+
+
+def _create_metadata_prefix(runtime, conda, packages, artifacts, version):
+    identity = _conda_transaction_identity(packages)
+    prefix = _metadata_prefix(runtime['guest_local'], identity)
+    explicit = [_conda_archive_path(runtime['root'] / 'archives', artifacts[sha]).as_uri() for sha in packages]
+    explicit_file = runtime['root'] / ('python-' + identity + '.explicit')
+    data = '@EXPLICIT\n' + '\n'.join(explicit) + '\n'
+    if explicit_file.exists():
+        if explicit_file.is_symlink() or explicit_file.read_text() != data:
+            raise RuntimeError('metadata Conda explicit input changed')
+    else:
+        write_new(explicit_file, data)
+    _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes',
+                 '--prefix', prefix, '--file', explicit_file], runtime, interpreter=conda.parent / 'python')
+    python = prefix / 'bin' / 'python'
+    actual = _native_run([python, '-c', 'import platform; print(platform.python_version())'],
+                         runtime, interpreter=python).decode().strip()
+    if actual != version:
+        raise RuntimeError('materialized locked interpreter has the wrong patch version')
+    _native_run([python, '-m', 'pip', '--version'], runtime, interpreter=python)
+    return python
+
+
+def _conda_abi_context(pool, lock_sha, closure):
+    # Bind checkpoints to the exact historical input, verifier and target OS.
+    # Per-environment private library additions do not invalidate unrelated scopes.
+    source = Path(__file__).resolve().parents[1]
+    adapter = source / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    native_scope = __import__('runpy').run_path(str(adapter / 'os_packages.py'))['native_scope']
+    policy = tomllib.loads((source / 'config/preparation.toml').read_text())
+    common = {'source_lock_sha256': lock_sha, 'golden': _golden_dependency(),
+              'bootstrap': policy['bootstrap'], 'budget': policy['acquisition']['conda_abi_max_attempts'],
+              'sources': {name: digest(source / name) for name in (
+                  'scripts/conda_abi_lock.py', 'scripts/superbench_pool.py', 'scripts/native_guest_execution.py',
+                  'infra/workstation/image/template_conda_trace.py',
+                  str((adapter / 'guest_runtime.py').relative_to(source)),
+                  str((adapter / 'os_packages.py').relative_to(source)))}}
+    contexts = {tx['key']: hashlib.sha256(json.dumps(
+        [common, env, tx, _scoped_metadata_apt_identity(closure, native_scope('environment', env))],
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        for env, row in pool.conda_lock['environments'].items() for tx in row['transactions']}
+    return common, contexts
+
+
+def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
+    abi = _conda_abi_module()
+    original = pool.conda_lock
+    artifacts = abi.historical_artifacts(original)
+    for sha, record in artifacts.items():
+        if (record.get('sha256') != sha or not SHA.fullmatch(sha)
+                or _validate_conda_lock_url(record['url'], record['name'], record['version'], record['build']) != record['url']):
+            raise RuntimeError('invalid historical Conda archive identity')
+    # All historical bytes are available to the isolated solver. They are
+    # retained as exploration provenance, not installed into the common image.
+    references = {sha: ['historical'] for sha in artifacts}
+    entries = {sha: (record['url'], pool.stage / 'downloads' / ('conda-' + sha)) for sha, record in artifacts.items()}
+    pool.conda_volume = _locked_conda_volume(pool, entries)
+    _acquire_conda_archives(pool, artifacts, references, category='conda-exploration',
+                            volume=pool.conda_volume)
+    conda = _native_bootstrap(pool, runtime)
+    archive_root = runtime['root'] / 'archives'
+    archive_root.mkdir(exist_ok=True)
+    for sha, record in sorted(artifacts.items()):
+        path = _conda_archive_path(archive_root, record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pool.link_verified_object(sha, path)
+    context, identities = _conda_abi_context(pool, lock_sha, closure)
+    budget = context['budget']
+    if type(budget) is not int or budget < 1:
+        raise RuntimeError('invalid Conda ABI search budget')
+    checkpoint_root = pool.stage / 'metadata/conda-abi-checkpoints'
+    checkpoint_root.mkdir()
+    completed = {}
+    for key, identity in sorted(identities.items()):
+        relative = Path('metadata/conda-abi-checkpoints') / (identity + '.json')
+        for origin in pool.checkpoint_sources:
+            path = origin / relative
+            if path.is_symlink() or not path.resolve().is_relative_to(origin.resolve()):
+                raise RuntimeError('unsafe retained Conda ABI checkpoint')
+            if path.is_file():
+                value = json.loads(path.read_bytes())
+                if value['identity'] != identity:
+                    raise RuntimeError('Conda ABI checkpoint identity changed')
+                completed[key] = value['receipt']
+                write_new(pool.stage / relative, path.read_bytes())
+                break
+    recipes = {key: row['original_script'] for key, row in environments.items()}
+    request = {'lock': original, 'recipes': recipes,
+               'post_specs': {key: conda_post_install_specs(script) for key, script in recipes.items()},
+               'context': context, 'identities': identities, 'completed': completed,
+               'checkpoint_root': str(checkpoint_root)}
+    request_path = runtime['root'] / 'conda-abi-request.json'
+    write_new(request_path, json.dumps(request, sort_keys=True))
+    _pool_progress('Target Conda ABI exploration', 0, len(identities), 'transactions')
+    response = json.loads(pool.native_guest.run([request_path], runtime, conda_abi=True))
+    result = response['result']
+    effective = abi.effective_lock(original, result)
+    # Only the selected, validated transactions supply the exact Python targets
+    # for subsequent static and dynamic Pip analysis.
+    selected = {_conda_transaction_identity(tx['packages']) for env in effective['environments'].values() for tx in env['transactions']}
+    if not set(response['materialized']) <= selected:
+        raise RuntimeError('Conda ABI guest reported an unselected materialization')
+    runtime['prefixes'].update({identity: _metadata_prefix(runtime['guest_local'], identity) / 'bin/python'
+                                for identity in response['materialized']})
+    receipt = {'schema': 1, 'source_lock_sha256': lock_sha,
+               'apt_closure_sha256': digest(pool.stage / 'metadata/apt-closure.json'), 'result': result}
+    write_new(pool.stage / abi.ABI_RESULT, json.dumps(receipt, sort_keys=True, separators=(',', ':')))
+    write_new(pool.stage / abi.EFFECTIVE_LOCK, json.dumps(effective, sort_keys=True, separators=(',', ':')))
+    _pool_progress('Target Conda ABI exploration', len(identities), len(identities), 'transactions')
+    return effective
+
+
 def _native_locked_python(pool, target):
     """Materialize the exact transaction inside the offline target VM."""
     target = _coerce_target(target)
@@ -7654,17 +8145,7 @@ def _native_locked_python(pool, target):
         with _bounded_lock(_NATIVE_POOL_LOCK):
             runtime['system_python'] = python
         return python
-    fields = target.source.split(':', 2)
-    if len(fields) != 3 or fields[0] != 'locked-conda':
-        raise RuntimeError('native metadata requires an exact locked Conda transaction')
-    env_hash, key = fields[1:]
-    matches = [row for row in pool.conda_lock['environments'][env_hash]['transactions'] if row['key'] == key]
-    if len(matches) != 1 or sha not in matches[0]['packages']:
-        raise RuntimeError('metadata target differs from locked Conda transaction')
-    packages = matches[0]['packages']
-    if pool.conda_lock['artifacts'][sha]['version'] != target.python_full_version:
-        raise RuntimeError('locked native Python differs from target identity')
-    identity = hashlib.sha256(json.dumps(packages, separators=(',', ':')).encode()).hexdigest()
+    key, packages, identity = _locked_metadata_transaction(pool, target)
     with _bounded_lock(_NATIVE_POOL_LOCK):
         cached = runtime['prefixes'].get(identity)
         if cached is not None:
@@ -7680,30 +8161,16 @@ def _native_locked_python(pool, target):
     try:
         archive_root = runtime['root'] / 'archives'
         archive_root.mkdir(exist_ok=True)
-        explicit = []
         for package_sha in packages:
             item = pool.conda_lock['artifacts'][package_sha]
             pool.download(item['url'], 'conda', key, sha=package_sha)
-            filename = urllib.parse.urlsplit(item['url']).path.rsplit('/', 1)[-1]
-            if (not filename or Path(filename).name != filename or not filename.endswith(('.conda', '.tar.bz2'))):
-                raise RuntimeError('invalid locked Conda artifact filename')
-            archive = archive_root / package_sha / filename
+            archive = _conda_archive_path(archive_root, item)
             archive.parent.mkdir(parents=True, exist_ok=True)
-            archive = pool.link_verified_object(package_sha, archive)
-            explicit.append(archive.as_uri())
-        explicit_file = runtime['root'] / ('python-' + identity + '.explicit')
-        write_new(explicit_file, '@EXPLICIT\n' + '\n'.join(explicit) + '\n')
-        prefix = runtime['guest_local'] / 'envs' / identity
+            pool.link_verified_object(package_sha, archive)
         with runtime['conda_install_lock']:
             conda = _native_bootstrap(pool, runtime)
-            _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes',
-                         '--prefix', prefix, '--file', explicit_file], runtime, interpreter=conda.parent / 'python')
-        python = prefix / 'bin' / 'python'
-        version = _native_run([python, '-c', 'import platform; print(platform.python_version())'],
-                              runtime, interpreter=python).decode().strip()
-        if version != target.python_full_version:
-            raise RuntimeError('materialized locked interpreter has the wrong patch version')
-        _native_run([python, '-m', 'pip', '--version'], runtime, interpreter=python)
+            python = _create_metadata_prefix(runtime, conda, packages, pool.conda_lock['artifacts'],
+                                             target.python_full_version)
     except BaseException as error:
         pending.set_exception(error)
         raise
@@ -7768,7 +8235,7 @@ def _merge_deferred_build_groups(pool, groups):
             previous['steps'].extend(group['steps'])
 
 
-def _native_acquire_build_dependencies(pool,target,packages,*,defer=False):
+def _native_acquire_build_dependencies(pool,target,packages,*,defer=False,build_roots=None):
     """Acquire PEP 517 build closures, or register them for the global planner."""
     plans = {}
     groups = set()
@@ -7784,6 +8251,8 @@ def _native_acquire_build_dependencies(pool,target,packages,*,defer=False):
                 groups.add(tuple(sorted(set(requirements))))
     for requires in sorted(groups):
         key=pip_group_key(target,requires)
+        if build_roots is not None:
+            build_roots.add(key)
         group={'target':target.as_dict(),'requirements':sorted(set(requires)),
                'constraints':[],'preferred_versions':{},'no_deps':False,'required':True,
                'tasks':[],'steps':['observed PEP517 build environment']}
@@ -7822,7 +8291,8 @@ class _IncompatibleSourceIdentity(_IncompatibleSourceCandidate):
 def _legacy_setup_entries(archive):
     archive = Path(archive)
     entries = {}
-    if archive.name.endswith('.zip'):
+    # The static metadata path reads a SHA-named CAS object, not its original filename.
+    if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as source:
             for item in source.infolist():
                 name = item.filename
@@ -7887,23 +8357,27 @@ def _check_legacy_setup_syntax(archive, interpreter, runtime):
         if backend.split(':', 1)[0] != 'setuptools.build_meta':
             return
     # Exact target grammar and source encoding, not the controller's Python.
-    # Bytes preserve PEP 263 encoding declarations; compile() runs no setup.py.
-    script = ("import sys\n"
+    # The native transport merges stderr into stdout. Compile warnings are not
+    # syntax errors and must not enter the machine-readable result. Disable site
+    # startup as well: this probe needs only the interpreter's grammar and codecs.
+    script = ("import sys, warnings\n"
               "try:\n"
-              "    compile(sys.stdin.buffer.read(), 'setup.py', 'exec')\n"
+              "    with warnings.catch_warnings():\n"
+              "        warnings.simplefilter('ignore')\n"
+              "        compile(sys.stdin.buffer.read(), 'setup.py', 'exec')\n"
               "except SyntaxError as exc:\n"
-              "    print('invalid:' + str(exc.lineno))\n"
+              "    print('invalid:' + str(exc.lineno) if exc.lineno and exc.lineno > 0 else 'invalid')\n"
               "else:\n"
               "    print('valid')\n")
-    output = _native_run([str(interpreter), '-I', '-B', '-c', script], runtime, interpreter=interpreter,
+    output = _native_run([str(interpreter), '-I', '-B', '-S', '-c', script], runtime, interpreter=interpreter,
                          input=entries[setup_name])
-    outcome = output.decode('ascii', errors='strict').strip()
-    if outcome.startswith('invalid:') and outcome.removeprefix('invalid:').isdigit():
+    outcome = output.strip()
+    if outcome == b'invalid' or re.fullmatch(rb'invalid:[1-9][0-9]*', outcome):
+        location = (' at line ' + outcome.split(b':', 1)[1].decode('ascii')) if b':' in outcome else ''
         raise _IncompatibleSourceSyntax('verified source setup.py cannot compile on '
-                                        + str(interpreter) + ' at line '
-                                        + outcome.removeprefix('invalid:'))
-    if outcome != 'valid':
-        raise RuntimeError('invalid locked Python setup.py syntax-probe response')
+                                        + str(interpreter) + location)
+    if outcome != b'valid':
+        raise RuntimeError('invalid locked Python setup.py syntax-probe response: ' + repr(output[-5000:]))
 
 
 def _native_source_candidate_metadata(pool, candidate, key, target):
@@ -7931,6 +8405,32 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
     actual = pool.download(url, 'python-source', key, sha=sha)
     if actual != sha:
         raise RuntimeError('native source artifact identity differs')
+    checkpoint = None
+    if getattr(pool, 'operation_id', None) is not None:
+        evidence = {'archive': sha, 'filename': filename, 'target': target.as_dict(),
+                    'runtime': _pip_runtime(({'kind': 'sdist'},), getattr(pool, 'native_inputs', None), target)}
+        identity = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        checkpoint = Path('metadata/source-builds') / (identity + '.json')
+        previous = _native_checkpoint(pool, checkpoint)
+        if previous is not None:
+            result = previous['metadata']
+            Version = _packaging_symbols()[2]
+            if (previous['inputs'] != evidence or result['sha256'] != sha or result['url'] != url
+                    or result['kind'] != 'sdist' or result['filename'] != filename
+                    or _normalized_package_name(result['name']) != _normalized_package_name(candidate['name'])
+                    or Version(result['version']) != Version(candidate['version'])
+                    or not isinstance(result['build_requirements'], list)
+                    or any(not isinstance(group, list) or not all(isinstance(item, str) for item in group)
+                           for group in result['build_requirements'])
+                    or any(not isinstance(result[field], list)
+                           or not all(isinstance(item, str) for item in result[field])
+                           for field in ('requirements', 'provides_extra'))
+                    or {field: result[field] for field in ('yanked', 'yanked_reason') if field in result}
+                    != _candidate_yank_provenance(candidate)):
+                raise RuntimeError('source build checkpoint differs from its authenticated inputs')
+            if not (pool.stage / checkpoint).is_file():
+                write_new(pool.stage / checkpoint, json.dumps(previous, sort_keys=True))
+            return result
     runtime = _native_pool_runtime(pool)
     python = _native_locked_python(pool, target)
     if python is None:
@@ -7990,12 +8490,15 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
             f"{candidate['name']!r}=={candidate['version']!r}")
     # The selected package's PEP 517 build environments were inspected before
     # TMPDIR cleanup. Their exact distributions are recursively acquired later.
-    return {'kind': 'sdist', 'name': name, 'version': version,
-            'filename': filename, 'url': url, 'sha256': sha,
-            'requirements': normalized_requirements,
-            'provides_extra': sorted(set(extras)),
-            'build_requirements': observed_builds,
-            **_candidate_yank_provenance(candidate)}
+    result = {'kind': 'sdist', 'name': name, 'version': version,
+              'filename': filename, 'url': url, 'sha256': sha,
+              'requirements': normalized_requirements,
+              'provides_extra': sorted(set(extras)),
+              'build_requirements': observed_builds,
+              **_candidate_yank_provenance(candidate)}
+    if checkpoint is not None:
+        write_new(pool.stage / checkpoint, json.dumps({'inputs': evidence, 'metadata': result}, sort_keys=True))
+    return result
 
 
 def _native_solver_cache(pool):
@@ -8132,8 +8635,37 @@ def _native_populate_submodules(pool, runtime, mirror, commit, checkout, ancestr
             raise RuntimeError('materialized Git submodule differs from pinned gitlink: ' + path)
         _native_populate_submodules(pool, runtime, source, sha, destination, (*ancestry, node))
 
+def _native_checkpoint(pool, relative):
+    for origin in (pool.stage, *getattr(pool, 'checkpoint_sources', ())):
+        path = origin / relative
+        if path.is_symlink() or not path.resolve().is_relative_to(origin.resolve()):
+            raise RuntimeError('unsafe native metadata checkpoint')
+        if path.is_file():
+            return json.loads(path.read_bytes())
+    return None
+
+
+def _persist_native_observation(pool, operation, demand, aggregate, required):
+    observed = _native_requirement_paths(demand.requirements)
+    if not observed:
+        raise RuntimeError('empty native metadata observation')
+    if any(key in aggregate and aggregate[key] != paths for key, paths in observed.items()):
+        raise RuntimeError('conflicting native metadata observations for ' + operation)
+    batch = _native_request_batch(observed, demand.optional)
+    if getattr(pool, 'operation_id', None) is not None:
+        identity = hashlib.sha256(operation.encode()).hexdigest()
+        evidence = {'operation': operation, **batch, 'context': demand.context,
+                    'detail': demand.detail, 'header_failures': list(demand.header_failures)}
+        write_new(pool.stage / 'metadata/native-observations' / (identity + '.json'),
+                  json.dumps(evidence, sort_keys=True))
+        if demand.context is not None or demand.detail is not None:
+            print('[pool] native observation evidence: ' + json.dumps(evidence, sort_keys=True), file=sys.stderr, flush=True)
+    required.update(observed.keys() - set(batch['optional']))
+    aggregate.update(observed)
+
+
 def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, task_id=None,
-                           defer_build_closures=False):
+                           defer_build_closures=False, build_roots=None):
     """Evaluate exact pinned local build metadata, concurrently per source identity.
 
     Immutable checkouts, pip reports and PEP 517 TMPDIRs are identity-private.
@@ -8141,15 +8673,27 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
     one owner; failures are propagated to waiters but never cached as results.
     """
     target = _coerce_target(target)
-    runtime = _native_pool_runtime(pool)
+    mirror_path = Path(mirror)
+    source_identity = (mirror_path.relative_to(pool.stage).as_posix()
+                       if mirror_path.is_relative_to(pool.stage) else str(mirror_path))
     identity = hashlib.sha256(json.dumps({
-        'mirror': str(mirror), 'commit': commit, 'target': target.as_dict(),
-        'commands': commands, 'extras': sorted(extras)}, sort_keys=True).encode()).hexdigest()
+        'mirror': source_identity, 'commit': commit, 'target': target.as_dict(),
+        'commands': commands, 'extras': sorted(extras),
+        'runtime': _pip_runtime(({'kind': 'sdist'},), getattr(pool, 'native_inputs', None), target),
+    }, sort_keys=True).encode()).hexdigest()
+    checkpoint = Path('metadata/local-projects') / (identity + '.json')
+    runtime = _native_pool_runtime(pool)
+
+    def result(record):
+        if build_roots is not None:
+            build_roots.update(record[2])
+        return set(record[0]), set(record[1])
+
     with _bounded_lock(_NATIVE_POOL_LOCK):
         completed = runtime.setdefault('local_metadata', {})
         cached = completed.get(identity)
         if cached is not None:
-            return set(cached[0]), set(cached[1])
+            return result(cached)
         inflight = runtime.setdefault('local_metadata_inflight', {})
         pending = inflight.get(identity)
         owner = pending is None
@@ -8157,72 +8701,82 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
             pending = _OwnedFuture()
             inflight[identity] = pending
     if not owner:
-        dependencies, remote = _shared_future_result(pending)
-        return set(dependencies), set(remote)
+        return result(_shared_future_result(pending))
     try:
-        # The locked interpreter may be prepared by another task. Its Conda
-        # package-cache mutations remain serialized by conda_install_lock.
-        python = _native_locked_python(pool, target)
-        if python is None:
-            raise RuntimeError('local project metadata requires a locked target interpreter')
-        checkout = runtime['root'] / 'local-sources' / identity
-        checkout.parent.mkdir(exist_ok=True)
-        source_context = {
-            'kind': 'pinned-git-checkout', 'mirror': str(mirror), 'commit': commit,
-            'checkout': str(checkout), 'source_identity': identity, 'initiating_task': task_id}
-        git_runtime = {**runtime, '_native_source_context': source_context}
-        _native_run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(mirror), str(checkout)], git_runtime)
-        _native_run(['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', commit], git_runtime)
-        # Submodule discovery mutates shared mirror and per-runtime indices.
-        # Serialize only that mutation, never unrelated pip metadata builds.
-        with runtime['submodule_lock']:
-            _native_populate_submodules(pool, runtime, mirror, commit, checkout)
-        for entry in checkout.rglob('*'):
-            if (not entry.is_file() or entry.is_symlink() or entry.stat().st_size > MAX_SOURCE
-                    or entry.name not in {'setup.py', 'setup.cfg', 'pyproject.toml'}):
-                continue
-            rel = entry.relative_to(checkout).as_posix()
-            try:
-                old = entry.read_text()
-            except UnicodeError:
-                continue
-            updated = transformed_source('metadata', rel, old, commands)
-            if updated is not None and updated != old:
-                entry.write_text(updated)
-        report = runtime['root'] / 'plans' / ('local-' + identity + '.json')
-        report.parent.mkdir(parents=True, exist_ok=True)
-        argv = [python, '-m', 'pip', 'install', '--use-pep517', '--dry-run',
-                '--ignore-installed', '--no-deps', '--report', report,
-                str(checkout) + ('[' + ','.join(sorted(extras)) + ']' if extras else '')]
-        backend_file = checkout / 'pyproject.toml'
-        if backend_file.is_symlink():
-            source_context['pyproject_status'] = 'symlink'
-        elif backend_file.is_file():
-            try:
-                if backend_file.stat().st_size > MAX_SOURCE:
-                    source_context['pyproject_status'] = 'exceeds_source_size_limit'
-                else:
-                    metadata = tomllib.loads(backend_file.read_text())
-                    build_system = metadata.get('build-system')
-                    if isinstance(build_system, dict):
-                        source_context['declared_backend'] = build_system.get('build-backend')
+        evidence = _native_checkpoint(pool, checkpoint)
+        if evidence is None:
+            # The locked interpreter may be prepared by another task. Its Conda
+            # package-cache mutations remain serialized by conda_install_lock.
+            python = _native_locked_python(pool, target)
+            if python is None:
+                raise RuntimeError('local project metadata requires a locked target interpreter')
+            checkout = runtime['root'] / 'local-sources' / identity
+            checkout.parent.mkdir(exist_ok=True)
+            source_context = {
+                'kind': 'pinned-git-checkout', 'mirror': str(mirror), 'commit': commit,
+                'checkout': str(checkout), 'source_identity': identity, 'initiating_task': task_id}
+            git_runtime = {**runtime, '_native_source_context': source_context}
+            _native_run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(mirror), str(checkout)], git_runtime)
+            _native_run(['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', commit], git_runtime)
+            # Submodule discovery mutates shared mirror and per-runtime indices.
+            # Serialize only that mutation, never unrelated pip metadata builds.
+            with runtime['submodule_lock']:
+                _native_populate_submodules(pool, runtime, mirror, commit, checkout)
+            for entry in checkout.rglob('*'):
+                if (not entry.is_file() or entry.is_symlink() or entry.stat().st_size > MAX_SOURCE
+                        or entry.name not in {'setup.py', 'setup.cfg', 'pyproject.toml'}):
+                    continue
+                rel = entry.relative_to(checkout).as_posix()
+                try:
+                    old = entry.read_text()
+                except UnicodeError:
+                    continue
+                updated = transformed_source('metadata', rel, old, commands)
+                if updated is not None and updated != old:
+                    entry.write_text(updated)
+            report = runtime['root'] / 'plans' / ('local-' + identity + '.json')
+            report.parent.mkdir(parents=True, exist_ok=True)
+            argv = [python, '-m', 'pip', 'install', '--use-pep517', '--dry-run',
+                    '--ignore-installed', '--no-deps', '--report', report,
+                    str(checkout) + ('[' + ','.join(sorted(extras)) + ']' if extras else '')]
+            backend_file = checkout / 'pyproject.toml'
+            if backend_file.is_symlink():
+                source_context['pyproject_status'] = 'symlink'
+            elif backend_file.is_file():
+                try:
+                    if backend_file.stat().st_size > MAX_SOURCE:
+                        source_context['pyproject_status'] = 'exceeds_source_size_limit'
                     else:
-                        source_context['build_system_declaration'] = type(build_system).__name__
-            except (OSError, ValueError, UnicodeError) as exc:
-                source_context['pyproject_read_error'] = str(exc)
-        else:
-            source_context['declared_backend'] = None
-        observed = _native_metadata_command(
-            argv, _native_metadata_runtime(pool, target, runtime, source_context), report.parent)
+                        metadata = tomllib.loads(backend_file.read_text())
+                        build_system = metadata.get('build-system')
+                        if isinstance(build_system, dict):
+                            source_context['declared_backend'] = build_system.get('build-backend')
+                        else:
+                            source_context['build_system_declaration'] = type(build_system).__name__
+                except (OSError, ValueError, UnicodeError) as exc:
+                    source_context['pyproject_read_error'] = str(exc)
+            else:
+                source_context['declared_backend'] = None
+            observed = _native_metadata_command(
+                argv, _native_metadata_runtime(pool, target, runtime, source_context), report.parent)
+            report_data = json.loads(report.read_text())
+            installs = report_data.get('install') or []
+            if len(installs) != 1:
+                raise RuntimeError('local project metadata produced an ambiguous plan')
+            dependencies, remote = _native_project_requirements(installs[0]['metadata'], target, extras)
+            evidence = {'dependencies': sorted(dependencies), 'vcs': sorted(remote), 'build_requirements': observed}
+        if (not isinstance(evidence, dict) or set(evidence) != {'dependencies', 'vcs', 'build_requirements'}
+                or any(not isinstance(evidence[key], list)
+                       or not all(isinstance(item, str) for item in evidence[key])
+                       for key in ('dependencies', 'vcs'))):
+            raise RuntimeError('invalid native project metadata checkpoint')
+        observed_roots = set()
         _native_acquire_build_dependencies(pool, target, [
-            {'kind': 'sdist', 'build_requirements': observed}],
-            defer=defer_build_closures)
-        result = json.loads(report.read_text())
-        installs = result.get('install') or []
-        if len(installs) != 1:
-            raise RuntimeError('local project metadata produced an ambiguous plan')
-        dependencies, remote = _native_project_requirements(installs[0]['metadata'], target, extras)
-        frozen = (frozenset(dependencies), frozenset(remote))
+            {'kind': 'sdist', 'build_requirements': evidence['build_requirements']}],
+            defer=defer_build_closures, build_roots=observed_roots)
+        if getattr(pool, 'operation_id', None) is not None and not (pool.stage / checkpoint).is_file():
+            write_new(pool.stage / checkpoint, json.dumps(evidence, sort_keys=True))
+        frozen = (frozenset(evidence['dependencies']), frozenset(evidence['vcs']), frozenset(observed_roots))
     except BaseException as error:
         # Preserve the failing Future for the rest of this acquisition attempt.
         # Restarting an identical failed checkout in-place would collide with
@@ -8234,7 +8788,7 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
             completed[identity] = frozen
             inflight.pop(identity, None)
         pending.set_result(frozen)
-        return set(frozen[0]), set(frozen[1])
+        return result(frozen)
 
 
 def _static_native_local_metadata(*args, **kwargs):
@@ -8259,12 +8813,23 @@ def _native_close(pool):
         shutil.rmtree(cache)
 
 @_supervised_operation
-def _validate_pip_plan_graph(plan):
+def _validate_pip_plan_graph(plan, *, native_inputs=None, migrate=False, resolver_runtime=None):
     """Independently check the complete recorded graph before checkpoint/reuse."""
     target=_coerce_target(plan['target'])
+    packages = plan['packages']
+    runtime = _pip_runtime(packages, native_inputs, target, resolver_runtime=resolver_runtime)
+    recorded = plan.get('resolver_policy', {})
+    if migrate and isinstance(native_inputs, dict) and any(row['kind'] == 'sdist' for row in packages):
+        if (target.python_artifact_sha256 is None
+                and recorded.get('runtime', {}).get('target_metadata_os_sha256') == native_inputs['legacy']):
+            runtime = {**runtime, 'target_metadata_os_sha256': native_inputs['legacy']}
+    if migrate and not any(row['kind'] == 'sdist' for row in packages):
+        historical = recorded.get('runtime', {}).get('target_metadata_os_sha256')
+        if historical is not None and SHA.fullmatch(str(historical)):
+            runtime = {**runtime, 'target_metadata_os_sha256': historical}
     expected_policy={'schema':PIP_PLAN_SCHEMA,'name':PIP_RESOLVER_POLICY,
-                     'target_fingerprint':_target_fingerprint(target),'runtime':_resolver_runtime_identity()}
-    if plan.get('resolver_policy')!=expected_policy:
+                     'target_fingerprint':_target_fingerprint(target),'runtime':runtime}
+    if recorded != expected_policy:
         raise ValueError('pip checkpoint resolver policy/runtime differs')
     if type(plan.get('no_deps')) is not bool:raise ValueError('invalid pip checkpoint no_deps')
     for field in ('requested','constraints'):
@@ -8297,7 +8862,7 @@ def _validate_pip_plan_graph(plan):
     if reached!=set(records):raise ValueError('pip closure has unreferenced packages')
 
 
-def _pip_plan_artifact_shas(plan):
+def _pip_plan_artifact_shas(plan, *, native_inputs=None, migrate=False, legacy_runtime=None, resolver_runtime=None):
     if not isinstance(plan,dict) or plan.get('optional_failed'):
         raise ValueError('pip plan is not a successful reusable closure')
     packages=plan.get('packages')
@@ -8312,13 +8877,18 @@ def _pip_plan_artifact_shas(plan):
             raise ValueError('invalid pip package artifact row')
         shas.append(row['sha256'])
     required_builds = set()
+    build_runtime = legacy_runtime if legacy_runtime is not None else resolver_runtime
+    if build_runtime is None:
+        build_runtime = _resolver_runtime_identity()
     for row in packages:
         for requirements in row.get('build_requirements', []):
             if requirements:
-                required_builds.add(pip_group_key(plan['target'], requirements))
+                required_builds.add(_pip_group_key(plan['target'], requirements, (), False, None,
+                                                   build_runtime))
     if required_builds != set(plan.get('build_plans', {})):
         raise ValueError('pip checkpoint omits or adds observed build dependency plans')
-    _validate_pip_plan_graph(plan)
+    _validate_pip_plan_graph(plan, native_inputs=native_inputs, migrate=migrate,
+                             resolver_runtime=resolver_runtime)
     return shas
 
 
@@ -8958,23 +9528,30 @@ def _candidate_release_metadata(pool,candidate,key,target,probe_cache,artifact_c
     return _memo_get_or_compute(probe_cache,identity,probe)
 
 
+def _locked_pypi_candidate(expected):
+    return {'kind': expected['kind'], 'name': expected['name'], 'version': expected['version'],
+            'filename': expected['filename'], 'item': {'url': expected['url'],
+            'digests': {'sha256': expected['sha256']}, 'yanked': expected.get('yanked', False),
+            'yanked_reason': expected.get('yanked_reason')}}
+
+
+def _verified_pip_source_metadata(pool, candidate, key, target, artifact_cache, source_probe):
+    sha, _ = _candidate_artifact_identity(candidate)
+    # Solver, recovery and publication observe each source/target pair once.
+    identity = ('native-source-artifact', _target_fingerprint(target), sha, candidate['filename'])
+    actual = _memo_get_or_compute(artifact_cache, identity,
+                                 lambda: source_probe(pool, candidate, key, target))
+    size = pool.verify_object(actual['sha256'])
+    pool.reference(actual['sha256'], 'python-source', key, size)
+    return actual
+
+
 def _materialize_solution(pool,records,key,target,artifact_cache,executor=None,source_probe=None):
     """Acquire winning artifacts concurrently and verify solve-time metadata exactly."""
     def materialize(expected):
-        candidate={'kind':expected['kind'],'name':expected['name'],'version':expected['version'],
-                   'filename':expected['filename'],'item':{'url':expected['url'],
-                   'digests':{'sha256':expected['sha256']},
-                   'yanked':expected.get('yanked',False),
-                   'yanked_reason':expected.get('yanked_reason')}}
+        candidate = _locked_pypi_candidate(expected)
         if expected['kind']=='sdist' and source_probe is not None:
-            # One verified source/target result is reused across solver probes
-            # and checkpoint materialization, without re-running build hooks.
-            identity=('native-source-artifact',_target_fingerprint(target),
-                      expected['sha256'],expected['filename'])
-            actual=_memo_get_or_compute(artifact_cache,identity,
-                lambda:source_probe(pool,candidate,key,target))
-            size=pool.verify_object(actual['sha256'])
-            pool.reference(actual['sha256'],'python-source',key,size)
+            actual = _verified_pip_source_metadata(pool, candidate, key, target, artifact_cache, source_probe)
         else:
             actual=_materialize_candidate_metadata(pool,candidate,key,target,artifact_cache)
         if expected.get('_verified_static_sdist') is True and (
@@ -9036,7 +9613,7 @@ def _pip_plan_path(stage, key):
     return Path(stage)/'metadata'/('pip-plan-'+key+'.json')
 
 
-def _read_pip_plan_tree(stage, key):
+def _read_pip_plan_tree(stage, key, *, native_inputs=None, migrate=False):
     """Verify the graph of immutable completion records, not only its root."""
     records = {}
     active = set()
@@ -9053,13 +9630,17 @@ def _read_pip_plan_tree(stage, key):
         if (plan.get('artifact_model') != PIP_ARTIFACT_MODEL or
                 plan.get('plan_schema') != PIP_PLAN_SCHEMA or plan.get('optional_failed')):
             raise ValueError('incomplete or incompatible pip build checkpoint')
-        _pip_plan_artifact_shas(plan)
-        if expected_target is not None and plan['target'] != expected_target:
-            raise ValueError('pip build dependency target differs')
-        if expected_target is not None and identity != pip_group_key(
-                plan['target'], plan['requested'], plan['constraints'], plan['no_deps'],
-                preferred_versions=plan.get('preferred_versions', {})):
-            raise ValueError('pip build checkpoint input identity differs')
+        stable_key = _plan_group_key(plan)
+        historical = None
+        if migrate and identity != stable_key:
+            runtime = plan['resolver_policy']['runtime']
+            if identity != _plan_group_key(plan, runtime):
+                raise ValueError('retained Pip plan does not match its resolution inputs')
+            historical = runtime
+        _pip_plan_artifact_shas(plan, native_inputs=native_inputs, migrate=migrate, legacy_runtime=historical)
+        if expected_target is not None and (plan['target'] != expected_target
+                                            or identity != stable_key and historical is None):
+            raise ValueError('pip build dependency input identity differs')
         children = plan.get('build_plans', {})
         if not isinstance(children, dict) or any(not isinstance(sha, str) or not SHA.fullmatch(sha)
                                                   for sha in children.values()):
@@ -9088,7 +9669,7 @@ def reuse_pip_plan(pool,target,reqs,key,*,constraints=(),no_deps=False,preferred
                 or plan.get('preferred_versions',{})!=_canonical_pip_preferences(preferred_versions)
                 or plan.get('no_deps') is not bool(no_deps)):
             return False
-        plans = _read_pip_plan_tree(pool.stage, key)
+        plans = _read_pip_plan_tree(pool.stage, key, native_inputs=getattr(pool, 'native_inputs', None))
         for dependency, completed in plans.items():
             for row in completed['packages']:
                 sha = row['sha256']
@@ -9101,23 +9682,49 @@ def reuse_pip_plan(pool,target,reqs,key,*,constraints=(),no_deps=False,preferred
     return True
 
 
-def _write_pip_plan(pool,target,reqs,key,packages,*,constraints=(),no_deps=False,build_plans=None,preferred_versions=None):
-    target=_coerce_target(target);stage=pool.stage
+def _pip_plan_fields(target, reqs, packages, *, constraints, no_deps, build_plans, preferred_versions,
+                     native_inputs, optional_failed=None, resolver_runtime=None):
+    target = _coerce_target(target)
     files=[{'filename':row['filename'],'sha256':row['sha256']} for row in packages if row['kind']=='wheel']
     sources=[{key_:row[key_] for key_ in ('name','version','filename','url','sha256','requirements','provides_extra')}
              for row in packages if row['kind']=='sdist']
     plan={'artifact_model':PIP_ARTIFACT_MODEL,'plan_schema':PIP_PLAN_SCHEMA,
           'resolver_policy':{'schema':PIP_PLAN_SCHEMA,'name':PIP_RESOLVER_POLICY,'target_fingerprint':_target_fingerprint(target),
-                             'runtime':_resolver_runtime_identity()},
+                             'runtime':_pip_runtime(packages, native_inputs, target, resolver_runtime=resolver_runtime)},
           'target':target.as_dict(),'python':target.python_full_version,
           'requested':sorted(set(reqs)),'constraints':sorted(set(constraints)),
           'preferred_versions':_canonical_pip_preferences(preferred_versions),
           'no_deps':bool(no_deps),'packages':packages,'files':files,'source_archives':sources,
           'build_plans':dict(sorted((build_plans or {}).items()))}
-    try:_pip_plan_artifact_shas(plan)
-    except (ValueError,KeyError,TypeError) as exc:raise RuntimeError('invalid pip closure: '+str(exc)) from exc
+    if optional_failed is not None:
+        if packages or build_plans:
+            raise RuntimeError('optional Pip failure has artifacts')
+        plan['optional_failed'] = optional_failed
+        plan.pop('resolver_policy')
+        plan.pop('build_plans')
+    return plan
+
+
+def _pip_plan_data(target, reqs, packages, *, constraints, no_deps, build_plans, preferred_versions,
+                   native_inputs, optional_failed=None, resolver_runtime=None):
+    plan = _pip_plan_fields(target, reqs, packages, constraints=constraints, no_deps=no_deps,
+                            build_plans=build_plans, preferred_versions=preferred_versions,
+                            native_inputs=native_inputs, optional_failed=optional_failed,
+                            resolver_runtime=resolver_runtime)
+    if optional_failed is None:
+        try:_pip_plan_artifact_shas(plan, native_inputs=native_inputs, resolver_runtime=resolver_runtime)
+        except (ValueError,KeyError,TypeError) as exc:raise RuntimeError('invalid pip closure: '+str(exc)) from exc
+    return plan
+
+
+def _write_pip_plan(pool,target,reqs,key,packages,*,constraints=(),no_deps=False,build_plans=None,preferred_versions=None):
+    stage = pool.stage
+    native_inputs = getattr(pool, 'native_inputs', None)
+    plan = _pip_plan_data(target, reqs, packages, constraints=constraints, no_deps=no_deps,
+                          build_plans=build_plans, preferred_versions=preferred_versions,
+                          native_inputs=native_inputs)
     for child, expected_sha in plan['build_plans'].items():
-        _read_pip_plan_tree(stage, child)
+        _read_pip_plan_tree(stage, child, native_inputs=native_inputs)
         if digest(_pip_plan_path(stage, child)) != expected_sha:
             raise RuntimeError('build checkpoint changed before parent publication')
     # A completed checkpoint is durable only after its CAS links and metadata
@@ -9270,15 +9877,93 @@ def acquire_pip_group(pool,key,group,*,resolver_cache=None,phase=None,selection=
                 pool._native_group_edges[stack[-1]].discard(key)
 
 
+def _refresh_dynamic_pip_metadata(pool, target, key, packages):
+    """Keep the admissible graph when its native source dependency fields still match."""
+    cache = _native_solver_cache(pool)
+    refreshed = []
+    for row in packages:
+        if row['kind'] != 'sdist' or row.get('_verified_static_sdist') is True:
+            refreshed.append(row)
+            continue
+        try:
+            actual = _verified_pip_source_metadata(pool, _locked_pypi_candidate(row), key, target,
+                                                   cache['artifact_metadata'], cache['native_source_probe'])
+        except _IncompatibleSourceCandidate:
+            return None
+        if any(sorted(actual[field]) != sorted(row[field]) for field in ('requirements', 'provides_extra')):
+            return None
+        refreshed.append({**row, 'build_requirements': actual['build_requirements']})
+    return refreshed
+
+
+def _explore_pip_selection(pool, target, key, group, preferences):
+    """Checkpoint a solved graph before unrelated closures can suspend the batch."""
+    identity = hashlib.sha256(json.dumps(
+        [getattr(pool, 'operation_id', None), key, group['target'], group['requirements'],
+         group['constraints'], group['no_deps'], preferences],
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    relative = Path('metadata/pip-solutions') / (identity + '.json')
+    native_inputs = getattr(pool, 'native_inputs', None)
+    saved = _native_checkpoint(pool, relative)
+    if saved is not None:
+        if saved['identity'] != identity:
+            raise RuntimeError('retained Pip solution identity differs')
+        packages = saved['packages']
+        graph_inputs = _pip_graph_inputs(packages, native_inputs)
+        os_field = 'target_metadata_os_sha256'
+        runtime = _pip_runtime(packages, graph_inputs, target)
+        recorded = saved['runtime']
+        if recorded != runtime and os_field in recorded and recorded == {**runtime, os_field: recorded[os_field]}:
+            packages = _refresh_dynamic_pip_metadata(pool, target, key, packages)
+        elif recorded != runtime:
+            packages = None
+        if packages is not None:
+            _validate_pip_plan_graph({'target': group['target'], 'requested': group['requirements'],
+                'constraints': group['constraints'], 'no_deps': group['no_deps'], 'packages': packages,
+                'resolver_policy': {'schema': PIP_PLAN_SCHEMA, 'name': PIP_RESOLVER_POLICY,
+                    'target_fingerprint': _target_fingerprint(target), 'runtime': runtime}},
+                native_inputs=graph_inputs)
+            if not (pool.stage / relative).is_file():
+                write_new(pool.stage / relative, json.dumps({'identity': identity, 'packages': packages,
+                          'runtime': runtime}, sort_keys=True))
+            return packages
+    packages = _native_resolve_registry(pool, target, group['requirements'], group['constraints'], key,
+                                        no_deps=group['no_deps'], preferred_versions=preferences, materialize=False)
+    if getattr(pool, 'operation_id', None) is not None:
+        graph_inputs = _pip_graph_inputs(packages, native_inputs)
+        write_new(pool.stage / relative, json.dumps({'identity': identity, 'packages': packages,
+                  'runtime': _pip_runtime(packages, graph_inputs, target)}, sort_keys=True))
+    return packages
+
+
 def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferences_override=None):
     """Resolve metadata separately from publication; preserve single-group behavior."""
-    if phase not in (None, 'plan', 'sources', 'publish'):
+    if phase is None and key in getattr(pool, '_metadata_only_pip', {}):
+        phase = 'publish'
+        selection = pool._metadata_only_pip[key]
+    if phase not in (None, 'plan', 'sources', 'compile', 'publish'):
         raise ValueError('invalid native pip acquisition phase')
-    if phase in ('sources', 'publish') and not isinstance(selection, dict):
+    if phase in ('sources', 'compile', 'publish') and not isinstance(selection, dict):
         raise RuntimeError('native pip preparation requires a verified planned result')
     target=_coerce_target(group['target'])
+    if phase == 'sources':
+        return _global_pip_finish_sources(pool, key, group, selection, _native_solver_cache(pool))
+    if phase == 'compile':
+        observations = {}
+        required_native = set()
+        rejected = {}
+        for record in selection['packages']:
+            try:
+                diagnostic = _prove_pip_source_compilation(pool, target, record)
+                if diagnostic is not None:
+                    rejected[record['sha256']] = diagnostic
+            except _native_guest_module().NativeGuestRequired as demand:
+                _persist_native_observation(pool, 'pip:compile:' + key + ':' + record['sha256'], demand, observations, required_native)
+        if observations:
+            raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
+        return rejected
     path = _pip_plan_path(pool.stage, key)
-    if path.exists():
+    if preferences_override is None and path.exists():
         if path.is_symlink() or not path.is_file():
             raise RuntimeError('unsafe native pip checkpoint')
         previous = json.loads(path.read_bytes())
@@ -9293,14 +9978,12 @@ def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferen
                 raise RuntimeError('required pip closure has only a recorded optional failure: '+key)
             return ({'status':'optional-failed', 'error':previous['optional_failed']}
                     if phase in ('plan', 'sources') else 'optional-failed')
-    if reuse_pip_plan(pool,target,group['requirements'],key,
+    if preferences_override is None and reuse_pip_plan(pool,target,group['requirements'],key,
                       constraints=group['constraints'],no_deps=group['no_deps'],
                       preferred_versions=group.get('preferred_versions')):
         if phase in ('plan', 'sources'):
             return {'status':'reused', 'packages':json.loads(path.read_bytes())['packages']}
         return 'reused'
-    if phase == 'sources':
-        return _global_pip_finish_sources(pool, key, group, selection, _native_solver_cache(pool))
     if phase == 'publish' and selection['status'] == 'optional-failed':
         if group['required']:
             raise RuntimeError('required native pip closure cannot publish optional failure')
@@ -9322,14 +10005,13 @@ def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferen
                 cache['artifact_metadata'], executor=cache.get('metadata_executor'),
                 source_probe=cache['native_source_probe'])
         else:
+            preferences = preferences_override if preferences_override is not None else group.get('preferred_versions')
+            if phase == 'plan':
+                packages = _explore_pip_selection(pool, target, key, group, preferences)
+                return {'status': 'planned', 'packages': packages}
             packages = _native_resolve_registry(
-                pool,target,group['requirements'],group['constraints'],key,
-                no_deps=group['no_deps'],
-                preferred_versions=(preferences_override if preferences_override is not None
-                                    else group.get('preferred_versions')),
-                materialize=(phase is None))
-        if phase == 'plan':
-            return {'status':'planned', 'packages':packages}
+                pool, target, group['requirements'], group['constraints'], key,
+                no_deps=group['no_deps'], preferred_versions=preferences, materialize=True)
         build_plans = _native_acquire_build_dependencies(pool,target,packages)
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         detail = str(exc)
@@ -9388,110 +10070,36 @@ def _global_pip_artifacts(selection):
     return frozenset(row['sha256'] for row in selection['packages'])
 
 
-def _global_pip_hint(key, group, planned):
-    """Offer already verified versions as *soft* preferences, never as pins.
-
-    The Rust solver still verifies every requirement, marker, target tag and
-    dependency. No version or package is hardcoded into the optimization.
-    """
+def _pip_trial_preferences(key, group, planned, variant):
+    """Enumerate preferences from versions actually seen by verified trial solves."""
     from collections import Counter
+
     own = planned[key]
-    if own['status'] != 'planned':
+    if own['status'] not in ('planned', 'reused'):
         return None
-    own_versions = {_normalized_package_name(row['name']): row['version']
-                    for row in own['packages']}
+    Version = _packaging_symbols()[2]
+    own_versions = {_normalized_package_name(row['name']): Version(row['version']) for row in own['packages']}
     observed = defaultdict(Counter)
-    for other_key, other in sorted(planned.items()):
-        if other_key == key or other['status'] == 'optional-failed':
+    for other, result in planned.items():
+        if other == key:
             continue
-        # Count one vote per closure; no project-specific special cases.
-        for row in other['packages']:
+        for row in result.get('packages', ()):
             name = _normalized_package_name(row['name'])
             if name in own_versions:
-                observed[name][row['version']] += 1
-    if not any(any(version != own_versions[name] for version in versions)
-               for name, versions in observed.items()):
+                version = Version(row['version'])
+                if version != own_versions[name]:
+                    observed[name][version] += 1
+    if not observed:
         return None
     preferences = _canonical_pip_preferences(group.get('preferred_versions'))
     for name, versions in sorted(observed.items()):
-        ordered = sorted(versions, key=lambda ver: (-versions[ver], ver))
-        current = list(preferences.get(name, ()))
-        preferences[name] = list(dict.fromkeys([*ordered, *current]))
+        ordered = sorted(versions, key=lambda version: (-versions[version], version))
+        if variant <= len(ordered):
+            # The resolver ranks preferred membership, so nominate one release.
+            preferences[name] = [str(ordered[variant - 1])]
+    if variant > max(map(len, observed.values())):
+        return None
     return preferences
-
-
-def _global_pip_choose(pool, candidates, locked=()):
-    """Minimize the union of not-yet-cached artifacts across verified plans.
-
-    Optimization is over *Rust-verified complete solutions*, not arbitrary
-    independently selected package versions. Uses bounded deterministic
-    coordinate descent, so no exponential enumeration of the Cartesian product.
-    """
-    keys = sorted(candidates)
-    known = set()
-    for alternatives in candidates.values():
-        for choice in alternatives:
-            known.update(_global_pip_artifacts(choice))
-    sizes = {}
-    for alternatives in candidates.values():
-        for choice in alternatives:
-            for row in choice.get('packages', ()): 
-                size = row.get('download_size')
-                if size is None:
-                    continue
-                if type(size) is not int or size < 0:
-                    raise RuntimeError('invalid verified artifact byte size')
-                sha = row['sha256']
-                if sha in sizes and sizes[sha] != size:
-                    raise RuntimeError('conflicting PyPI artifact byte sizes')
-                sizes[sha] = size
-    cached = set()
-    for sha in sorted(known):
-        path = pool.objects / sha[:2] / sha
-        if path.is_symlink():
-            raise RuntimeError('unsafe preexisting Pip artifact object')
-        if path.is_file():
-            actual_size = pool.verify_object(sha)
-            if sha in sizes and sizes[sha] != actual_size:
-                raise RuntimeError('verified local artifact size differs from PyPI')
-            cached.add(sha)
-    frozen = set(locked)
-    # Minimize actual additional download bytes when all possible new artifacts
-    # have a measured PyPI size. Unknown size is never treated as zero.
-    complete_sizes = (known - cached).issubset(sizes)
-    def score(indexes):
-        union = set()
-        for key, index in indexes.items():
-            union.update(_global_pip_artifacts(candidates[key][index]))
-        missing = union - cached
-        return ((sum(sizes[sha] for sha in missing), len(missing))
-                if complete_sizes else (len(missing),))
-    def improve(indexes):
-        while True:
-            changed = False
-            for key in keys:
-                if key in frozen or len(candidates[key]) < 2:
-                    continue
-                best = indexes[key]
-                best_score = score(indexes)
-                for index in range(len(candidates[key])):
-                    if index == indexes[key]:
-                        continue
-                    alternative = dict(indexes)
-                    alternative[key] = index
-                    cost = score(alternative)
-                    if cost < best_score:
-                        best_score, best = cost, index
-                if best != indexes[key]:
-                    indexes[key] = best
-                    changed = True
-            if not changed:
-                return indexes
-    seeds = [{key: 0 for key in keys},
-             {key: (len(candidates[key])-1 if key not in frozen else 0) for key in keys}]
-    results = [improve(seed) for seed in seeds]
-    winning = min(results, key=lambda indexes: (score(indexes), tuple(indexes[key] for key in keys)))
-    return {key:candidates[key][winning[key]] for key in keys}
 
 
 def _global_pip_finish_sources(pool, key, group, choice, cache):
@@ -9516,11 +10124,10 @@ def _global_pip_finish_sources(pool, key, group, choice, cache):
     return {'status':'planned', 'packages':rows}
 
 
-def _global_pip_child_groups(key, group, choice):
+def _global_pip_child_groups(key, group, choice, *, resolver_runtime=None):
     """Discover the recursively required PEP 517 build graphs before publish."""
-    if choice['status'] != 'planned':
+    if choice['status'] == 'optional-failed':
         return {}
-    target = _coerce_target(group['target'])
     requirements = set()
     for row in choice['packages']:
         if row['kind'] != 'sdist':
@@ -9533,9 +10140,13 @@ def _global_pip_child_groups(key, group, choice):
                 raise RuntimeError('invalid verified PEP 517 build requirements')
             if rows:
                 requirements.add(tuple(sorted(set(rows))))
+    if not requirements:
+        return {}
+    target = _coerce_target(group['target'])
     result = {}
     for rows in sorted(requirements):
-        child = pip_group_key(target, rows)
+        child = _pip_group_key(target, rows, (), False, None,
+                               _resolver_runtime_identity() if resolver_runtime is None else resolver_runtime)
         result[child] = {'target':target.as_dict(), 'requirements':list(rows),
                          'constraints':[], 'preferred_versions':{},
                          'no_deps':False, 'required':True, 'tasks':[],
@@ -9568,6 +10179,23 @@ def _global_pip_levels(groups, edges):
     return [layers[level] for level in sorted(layers)]
 
 
+def _record_pip_archive(artifacts, package):
+    sha, url = package['sha256'], package['url']
+    if not SHA.fullmatch(sha):
+        raise RuntimeError('invalid planned Pip artifact identity')
+    _validate_https_endpoint(url, 'files.pythonhosted.org')
+    size = package.get('download_size')
+    if size is not None and (type(size) is not int or size < 0):
+        raise RuntimeError('invalid planned Pip archive size')
+    row = artifacts.setdefault(sha, {'filename': package['filename'], 'size': size, 'urls': set()})
+    if size is not None:
+        if row['size'] is not None and row['size'] != size:
+            raise RuntimeError('conflicting planned Pip archive sizes')
+        row['size'] = size
+    row['urls'].add(url)
+    return row
+
+
 def _pip_materialization_manifest(pool, groups, planned, edges):
     """One size and one progress identity per selected immutable archive."""
     artifacts = {}
@@ -9578,23 +10206,9 @@ def _pip_materialization_manifest(pool, groups, planned, edges):
                 tasks[child].update(tasks[key])
     for key, choice in sorted(planned.items()):
         for package in choice.get('packages', ()):
-            sha = package['sha256']
-            if not SHA.fullmatch(sha):
-                raise RuntimeError('invalid planned Pip artifact identity')
-            url = package['url']
-            _validate_https_endpoint(url, 'files.pythonhosted.org')
-            size = package.get('download_size')
-            if size is not None and (type(size) is not int or size < 0):
-                raise RuntimeError('invalid planned Pip archive size')
-            row = artifacts.setdefault(sha, {'filename': package['filename'], 'size': size,
-                                              'urls': set(), 'closures': set(), 'tasks': set()})
-            if size is not None:
-                if row['size'] is not None and row['size'] != size:
-                    raise RuntimeError('conflicting planned Pip archive sizes')
-                row['size'] = size
-            row['urls'].add(url)
-            row['closures'].add(key)
-            row['tasks'].update(tasks[key])
+            row = _record_pip_archive(artifacts, package)
+            row.setdefault('closures', set()).add(key)
+            row.setdefault('tasks', set()).update(tasks[key])
     for sha, row in artifacts.items():
         path = pool.objects / sha[:2] / sha
         row['cached'] = path.is_file()
@@ -9656,9 +10270,12 @@ def _read_global_pip_checkpoint(pool, initial, checkpoint):
     record = json.loads(path.read_bytes())
     if record['operation_id'] != pool.operation_id:
         return None
-    if record['schema'] != 1 or record['initial'] != initial:
+    if record.get('schema') != 4:
+        return None
+    if record['initial'] != initial:
         raise RuntimeError('retained Pip materialization plan identity differs')
     planned = record['planned']
+    native_inputs = getattr(pool, 'native_inputs', None)
     groups = dict(initial)
     edges = {}
     frontier = set(initial)
@@ -9668,11 +10285,14 @@ def _read_global_pip_checkpoint(pool, initial, checkpoint):
         group = groups[key]
         choice = planned[key]
         status = choice['status']
+        target = _coerce_target(group['target'])
+        if ((status == 'optional-failed' or any(row['kind'] == 'sdist' for row in choice['packages']))
+                and _target_native_inputs(record['native_inputs'], target) != _target_native_inputs(native_inputs, target)):
+            return None
         if status == 'optional-failed':
             if group['required'] or not isinstance(choice['error'], str):
                 raise RuntimeError('invalid retained optional Pip result')
         else:
-            target = _coerce_target(group['target'])
             if status not in ('planned', 'reused'):
                 raise RuntimeError('invalid retained Pip result')
             completed_path = _pip_plan_path(pool.stage, key)
@@ -9682,12 +10302,13 @@ def _read_global_pip_checkpoint(pool, initial, checkpoint):
                         preferred_versions=group.get('preferred_versions')):
                     raise RuntimeError('retained completed Pip closure is unavailable')
                 completed = json.loads(completed_path.read_bytes())
-                if set(_pip_plan_artifact_shas(completed)) != _global_pip_artifacts(choice):
+                if set(_pip_plan_artifact_shas(completed, native_inputs=getattr(pool, 'native_inputs', None))) != _global_pip_artifacts(choice):
                     raise RuntimeError('retained completed Pip closure differs from selection')
             _validate_pip_plan_graph({'target': group['target'], 'requested': group['requirements'],
                 'constraints': group['constraints'], 'no_deps': group['no_deps'], 'packages': choice['packages'],
                 'resolver_policy': {'schema': PIP_PLAN_SCHEMA, 'name': PIP_RESOLVER_POLICY,
-                    'target_fingerprint': _target_fingerprint(target), 'runtime': _resolver_runtime_identity()}})
+                    'target_fingerprint': _target_fingerprint(target),
+                    'runtime': _pip_runtime(choice['packages'], native_inputs, target)}}, native_inputs=native_inputs)
         children = _global_pip_child_groups(key, group, choice)
         edges[key] = set(children)
         for child, info in children.items():
@@ -9703,11 +10324,12 @@ def _read_global_pip_checkpoint(pool, initial, checkpoint):
     return planned, groups, edges
 
 
-def _publish_pip_materialization_plan(pool, initial, planned, groups, edges, checkpoint):
+def _publish_pip_materialization_plan(pool, initial, planned, groups, edges, checkpoint, *, deferred=()):
     if getattr(pool, 'operation_id', None) is not None:
-        write_new(checkpoint, json.dumps({'schema': 1, 'operation_id': pool.operation_id,
-                   'initial': initial, 'planned': planned}, sort_keys=True, separators=(',', ':')))
-    artifacts = _pip_materialization_manifest(pool, groups, planned, edges)
+        write_new(checkpoint, json.dumps({'schema': 4, 'operation_id': pool.operation_id,
+                   'native_inputs': getattr(pool, 'native_inputs', None), 'initial': initial, 'planned': planned}, sort_keys=True, separators=(',', ':')))
+    artifacts = _pip_materialization_manifest(pool, groups, {key: choice for key, choice in planned.items()
+                                                              if key not in deferred}, edges)
     unknown = [sha for sha, row in artifacts.items() if row['size'] is None]
     if unknown:
         write_new(checkpoint.with_name(checkpoint.stem + '-volume.json'),
@@ -9734,15 +10356,662 @@ def _publish_pip_materialization_plan(pool, initial, planned, groups, edges, che
     return report
 
 
-def acquire_pip_groups(pool, groups):
-    """Plan all validated closure graphs, consolidate, then fetch winning CAS.
+def _pip_build_groups(key, groups, choice, frontier):
+    children = _global_pip_child_groups(key, groups[key], choice)
+    for child, info in children.items():
+        if child == key:
+            raise RuntimeError('self-referential PEP 517 build requirements')
+        if child not in groups:
+            groups[child] = frontier[child] = info
+            continue
+        if any(groups[child][field] != info[field] for field in ('target', 'requirements', 'constraints', 'no_deps')):
+            raise RuntimeError('Pip build closure identity collision')
+        if not groups[child]['required']:
+            raise RuntimeError('optional Pip closure is mandatory for a build')
+    return sorted(children)
 
-    Separate stages ensure multiple candidate wheel archives are not downloaded
-    simply because different closures are solved independently. Dependencies of
-    chosen sdists are discovered recursively before final plan publication.
+
+def _discover_pip_alternatives(groups, baseline, edges, batch, variants):
+    """Prove options independently, including any newly reachable build closures."""
+    candidates = {key: [{**choice, 'build_groups': sorted(edges[key])}]
+                  for key, choice in baseline.items()}
+    frontier = dict(groups)
+    alternatives_done = 0
+    sources_done = 0
+    builds_done = 0
+    while frontier:
+        pending = {}
+        unsolved = {key: group for key, group in frontier.items() if key not in candidates}
+        if unsolved:
+            newly_planned = batch(unsolved, phase='plan', stage='Pip alternative build planning',
+                                  before=builds_done, total=builds_done + len(unsolved),
+                                  details='required PEP 517 closures')
+            builds_done += len(newly_planned)
+            newly_proved = batch(unsolved, phase='sources', stage='Pip alternative source evidence',
+                                 before=sources_done, total=sources_done + len(unsolved),
+                                 details='required PEP 517 metadata', choices=newly_planned)
+            sources_done += len(newly_proved)
+            for key, choice in sorted(newly_proved.items()):
+                candidates[key] = [{**choice, 'build_groups': _pip_build_groups(key, groups, choice, pending)}]
+        visible = {key: choices[0] for key, choices in candidates.items()}
+        for variant in range(1, variants):
+            hints = {key: hint for key in sorted(frontier)
+                     if (hint := _pip_trial_preferences(key, groups[key], visible, variant)) is not None}
+            if not hints:
+                continue
+            results = batch(hints, phase='plan', stage='Pip alternatives',
+                            before=alternatives_done, total=alternatives_done + len(hints),
+                            details='verified Rust exploration variants', preferences=hints)
+            alternatives_done += len(results)
+            distinct = {key: choice for key, choice in results.items()
+                        if choice['status'] != 'optional-failed' and all(
+                            _global_pip_artifacts(choice) != _global_pip_artifacts(previous)
+                            for previous in candidates[key])}
+            if not distinct:
+                continue
+            proved = batch(distinct, phase='sources', stage='Pip alternative source evidence',
+                           before=sources_done, total=sources_done + len(distinct),
+                           details='verified PEP 517 metadata', choices=distinct)
+            sources_done += len(proved)
+            for key, choice in sorted(proved.items()):
+                candidates[key].append({**choice, 'build_groups': _pip_build_groups(key, groups, choice, pending)})
+        frontier = pending
+    return candidates
+
+
+def _write_pip_exploration(pool, roots, groups, candidates, baseline, *, deferred=()):
+    artifacts = {}
+    for alternatives in candidates.values():
+        for choice in alternatives:
+            for package in choice.get('packages', ()):
+                _record_pip_archive(artifacts, package)
+    for sha, row in artifacts.items():
+        path = pool.objects / sha[:2] / sha
+        if path.is_symlink():
+            raise RuntimeError('unsafe explored Pip artifact')
+        if path.is_file():
+            size = pool.verify_object(sha)
+            if row['size'] is not None and row['size'] != size:
+                raise RuntimeError('verified local Pip size differs from exploration')
+            row['size'] = size
+            pool.reference(sha, 'python-exploration', 'verified-cas', size)
+        if row['size'] is None:
+            raise RuntimeError('Pip exploration lacks a verified archive size: ' + sha)
+        row['urls'] = sorted(row['urls'])
+    record = {'schema': 3, 'operation_id': pool.operation_id, 'roots': sorted(roots), 'groups': groups,
+              'resolver_runtime': _resolver_runtime_identity(),
+              'candidates': candidates, 'artifacts': artifacts,
+              'baseline': sorted(baseline), 'metadata_only': sorted(deferred),
+              'native_inputs': getattr(pool, 'native_inputs', None)}
+    write_new(pool.stage / 'metadata/pip-exploration.json', json.dumps(record, sort_keys=True))
+
+
+def _compile_alternate_pip_sources(groups, baseline, candidates, batch):
+    baseline_choices = {key: candidates[key][0] for key in baseline}
+    witnessed = {(_target_fingerprint(groups[key]['target']), row['sha256'])
+                 for key, choice in baseline.items() for row in choice.get('packages', ())
+                 if row['kind'] == 'sdist'}
+    pending = {}
+    for key, alternatives in sorted(candidates.items()):
+        for choice in alternatives:
+            for record in choice.get('packages', ()):
+                if record['kind'] != 'sdist':
+                    continue
+                identity = _target_fingerprint(groups[key]['target']), record['sha256']
+                if identity not in witnessed:
+                    witnessed.add(identity)
+                    pending.setdefault(key, {'packages': []})['packages'].append(record)
+    if not pending:
+        return
+    results = batch(pending, phase='compile', stage='Pip alternative source compilation',
+                    before=0, total=len(pending), details='locked target wheel builds', choices=pending)
+    rejected = {}
+    for key, failures in sorted(results.items()):
+        records = {record['sha256']: record for record in pending[key]['packages']}
+        for sha, diagnostic in sorted(failures.items()):
+            record = records[sha]
+            rejected[_target_fingerprint(groups[key]['target']), sha] = diagnostic
+            print('[pool] incompatible Pip source excluded: ' + json.dumps({
+                'closure': key, 'name': record['name'], 'version': record['version'],
+                'sha256': sha, 'target': groups[key]['target'], 'diagnostic': diagnostic},
+                sort_keys=True), file=sys.stderr, flush=True)
+    if not rejected:
+        return
+    # Reject every option containing the same failed source for that target,
+    # including options in closures other than the owner of the single build.
+    for key, alternatives in candidates.items():
+        fingerprint = _target_fingerprint(groups[key]['target'])
+        candidates[key] = [choice for choice in alternatives if not any(
+            (fingerprint, record['sha256']) in rejected for record in choice.get('packages', ())
+            if record['kind'] == 'sdist')]
+    # An alternative-only PEP 517 closure can lose its final option. Remove
+    # all parent options that require it, transitively, before sealing.
+    while True:
+        unavailable = {key for key, choices in candidates.items() if not choices}
+        if not unavailable:
+            break
+        if unavailable & baseline.keys():
+            raise RuntimeError('baseline Pip closure has no compatible source assignment')
+        for key in unavailable:
+            del candidates[key]
+            del groups[key]
+        for key, alternatives in candidates.items():
+            candidates[key] = [choice for choice in alternatives
+                               if not unavailable.intersection(choice['build_groups'])]
+    for key, choice in baseline_choices.items():
+        if not candidates[key] or candidates[key][0] != choice:
+            raise RuntimeError('source exclusion changed a baseline Pip closure')
+    reachable = _pip_scope_reach(candidates, baseline)
+    for key in candidates.keys() - reachable:
+        del candidates[key]
+        del groups[key]
+
+
+def _reachable_pip_choices(candidates, roots, indexes):
+    reachable = {}
+    visiting = set()
+    pending = [(key, False) for key in roots]
+    while pending:
+        key, expanded = pending.pop()
+        choice = candidates[key][indexes[key]]
+        if expanded:
+            visiting.remove(key)
+            reachable[key] = choice
+        elif key in visiting:
+            return None
+        elif key not in reachable:
+            visiting.add(key)
+            pending.append((key, True))
+            for child in choice['build_groups']:
+                if candidates[child][indexes[child]]['status'] == 'optional-failed':
+                    return None
+                pending.append((child, False))
+    return reachable
+
+
+def pip_assignment_identity(indexes):
+    return hashlib.sha256(_planned_json(indexes)).hexdigest()
+
+
+def pip_exploration_assignments(catalog, roots, frozen):
+    """Enumerate reachable build graphs independently of acquisition cost."""
+    candidates = catalog['candidates']
+    frontier = [({}, set(roots))]
+    while frontier:
+        indexes, pending = frontier.pop()
+        while pending:
+            key = min(pending)
+            pending.remove(key)
+            choices = candidates[key]
+            if key not in frozen and len(choices) > 1:
+                for index in range(len(choices) - 1, 0, -1):
+                    variant = {**indexes, key: index}
+                    children = set(choices[index]['build_groups']) - variant.keys()
+                    frontier.append((variant, pending | children))
+            indexes[key] = 0
+            pending.update(set(choices[0]['build_groups']) - indexes.keys())
+        if _reachable_pip_choices(candidates, roots, indexes) is not None:
+            yield indexes
+
+
+def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed, admissible=None, fixed_objects=()):
+    """Minimize new transfer bytes, then selected unique bytes, by coordinate search."""
+    roots = tuple(roots)
+    keys = sorted(candidates)
+    fixed_objects = set(fixed_objects)
+    if not set(roots) <= candidates.keys() or any(not choices for choices in candidates.values()):
+        raise ValueError('incomplete verified Pip candidate graph')
+    for alternatives in candidates.values():
+        for choice in alternatives:
+            if not set(choice['build_groups']) <= candidates.keys():
+                raise ValueError('unexplored Pip build closure')
+            for package in choice.get('packages', ()):
+                archive = artifacts[package['sha256']]
+                if type(archive['size']) is not int or archive['size'] < 0:
+                    raise ValueError('verified Pip archive lacks an exact size')
+
+    def evaluate(indexes):
+        reachable = _reachable_pip_choices(candidates, roots, indexes)
+        if reachable is None:
+            return None
+        # Only reachable choices are projected into the published inventory.
+        # Unreachable choices must not influence the recipe admission predicate.
+        effective = {key: indexes[key] if key in reachable else 0 for key in keys}
+        if admissible is not None and not admissible(effective):
+            return None
+        selected = {row['sha256'] for choice in reachable.values()
+                    for row in choice.get('packages', ())} - fixed_objects
+        missing = selected - cached
+        return (sum(artifacts[sha]['size'] for sha in missing),
+                sum(artifacts[sha]['size'] for sha in selected), len(missing), len(selected)), reachable
+
+    def improve(indexes, result):
+        while True:
+            changed = False
+            for key in keys:
+                if key in frozen:
+                    continue
+                best_index = indexes[key]
+                best_result = result
+                for index in range(len(candidates[key])):
+                    if index == indexes[key]:
+                        continue
+                    variant = evaluate({**indexes, key: index})
+                    if variant is not None and variant[0] < best_result[0]:
+                        best_index, best_result = index, variant
+                if best_index != indexes[key]:
+                    indexes[key] = best_index
+                    result = best_result
+                    changed = True
+            if not changed:
+                return result[0], tuple(indexes[key] for key in keys), result[1]
+
+    if (seed.keys() != candidates.keys() or any(
+            type(index) is not int or not 0 <= index < len(candidates[key])
+            or key in frozen and index != 0 for key, index in seed.items())):
+        raise ValueError('invalid certified Pip optimizer seed')
+    initial = evaluate(seed)
+    if initial is None:
+        raise ValueError('certified Pip optimizer seed is not admissible')
+    # The proved seed is always a participant in the original multistart
+    # coordinate search, not a recovery path after an unsuccessful search.
+    outcomes = [improve(dict(seed), initial)]
+    seeds = ({key: 0 for key in keys},
+             {key: 0 if key in frozen else len(candidates[key]) - 1 for key in keys})
+    seen = {tuple(seed[key] for key in keys)}
+    for indexes in seeds:
+        signature = tuple(indexes[key] for key in keys)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        result = evaluate(indexes)
+        if result is not None:
+            outcomes.append(improve(indexes, result))
+    return min(outcomes, key=lambda outcome: outcome[:2])[2]
+
+
+def _planned_json(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode() + b'\n'
+
+
+def pip_exploration_roots(inventory, catalog, published_plans):
+    groups, candidates = catalog['groups'], catalog['candidates']
+    if (catalog['schema'] != 3 or catalog['operation_id'] != inventory['operation_id']
+            or groups.keys() != candidates.keys() or not set(catalog['roots']) <= groups.keys()
+            or any(not choices for choices in candidates.values())
+            or any(not set(choice['build_groups']) <= groups.keys()
+                   for choices in candidates.values() for choice in choices)):
+        raise RuntimeError('Pip exploration catalog differs from the admitted inventory')
+    frozen = set()
+    pending = {key for key, plan in published_plans.items() if key not in groups}
+    visited = set()
+    while pending:
+        key = pending.pop()
+        if key in visited:
+            continue
+        visited.add(key)
+        if key in groups:
+            frozen.add(key)
+        pending.update(json.loads(published_plans[key]).get('build_plans', {}))
+    for key in frozen:
+        choice = candidates[key][0]
+        old = json.loads(published_plans[key])
+        if set(_global_pip_artifacts(choice)) != {row['sha256'] for row in old['packages']}:
+            raise RuntimeError('independent verified Pip plan differs from its exploration baseline')
+    # A closure first discovered as a build dependency can subsequently be
+    # consumed directly by a VCS or task recipe. It remains a root regardless
+    # of whether the selected parent still reaches it.
+    consumed = {key for row in inventory['task_plan'].values()
+                for field in ('pip_steps', 'pip_optional_steps', 'pip_build_steps',
+                              'vcs_pip_steps', 'environment_pip_steps')
+                for key in row.get(field, ())}
+    return sorted(set(catalog['roots']) | frozen | (consumed & groups.keys())), frozen
+
+
+def _pip_scope_reach(candidates, roots):
+    pending = set(roots)
+    reached = set()
+    while pending:
+        key = pending.pop()
+        reached.add(key)
+        pending.update(child for choice in candidates[key] for child in choice['build_groups']
+                       if child not in reached)
+    return reached
+
+
+def pip_recipe_scopes(inventory, catalog, published_plans, roots, frozen):
+    """Define the wheelhouse actually mounted in each disposable recipe guest."""
+    candidates = dict(catalog['candidates'])
+    fixed = set(published_plans) - candidates.keys()
+    for key in fixed:
+        plan = json.loads(published_plans[key])
+        candidates[key] = [{'status': 'optional-failed' if plan.get('optional_failed') else 'reused',
+                            'packages': plan['packages'], 'build_groups': sorted(plan.get('build_plans', {}))}]
+    task_roots = {task: set().union(*(row.get(field, ()) for field in
+                                    ('pip_steps', 'pip_optional_steps', 'pip_build_steps', 'vcs_pip_steps')))
+                  for task, row in inventory['task_plan'].items()}
+    environment = {key for row in inventory['task_plan'].values() for key in row['environment_pip_steps']}
+    claimed = set().union(*task_roots.values()) | environment
+    shared = (set(roots) | fixed) - _pip_scope_reach(candidates, claimed)
+    shared_fixed = _pip_scope_reach({key: choices[:1] for key, choices in candidates.items()}, shared)
+    return (candidates, {task: sorted(keys | shared) for task, keys in task_roots.items()},
+            frozen | fixed | shared_fixed)
+
+
+def _pip_recipe_wheelhouse(candidates, roots, indexes):
+    selected = _reachable_pip_choices(candidates, roots, indexes)
+    if selected is None:
+        return None
+    files = {}
+    for choice in selected.values():
+        for row in choice['packages']:
+            name, sha = row['filename'], row['sha256']
+            if not name or Path(name).name != name or name in ('.', '..'):
+                raise RuntimeError('invalid scoped Pip filename: ' + name)
+            if files.setdefault(name, sha) != sha:
+                return None
+    return files
+
+
+def pip_recipe_options(candidates, task_roots, frozen):
+    catalog = {'candidates': candidates}
+    result = {}
+    for task, roots in sorted(task_roots.items()):
+        options = {}
+        for indexes in pip_exploration_assignments(catalog, roots, frozen):
+            files = _pip_recipe_wheelhouse(candidates, roots, indexes)
+            if files is not None:
+                options.setdefault(pip_assignment_identity(files), files)
+        if not options:
+            raise RuntimeError('no viable scoped Pip wheelhouse for ' + task)
+        result[task] = options
+    return result
+
+
+def _pip_recipe_proof(candidates, roots, indexes):
+    wheelhouse = _pip_recipe_wheelhouse(candidates, roots, indexes)
+    return None if wheelhouse is None else pip_assignment_identity(wheelhouse)
+
+
+def _join_pip_proof_relations(relations):
+    """Find one consistent witness, without multiplying independent relations.
+
+    A row fixes only choices reachable under that local assignment. Omitted
+    choices are unconstrained. Solve connected variable components separately;
+    within a component, branch on the most constrained outstanding relation.
     """
+    consumers = defaultdict(set)
+    variables = []
+    for number, rows in enumerate(relations):
+        keys = {key for row in rows for key, _ in row}
+        variables.append(keys)
+        for key in keys:
+            consumers[key].add(number)
+    pending = set(range(len(relations)))
+    witness = {}
+    while pending:
+        frontier = {min(pending)}
+        component = set()
+        while frontier:
+            number = frontier.pop()
+            if number in component:
+                continue
+            component.add(number)
+            for key in variables[number]:
+                frontier.update(consumers[key] - component)
+        pending.difference_update(component)
+        stack = [(component, {})]
+        while stack:
+            remaining, indexes = stack.pop()
+            if not remaining:
+                witness.update(indexes)
+                break
+            choice = None
+            for number in sorted(remaining):
+                compatible = [row for row in relations[number] if all(
+                    key not in indexes or indexes[key] == index for key, index in row)]
+                if not compatible:
+                    choice = (number, compatible)
+                    break
+                if choice is None or len(compatible) < len(choice[1]):
+                    choice = (number, compatible)
+            number, compatible = choice
+            for row in reversed(compatible):
+                stack.append((remaining - {number}, {**indexes, **dict(row)}))
+        else:
+            raise RuntimeError('exploration has no globally consistent certified Pip assignment')
+    return witness
+
+
+def certified_pip_seed(catalog, roots, candidates, task_roots, frozen, certified):
+    """Establish global feasibility in exploration, without optimizing costs."""
+    choices = catalog['candidates']
+    roots = tuple(roots)
+    if certified.keys() != task_roots.keys():
+        raise RuntimeError('exploration recipe proof coverage differs from its scopes')
+    variables = {key for key, rows in choices.items() if key not in frozen and len(rows) > 1}
+    relations = []
+
+    def add_relation(keys, task=None):
+        rows = set()
+        for indexes in pip_exploration_assignments({'candidates': candidates}, keys, frozen):
+            if task is not None and _pip_recipe_proof(candidates, keys, indexes) not in certified[task]:
+                continue
+            row = tuple(sorted((key, index) for key, index in indexes.items() if key in variables))
+            if not row:
+                # This local proof has no variable inputs: it holds for every
+                # assignment to the other choices in the catalogue.
+                return
+            rows.add(row)
+        if not rows:
+            raise RuntimeError('no certified Pip assignment for ' + (task if task is not None else repr(keys)))
+        relations.append(sorted(rows))
+
+    for task, keys in sorted(task_roots.items()):
+        add_relation(keys, task)
+    # Metadata-only roots may have no consuming recipe. Their reachable
+    # build graphs must nevertheless be acyclic and complete.
+    recipe_roots = {key for keys in task_roots.values() for key in keys}
+    for key in sorted(set(roots) - recipe_roots):
+        add_relation((key,))
+    seed = {**dict.fromkeys(choices, 0), **_join_pip_proof_relations(relations)}
+    reachable = _reachable_pip_choices(choices, roots, seed)
+    if reachable is None:
+        raise RuntimeError('exploration witness has an invalid global Pip build graph')
+    seed = {key: seed[key] if key in reachable else 0 for key in seed}
+    indexes = {**dict.fromkeys(candidates, 0), **seed}
+    if any(_pip_recipe_proof(candidates, keys, indexes) not in certified[task]
+           for task, keys in task_roots.items()):
+        raise RuntimeError('exploration witness does not cover the published recipe scopes')
+    return seed
+
+
+def choose_certified_pip_assignment(catalog, roots, candidates, task_roots, frozen, certified, *, seed, available, fixed_objects):
+    fixed = {key: 0 for key in candidates.keys() - catalog['candidates'].keys()}
+    relevant = {task: sorted(key for key in _pip_scope_reach(candidates, keys)
+                             if key not in frozen and len(candidates[key]) > 1)
+                for task, keys in task_roots.items()}
+    memo = {task: {} for task in task_roots}
+
+    def recipe_proofs(indexes):
+        indexes = {**fixed, **indexes}
+        chosen = {}
+        for task, keys in task_roots.items():
+            signature = tuple(indexes[key] for key in relevant[task])
+            if signature not in memo[task]:
+                memo[task][signature] = _pip_recipe_proof(candidates, keys, indexes)
+            proof = memo[task][signature]
+            if proof not in certified[task]:
+                return None
+            chosen[task] = proof
+        return chosen
+
+    choices = catalog['candidates']
+    selected = _global_pip_choose(choices, roots, catalog['artifacts'], available, frozen,
+                                  seed=seed, fixed_objects=fixed_objects,
+                                  admissible=lambda indexes: recipe_proofs(indexes) is not None)
+    indexes = {key: choices[key].index(choice) for key, choice in selected.items()}
+    proofs = recipe_proofs({**dict.fromkeys(choices, 0), **indexes})
+    if proofs is None:
+        raise RuntimeError('selected closure assignment has no complete recipe proofs')
+    return indexes, proofs
+
+
+def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen, *, expected_runtime):
+    """Prove every selectable closure and immutable origin before optimization."""
+    groups, candidates, artifacts = (catalog[field] for field in ('groups', 'candidates', 'artifacts'))
+    runtime = catalog['resolver_runtime']
+    if runtime != expected_runtime:
+        raise RuntimeError('Pip exploration resolver runtime differs from the fetch interpreter')
+    origins = dict(inventory['url_index'])
+    for key, group in sorted(groups.items()):
+        target = _coerce_target(group['target'])
+        expected = _pip_group_key(target, group['requirements'], group['constraints'], group['no_deps'],
+                                  group.get('preferred_versions'), runtime)
+        if key != expected:
+            raise RuntimeError('Pip exploration closure key differs from its verified inputs: ' + key + ' != ' + expected)
+        for choice in candidates[key][:1] if key in frozen else candidates[key]:
+            children = set(choice['build_groups'])
+            if set(_global_pip_child_groups(key, group, choice, resolver_runtime=runtime)) != children:
+                raise RuntimeError('Pip exploration build requirements differ from their verified closures')
+            if key in frozen:
+                old = json.loads(published_plans[key])
+                if (set(old.get('build_plans', {})) != children or
+                        any(child not in frozen or hashlib.sha256(published_plans[child]).hexdigest() != sha
+                            for child, sha in old.get('build_plans', {}).items())):
+                    raise RuntimeError('frozen Pip closure has different build plan identities')
+                continue
+            error = choice['error'] if choice['status'] == 'optional-failed' else None
+            if error is not None and group['required']:
+                raise RuntimeError('verified required Pip closure has no solution')
+            # Logical graph validation only requires the child keys. Their
+            # byte identities are bound when the already-proved choices are
+            # projected in child-before-parent order.
+            _pip_plan_data(target, group['requirements'], choice.get('packages', []),
+                           constraints=group['constraints'], no_deps=group['no_deps'],
+                           preferred_versions=group.get('preferred_versions'),
+                           build_plans=dict.fromkeys(children), native_inputs=catalog['native_inputs'],
+                           optional_failed=error, resolver_runtime=runtime)
+            for package in choice.get('packages', []):
+                sha, url = package['sha256'], package['url']
+                artifact = artifacts[sha]
+                if (type(artifact['size']) is not int or artifact['size'] < 0 or url not in artifact['urls']):
+                    raise RuntimeError('selected Pip origin differs from the explored archive')
+                _validate_https_endpoint(url, 'files.pythonhosted.org')
+                if origins.setdefault(url, sha) != sha:
+                    raise RuntimeError('conflicting immutable Pip archive origins during exploration')
+                if sha in inventory['objects']:
+                    expected = {'path': f'objects/sha256/{sha[:2]}/{sha}', 'size': artifact['size'], 'sha256': sha}
+                    if inventory['objects'][sha] != expected:
+                        raise RuntimeError('explored Pip object differs from the sealed inventory')
+
+
+def _fixed_pip_provenance(inventory, groups, frozen):
+    provenance = {category: dict(entries) for category, entries in inventory['provenance'].items()
+                  if category != 'python-exploration'}
+    for category in ('python', 'python-source'):
+        entries = provenance.setdefault(category, {})
+        for key in groups.keys() - frozen:
+            entries.pop(key, None)
+    return provenance
+
+
+def pip_fixed_objects(inventory, catalog, frozen):
+    return {sha for entries in _fixed_pip_provenance(inventory, catalog['groups'], frozen).values()
+            for rows in entries.values() for sha in rows}
+
+
+def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
+    """Construct an exact inventory for one explored assignment."""
+    groups, candidates, artifacts = (catalog[field] for field in ('groups', 'candidates', 'artifacts'))
+    selected = {key: candidates[key][index] for key, index in indexes.items()}
+    edges = {key: set(choice['build_groups']) for key, choice in selected.items()}
+    layers = _global_pip_levels(selected, edges)
+    replaced = {_pip_plan_path(Path('.'), key).as_posix() for key in groups.keys() - frozen}
+    files = {row['path']: row for row in inventory['files'] if row['path'] not in replaced}
+    objects = dict(inventory['objects'])
+    origins = dict(inventory['url_index'])
+    provenance = _fixed_pip_provenance(inventory, groups, frozen)
+    python = provenance['python']
+    sources = provenance['python-source']
+    generated = {}
+    proven = {}
+    for layer in layers:
+        for key in layer:
+            group, choice = groups[key], selected[key]
+            if key in frozen:
+                proven[key] = hashlib.sha256(published_plans[key]).hexdigest()
+                continue
+            packages = choice.get('packages', [])
+            name = _pip_plan_path(Path('.'), key).as_posix()
+            error = choice['error'] if choice['status'] == 'optional-failed' else None
+            plan = _pip_plan_fields(group['target'], group['requirements'], packages, constraints=group['constraints'],
+                                    no_deps=group['no_deps'], preferred_versions=group.get('preferred_versions'),
+                                    build_plans={child: proven[child] for child in edges[key]},
+                                    native_inputs=catalog['native_inputs'], optional_failed=error,
+                                    resolver_runtime=catalog['resolver_runtime'])
+            previous = published_plans.get(key)
+            if previous is not None and json.loads(previous) == plan:
+                raw = previous
+            else:
+                raw = _planned_json(plan)
+                generated[name] = plan
+            proven[key] = hashlib.sha256(raw).hexdigest()
+            files[name] = {'path': name, 'size': len(raw), 'sha256': proven[key]}
+            for package in packages:
+                sha, url = package['sha256'], package['url']
+                artifact = artifacts[sha]
+                path = f'objects/sha256/{sha[:2]}/{sha}'
+                row = {'path': path, 'size': artifact['size'], 'sha256': sha}
+                if objects.setdefault(sha, row) != row or files.setdefault(path, row) != row:
+                    raise RuntimeError('selected Pip object differs from the sealed inventory')
+                if origins.setdefault(url, sha) != sha:
+                    raise RuntimeError('selected Pip URL differs from its sealed object')
+                by_group = python if package['kind'] == 'wheel' else sources
+                entries = by_group.setdefault(key, [])
+                if sha not in entries:
+                    entries.append(sha)
+    retained = {sha for entries in provenance.values() for rows in entries.values() for sha in rows}
+    retired = objects.keys() - retained
+    for sha in retired:
+        files.pop(objects[sha]['path'])
+        del objects[sha]
+    projected = {**inventory, 'objects': objects,
+                 'url_index': {url: sha for url, sha in origins.items() if sha not in retired},
+                 'provenance': {category: entries for category, entries in provenance.items() if entries},
+                 'files': [row for name, row in sorted(files.items())
+                           if not (name.startswith('downloads/') and row['sha256'] in retired)]}
+    if projected == inventory:
+        return inventory, {}
+    return projected, generated
+
+
+def verify_recipe_archives(catalog, archives):
+    """Check archive metadata for exactly the artifacts used to prove recipes."""
+    verified = {}
+    for key, choices in sorted(catalog['candidates'].items()):
+        target = _coerce_target(catalog['groups'][key]['target'])
+        for choice in choices:
+            for row in choice['packages']:
+                sha = row['sha256']
+                if row['kind'] != 'wheel' or sha not in archives:
+                    continue
+                identity = (sha, _target_fingerprint(target), row['name'], row['version'])
+                if identity not in verified:
+                    requirements, extras = _wheel_core_metadata(archives[sha], expected_name=row['name'],
+                                                               expected_version=row['version'], target=target)
+                    verified[identity] = (sorted(normalize_legacy_source_requirement(req) for req in requirements),
+                                          sorted(set(extras)))
+                if verified[identity] != (sorted(row['requirements']), sorted(set(row['provides_extra']))):
+                    raise RuntimeError('wheel metadata differs from exploration: ' + row['filename'])
+
+
+def acquire_pip_groups(pool, groups, *, metadata_only=()):
+    """Prove the baseline and its independent alternatives before acquiring the recipe baseline."""
     ordered = dict(sorted(groups.items()))
     if not ordered:
+        if getattr(pool, 'operation_id', None) is not None:
+            _write_pip_exploration(pool, ordered, {}, {}, ())
         return
     closure_workers, metadata_workers = _pip_worker_controls()
     if (type(closure_workers) is not int or closure_workers < 1
@@ -9767,7 +11036,6 @@ def acquire_pip_groups(pool, groups):
             edges = {}
             frontier = ordered
             all_groups = dict(ordered)
-            alternative_done = 0
             def run(key, group, *, phase, choice=None, preference=None):
                 if _POOL_PROGRESS is not None:
                     _POOL_PROGRESS.closure_activity(1)
@@ -9782,6 +11050,8 @@ def acquire_pip_groups(pool, groups):
                 _pool_progress(stage, before, total, 'closures', details)
                 completed = {}
                 failures = []
+                observations = {}
+                required_native = set()
                 with concurrent.futures.ThreadPoolExecutor(
                         max_workers=min(workers, len(inputs)),
                         thread_name_prefix='verified-pip-'+phase) as executor:
@@ -9795,6 +11065,8 @@ def acquire_pip_groups(pool, groups):
                             completed[key] = _shared_future_result(future)
                             _pool_progress(stage, before + len(completed), total,
                                            'closures', details)
+                        except _native_guest_module().NativeGuestRequired as demand:
+                            _persist_native_observation(pool, 'pip:' + phase + ':' + key, demand, observations, required_native)
                         except BaseException as exc:
                             failures.append((key,exc))
                             for other in futures:
@@ -9802,6 +11074,8 @@ def acquire_pip_groups(pool, groups):
                 if failures:
                     key, exc = min(failures, key=lambda row:row[0])
                     raise RuntimeError('verified pip '+phase+' closure '+key+' failed: '+str(exc)) from exc
+                if observations:
+                    raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
                 return completed
 
             checkpoint = _pip_plan_checkpoint(pool, ordered)
@@ -9813,61 +11087,36 @@ def acquire_pip_groups(pool, groups):
                 baseline = batch(frontier, phase='plan', stage='Pip planning',
                                  before=len(planned), total=len(all_groups),
                                  details='verified Rust metadata')
-                choices = {key:[result] for key,result in baseline.items()}
-                all_visible = {**planned, **baseline}
-                if variants > 1:
-                    hints = {key:hint for key in sorted(frontier)
-                             if (hint := _global_pip_hint(key, all_groups[key], all_visible)) is not None}
-                    if hints:
-                        # Each additional solve is a complete, independent and
-                        # audited Rust solution. A preference is never a pin.
-                        for _ in range(1, variants):
-                            alternatives = batch(
-                                hints, phase='plan', stage='Pip alternatives',
-                                before=alternative_done, total=alternative_done + len(hints),
-                                details='verified Rust consolidation', preferences=hints)
-                            alternative_done += len(alternatives)
-                            for key, result in alternatives.items():
-                                if (_global_pip_artifacts(result)
-                                        != _global_pip_artifacts(choices[key][-1])):
-                                    choices[key].append(result)
-                            # Repeating the same preference list yields the same
-                            # deterministic Rust choice: no redundant solves.
-                            break
-                options = {key:([planned[key]] if key in planned else choices[key])
-                           for key in sorted(all_visible)}
-                selected = _global_pip_choose(pool, options, locked=planned)
                 completed_sources = batch(
                     frontier, phase='sources', stage='Pip source evidence',
                     before=len(planned), total=len(all_groups),
-                    details='selected source archives and PEP 517 metadata', choices=selected)
+                    details='baseline source archives and PEP 517 metadata', choices=baseline)
                 for key in sorted(frontier):
                     planned[key] = completed_sources[key]
                 next_frontier = {}
                 for key in sorted(frontier):
-                    children = _global_pip_child_groups(key, all_groups[key], planned[key])
-                    edges[key] = set(children)
-                    for child, info in children.items():
-                        if child == key:
-                            raise RuntimeError('self-referential PEP 517 build requirements')
-                        if child in all_groups:
-                            if (all_groups[child]['target'] != info['target'] or
-                                    all_groups[child]['requirements'] != info['requirements'] or
-                                    all_groups[child]['constraints'] != info['constraints'] or
-                                    all_groups[child]['no_deps'] != info['no_deps']):
-                                raise RuntimeError('Pip build closure identity collision')
-                            if not all_groups[child]['required']:
-                                raise RuntimeError('optional Pip closure is mandatory for a build')
-                        else:
-                            all_groups[child] = info
-                            next_frontier[child] = info
+                    edges[key] = set(_pip_build_groups(key, all_groups, planned[key], next_frontier))
                 frontier = next_frontier
             layers = _global_pip_levels(all_groups, edges)
-            _publish_pip_materialization_plan(pool, ordered, planned, all_groups, edges, checkpoint)
+            children = set().union(*edges.values())
+            deferred = {key: planned[key] for key in (set(metadata_only) & planned.keys()) - children
+                        if planned[key]['status'] == 'planned' and not edges[key]
+                        and all(row['kind'] == 'wheel' and type(row.get('download_size')) is int
+                                for row in planned[key]['packages'])}
+            pool._metadata_only_pip = deferred
+            _publish_pip_materialization_plan(pool, ordered, planned, all_groups, edges, checkpoint, deferred=deferred)
+            baseline_total = len(all_groups) - len(deferred)
+            candidates = _discover_pip_alternatives(all_groups, planned, edges, batch, variants)
+            _compile_alternate_pip_sources(all_groups, planned, candidates, batch)
+            if getattr(pool, 'operation_id', None) is not None:
+                _write_pip_exploration(pool, ordered, all_groups, candidates, planned, deferred=deferred)
             done = 0
             for layer in layers:
+                layer = [key for key in layer if key not in deferred]
+                if not layer:
+                    continue
                 batch(layer, phase='publish', stage='Pip materialization',
-                      before=done, total=len(all_groups),
+                      before=done, total=baseline_total,
                       details='shared SHA-256 artifacts', choices=planned)
                 done += len(layer)
             if _POOL_PROGRESS is not None:
@@ -10261,11 +11510,11 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
                 if not optional or not isinstance(failed,str):
                     raise ValueError('failure marker on required closure')
                 return
-            dependencies = _read_pip_plan_tree(stage, key)
+            dependencies = _read_pip_plan_tree(stage, key, native_inputs=getattr(pool, 'native_inputs', None))
             for completed in dependencies.values():
-                for sha in _pip_plan_artifact_shas(completed):
-                    if sha not in pool.links:
-                        raise ValueError('unregistered build/runtime artifact '+sha)
+                for artifact in completed['packages']:
+                    if artifact['sha256'] not in pool.links:
+                        raise ValueError('unregistered build/runtime artifact ' + artifact['sha256'])
             validated_pip.update(dependencies)
             for artifact in closure.get('files',[]):
                 if artifact.get('sha256') not in pool.links:
@@ -10290,8 +11539,12 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
         if primary is not None and primary not in plan.get('pip_steps',[]):
             reject(logical,'primary pip closure is not referenced by pip_steps')
         for key in plan.get('pip_steps',[]):validate_pip(logical,key,optional=False)
-        for key in plan.get('environment_pip_steps',[]):validate_pip(logical,key,optional=False)
+        for key in plan.get('environment_pip_steps',[]):
+            if key not in getattr(pool, '_metadata_only_pip', {}) or _pip_plan_path(stage, key).exists():
+                validate_pip(logical,key,optional=False)
         for key in plan.get('pip_optional_steps',[]):validate_pip(logical,key,optional=True)
+        for key in plan.get('pip_build_steps',[]):validate_pip(logical,key,optional=False)
+        for key in plan.get('vcs_pip_steps',[]):validate_pip(logical,key,optional=True)
 
     # The template builder consumes every retained plan, including closures
     # discovered by local/VCS build hooks that have no direct task pip step.
@@ -10353,7 +11606,12 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
             providers = discovery['providers']
             if discovery.get('scope') == 'target-native-observations':
                 requests = _native_requirement_paths(discovery['candidate_paths'])
-                if (discovery.get('schema') != 2 or set(providers) != set(requests)
+                unavailable = _native_requirement_paths(discovery.get('unavailable', {}))
+                if (discovery.get('schema') != 2 or set(providers) & set(unavailable)
+                        or set(providers) | set(unavailable) != set(requests)
+                        or any(requests.get(key) != paths for key, paths in unavailable.items())
+                        or (unavailable and (not discovery.get('contents_indexes')
+                            or unavailable != getattr(pool, 'native_unavailable', {})))
                         or sorted(providers) != discovery['missing']
                         or any(row.get('observed_paths') != requests[key] or not set(row['paths']) <= set(requests[key])
                                for key, row in providers.items())):
@@ -10497,48 +11755,69 @@ def _write_apt_policy(stage, base, direct, suppressed):
         'upstream_base_packages': sorted(base), 'recipe_packages': sorted(direct)}, sort_keys=True, indent=2)+'\n')
 
 
-def _apt_repair_inventory(pool, previous, operation_id):
-    stage=pool.stage
-    retained_provenance={key:value for key,value in previous['provenance'].items() if key!='apt'}
-    retained_shas={sha for groups in retained_provenance.values() for hashes in groups.values() for sha in hashes}
-    objects={sha:previous['objects'][sha] for sha in retained_shas}
-    for sha,row in pool.links.items():
-        if sha in objects and objects[sha]!=row:
-            raise RuntimeError('APT repair object identity conflict')
-        objects[sha]=row
-    provenance={**retained_provenance,**pool.provenance}
-    urls={url:sha for url,sha in previous['url_index'].items() if sha in retained_shas}
-    urls.update(pool.by_url)
-    _POOL_PROGRESS.close_volume(objects)
-    _pool_progress('Dependency acquisition complete',force=True)
-    _POOL_PROGRESS.progress_path=None
-    files={}
-    for path in sorted(stage.rglob('*')):
-        if path.is_symlink():raise RuntimeError('unsafe APT repair output')
-        if path.is_file():
-            relative=path.relative_to(stage).as_posix()
-            files[relative]={'path':relative,'size':path.stat().st_size,'sha256':digest(path)}
-    for row in previous['files']:
-        relative=row['path']
-        if (relative in files or relative.startswith('apt/') or relative in ('metadata/apt-closure.json', 'metadata/apt-policy.json',
-                                 'metadata/native-pip-inspection.json', 'metadata/fetch-progress.json')
-                or relative.startswith('objects/sha256/') and row['sha256'] not in retained_shas
-                or relative.startswith('downloads/') and row['sha256'] not in retained_shas):
+def _restore_explored_apt(pool, donor, evidence):
+    """Reuse a signed APT transaction with identical acquisition inputs."""
+    inventory = json.loads((donor / 'inventory.json').read_bytes())
+    if inventory['operation_id'] != pool.operation_id or inventory.get('complete') is not True:
+        return False
+    files = {row['path']: row for row in inventory['files']}
+    identity_name = 'metadata/apt-exploration-inputs.json'
+    if identity_name not in files:
+        return False
+
+    def metadata(name):
+        path = donor / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError('unsafe sealed APT exploration evidence: ' + name)
+        raw = path.read_bytes()
+        if len(raw) != files[name]['size'] or hashlib.sha256(raw).hexdigest() != files[name]['sha256']:
+            raise RuntimeError('sealed APT exploration evidence changed: ' + name)
+        return raw
+
+    if json.loads(metadata(identity_name)) != evidence:
+        return False
+    closure_name = 'metadata/apt-closure.json'
+    closure_raw = metadata(closure_name)
+    closure = json.loads(closure_raw)
+    expected = {row['sha256'] for row in closure['resolved']}
+    observed = set()
+    for name, row in files.items():
+        relative = Path(name)
+        if relative.parent not in (Path('apt/archives'), Path('apt/isolated')) or relative.suffix != '.deb':
             continue
-        files[relative]=row
-    summary={**previous,'operation_id':operation_id,'objects':objects,'provenance':provenance,
-             'url_index':urls,'files':sorted(files.values(),key=lambda row:row['path'])}
-    write_new(stage/'inventory.json',json.dumps(summary,sort_keys=True,indent=2)+'\n')
+        sha = row['sha256']
+        cas = pool.objects / sha[:2] / sha
+        if sha not in expected or pool.verify_object(sha) != row['size']:
+            raise RuntimeError('sealed APT archive differs from transaction')
+        destination = pool.stage / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with _registered_operation('restore verified APT archive'):
+            if relative.parent.name == 'isolated':
+                pool.link_verified_object(sha, destination)
+            else:
+                shutil.copyfile(cas, destination)
+        observed.add(sha)
+    if observed != expected:
+        raise RuntimeError('sealed APT transaction lacks its archive inventory')
+    apt_shas = set()
+    for identity, hashes in inventory['provenance']['apt'].items():
+        for sha in hashes:
+            pool.reference(sha, 'apt', identity, pool.verify_object(sha))
+            apt_shas.add(sha)
+    pool.by_url.update({url: sha for url, sha in inventory['url_index'].items() if sha in apt_shas})
+    write_new(pool.stage / closure_name, closure_raw)
+    return True
 
 
 def main(argv=None):
-    global _POOL_PROGRESS, _OPERATION_EVENT_FD, _NATIVE_STAGE, _NATIVE_APT_INPUTS
+    global _POOL_PROGRESS, _OPERATION_EVENT_FD, _NATIVE_STAGE
     p=argparse.ArgumentParser()
     p.add_argument('--repo-root',required=True,type=Path)
     p.add_argument('--stage',required=True,type=Path)
     p.add_argument('--operation-id',required=True)
     p.add_argument('--operation-events-fd', required=True, type=int)
     p.add_argument('--reuse-from',type=Path)
+    p.add_argument('--reuse-sealed-from', type=Path)
     p.add_argument('--reuse-apt-from',type=Path,action='append',default=[])
     p.add_argument('--network-rx-baseline',required=True,type=json.loads)
     args=p.parse_args(argv)
@@ -10560,7 +11839,12 @@ def main(argv=None):
     request_file = repo_root/'native-requests.json'
     if request_file.is_symlink() or not request_file.is_file() or request_file.stat().st_uid != 0 or request_file.stat().st_mode & 0o222:
         raise RuntimeError('unsealed native requirement input')
-    native_requests = _native_requirement_paths(json.loads(request_file.read_bytes()))
+    request_batch = json.loads(request_file.read_bytes())
+    if set(request_batch) != {'requirements', 'optional'}:
+        raise RuntimeError('invalid sealed native lookup batch')
+    request_batch = _native_request_batch(**request_batch)
+    native_requests = request_batch['requirements']
+    native_optional = request_batch['optional']
     adapter=repo_root/'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
     pins=json.loads((adapter/'pins.json').read_bytes())
     if digest(adapter/'contract.json')!=pins['contract_sha256']:
@@ -10592,7 +11876,7 @@ def main(argv=None):
     _pool_progress('Verified recovery')
     verified=set()
     if args.reuse_from is not None:
-        verified=salvage_verified_stage(args.reuse_from,stage,conda_artifacts=conda_lock['artifacts'], reuse_plans=False)
+        verified=salvage_verified_stage(args.reuse_from,stage,conda_artifacts=_conda_abi_module().historical_artifacts(conda_lock), reuse_plans=False)
     pool=Pool(stage)
     retained_urls = stage/'retained-urls.json'
     if retained_urls.exists():
@@ -10604,6 +11888,14 @@ def main(argv=None):
         retained_urls.unlink()
     pool.operation_id = args.operation_id
     pool.resume_from = args.reuse_from
+    pool.checkpoint_sources = tuple(dict.fromkeys(path for path in (
+        args.reuse_from, args.reuse_sealed_from, *reversed(apt_reuse_sources)) if path is not None))
+    if args.reuse_sealed_from is not None:
+        sealed = args.reuse_sealed_from
+        if (sealed.parent != stage.parent or sealed == stage or sealed.is_symlink()
+                or not sealed.is_dir() or sealed.stat().st_uid != 0 or sealed.stat().st_mode & 0o222):
+            raise RuntimeError('invalid broker-admitted exploration donor')
+        verified.update(json.loads((sealed / 'inventory.json').read_bytes())['objects'])
     pool.apt_reuse_sources = apt_reuse_sources
     pool.download_budget = budget
     pool.conda_lock=conda_lock
@@ -10615,8 +11907,25 @@ def main(argv=None):
     pool.verified_objects.update(verified)
     grouped=defaultdict(set)
     for task in tasks.values():grouped[task['repo']].add(task['base_commit'])
-    mirrors,version_refs=_acquire_git_mirrors(
-        stage,grouped,label='git',freeze_version_refs=True)
+    git_checkpoint = Path('metadata/git-version-refs.json')
+    source_stage = args.reuse_from if args.reuse_from is not None else args.reuse_sealed_from
+    git_inputs = {repo: sorted(commits) for repo, commits in sorted(grouped.items())}
+    retained_refs = None
+    if source_stage is not None:
+        checkpoint = source_stage / git_checkpoint
+        if checkpoint.is_symlink() or not checkpoint.resolve().is_relative_to(source_stage.resolve()):
+            raise RuntimeError('unsafe retained Git version checkpoint')
+        if checkpoint.is_file():
+            frozen = json.loads(checkpoint.read_bytes())
+            if frozen['inputs'] == git_inputs:
+                retained_refs = frozen['refs']
+        elif source_stage == args.reuse_sealed_from:
+            published = json.loads((source_stage / 'inventory.json').read_bytes())['git_plan']
+            if {repo: row['commits'] for repo, row in published.items()} == git_inputs:
+                retained_refs = {repo: row['version_refs'] for repo, row in published.items()}
+    mirrors, version_refs = _acquire_git_mirrors(
+        stage, grouped, label='git', freeze_version_refs=True, retained_refs=retained_refs)
+    write_new(stage / git_checkpoint, json.dumps({'inputs': git_inputs, 'refs': version_refs}, sort_keys=True))
     gitplan={repo:{'commits':sorted(commits),'submodules':{},
                    'version_refs':version_refs[repo]}
              for repo,commits in sorted(grouped.items())}
@@ -10640,17 +11949,11 @@ def main(argv=None):
     _acquire_nested_submodules(stage, gitplan)
     # Git files must not be linked to CAS while Git may still mutate refs.
     envplan={};requirements_by_env=defaultdict(set);vcs=set()
-    vcs_by_env=defaultdict(set);environment_pip_target={}
-    # Lock validation supplies transaction identities without downloading its
-    # archive corpus. Static recipes and Python closures must be inspected first.
+    vcs_by_env=defaultdict(set);environment_pip_phases=set()
+    # The historical lock supplies transaction keys and recipe minors, not the
+    # exact interpreter that will survive Conda ABI exploration.
     conda_transaction_plan={env:[item['key'] for item in row['transactions']]
                             for env,row in conda_lock['environments'].items()}
-    target_model=_target_environment_module()
-    transaction_targets=target_model.locked_conda_targets(conda_lock,base_target=golden_target)
-    base_target_by_env={};final_target_by_env={}
-    for env,row in conda_lock['environments'].items():
-        base_target_by_env[env]=transaction_targets[row['transactions'][0]['key']]
-        final_target_by_env[env]=transaction_targets[row['transactions'][-1]['key']]
     _pool_progress('Conda recipe analysis',0,len(environments),'environments')
     for i,(env,entry) in enumerate(sorted(environments.items()),1):
         script=entry['original_script']
@@ -10671,7 +11974,7 @@ def main(argv=None):
             if conda_expected_transaction_keys(env,script)!=conda_transaction_plan[env]:
                 raise RuntimeError('locked Conda transaction shape differs: '+env)
             if pips:
-                environment_pip_target[env]=base_target_by_env[env]
+                environment_pip_phases.add(env)
         else:
             direct=conda_direct_specs(script)
             if not direct:
@@ -10699,18 +12002,10 @@ def main(argv=None):
     ordered_tasks=sorted(tasks.items())
     static_workers=min(_acquisition_workers(),len(ordered_tasks))
     source_cache=_StaticGitReadCache(static_workers)
-    _pool_progress('Static task analysis',0,len(ordered_tasks),'recipes')
-
-    def analyze_static_task(item, native_metadata=None):
+    def static_task_inputs(item):
         logical,task=item
-        # The existing recipe evaluator below is preserved verbatim except for
-        # isolated mutable accumulators, Git cache access and native isolation.
-        task_plan={};groups={};apt_requested=set();apt_upgrade_tasks=set();vcs=set()
         own_issues=[]
-        def issue(where,description):
-            own_issues.append(f'{where}: {description}')
         repo=task['repo'];commit=task['base_commit'];mirror=mirrors[repo]
-        version=envplan[task['env_hash']]
         commands=list(task['repo_script_list'])
         spec=specs_table[repo.lower()][task['version']]
         # Installation-relevant evaluator commands are public pinned spec data;
@@ -10724,7 +12019,30 @@ def main(argv=None):
                 try:
                     makefile=get_file('Makefile',required=True)
                     commands.extend(make_commands(makefile,match.group(1)))
-                except (ValueError,RuntimeError) as exc:issue(logical,str(exc))
+                except (ValueError,RuntimeError) as exc:own_issues.append(f'{logical}: {exc}')
+        apt_requested=set();apt_upgrade_tasks=set()
+        try:
+            packages,upgrades=apt_recipe_operations(commands)
+            apt_requested.update(packages)
+            if upgrades:apt_upgrade_tasks.add(logical)
+        except RuntimeError as exc:
+            own_issues.append(f'{logical}: {exc}')
+        for command in commands:
+            if re.search(r'\b(?:curl|wget)\b\s+https?://',command):
+                own_issues.append(logical+': shell download needs explicit pinned hash: '+command[:90])
+        return logical, (commands, apt_requested, apt_upgrade_tasks, own_issues)
+
+    def analyze_static_task(item, native_metadata=None):
+        logical,task=item
+        task_plan={};groups={};vcs=set()
+        commands, apt_requested, apt_upgrade_tasks, input_issues = task_inputs[logical]
+        own_issues=list(input_issues)
+        def issue(where,description):
+            own_issues.append(f'{where}: {description}')
+        repo=task['repo'];commit=task['base_commit'];mirror=mirrors[repo]
+        version=envplan[task['env_hash']]
+        get_file = lambda path,required=False: transformed_source(
+            repo, path, source_cache.read(mirror,commit,path,required=required), commands)
         env_hash=task['env_hash'];task_target=final_target_by_env[env_hash]
         env_pip_target=environment_pip_target.get(env_hash,task_target)
         env_requirements=set(requirements_by_env[env_hash]);env_vcs=set(vcs_by_env[env_hash])
@@ -10739,7 +12057,7 @@ def main(argv=None):
                 return set(),set()
             if logical not in native_metadata:
                 raise RuntimeError('native metadata result missing for '+logical)
-            dependencies,remote=native_metadata[logical]
+            dependencies,remote,_=native_metadata[logical]
             return set(dependencies),set(remote)
         explicit,reqfiles,_external,problems,extras,constraint_files,steps=pip_commands(commands)
         inline_constraints = set()
@@ -10804,8 +12122,10 @@ def main(argv=None):
             else:task_steps.append(key)
             return key
 
+        build_steps = set(native_metadata[logical][2]) if native_metadata and logical in native_metadata else set()
         if static_build_roots:
             build_key = pip_group_key(task_target, static_build_roots)
+            build_steps.add(build_key)
             groups.setdefault(build_key, {
                 'target': task_target.as_dict(),
                 'requirements': list(static_build_roots),
@@ -10887,12 +12207,6 @@ def main(argv=None):
                     for name in names:historical_pins.pop(name,None)
                 historical_pins.update(present)
 
-        try:
-            packages,upgrades=apt_recipe_operations(commands)
-            apt_requested.update(packages)
-            if upgrades:apt_upgrade_tasks.add(logical)
-        except RuntimeError as exc:
-            issue(logical,str(exc))
         for command in commands:
             for match in re.finditer(r'\bpipx\s+install\s+([\w.-]+)',command):
                 # pipx creates its application venv from Kali's system Python,
@@ -10901,8 +12215,6 @@ def main(argv=None):
                          resolver_target=golden_target)
             if re.search(r'\bpdm\s+add\s+pre-commit',command):
                 register({'pre-commit'},set(),'pdm-add')
-            if re.search(r'\b(?:curl|wget)\b\s+https?://',command):
-                issue(logical,'shell download needs explicit pinned hash: '+command[:90])
 
         primary=register(reqs,set(),'declarative-project-metadata')
         normalized_vcs={vcs_reference(item) or item for item in vcs_task}
@@ -10922,6 +12234,8 @@ def main(argv=None):
                             'environment_pip_target':env_pip_target.as_dict(),
                             'pip_plan':primary,'pip_steps':task_steps,
                             'environment_pip_steps':environment_steps,
+                            'pip_build_steps':sorted(build_steps),
+                            'vcs_pip_steps':[],
                             'pip_optional_steps':optional_steps,
                             'pip_optional_skips':optional_skips,
                             'vcs':sorted(required_vcs),
@@ -10936,36 +12250,39 @@ def main(argv=None):
         return (logical,task_plan[logical],groups,apt_requested,
                 apt_upgrade_tasks,vcs,own_issues,request)
 
-    # The first pass performs only local Git/file/recipe analysis. It cannot
-    # download Conda, install Python or invoke a PEP 517 backend. Reject known
-    # static errors before beginning any native metadata acquisition.
-    with _static_task_completions(ordered_tasks,static_workers,analyze_static_task) as results:
-        static_results=list(results)
-    static_issues=sorted({issue for result in static_results for issue in result[6]})
+    # Expand the exact recipe commands once and derive the target-independent
+    # APT policy before materializing any interpreter.
+    _pool_progress('Static APT recipe analysis',0,len(ordered_tasks),'recipes')
+    with _static_task_completions(ordered_tasks, static_workers, static_task_inputs,
+                                  stage='Static APT recipe analysis') as results:
+        task_inputs=dict(results)
+    static_issues=sorted({issue for row in task_inputs.values() for issue in row[3]})
     if static_issues:
         write_new(stage/'metadata'/'static-errors.json',json.dumps(static_issues,indent=2))
         for issue in static_issues:
             print('[pool] static issue: '+issue,file=sys.stderr,flush=True)
-        raise RuntimeError('static dependency analysis rejected before native resolution: '
+        raise RuntimeError('static APT recipe analysis rejected: '
                            +str(len(static_issues))+' issue(s); first: '+static_issues[0])
 
     # APT roots are independent of dynamic Python metadata. Resolve and install
     # them before any package backend is executed in the target.
     base_roots, environment_roots = _declared_apt_roots(adapter, pins, environments)
-    direct_roots = environment_roots | {name for result in static_results for name in result[3]}
+    direct_roots = environment_roots | {name for row in task_inputs.values() for name in row[1]}
     early_roots = base_roots | direct_roots
-    early_suppressed = {task for result in static_results for task in result[4]}
+    early_suppressed = {task for row in task_inputs.values() for task in row[2]}
     _write_apt_policy(stage, base_roots, direct_roots, early_suppressed)
+    apt_inputs = {'native_requests': native_requests, 'native_optional': native_optional, 'declared': sorted(early_roots),
+                  'base_roots': sorted(base_roots - direct_roots),
+                  'status_sha256': digest(repo_root / 'golden-dpkg-status')}
     _pool_progress('Signed Kali APT resolution', details=f'{len(early_roots)} declared packages')
-    apt_closure(pool, early_roots, native_requests=native_requests, base_roots=base_roots-direct_roots)
+    if args.reuse_sealed_from is None or not _restore_explored_apt(pool, args.reuse_sealed_from, apt_inputs):
+        apt_closure(pool, early_roots, native_requests=native_requests, native_optional=native_optional, base_roots=base_roots-direct_roots)
+    write_new(stage / 'metadata/apt-exploration-inputs.json', json.dumps(apt_inputs, sort_keys=True))
     closure = json.loads((stage/'metadata/apt-closure.json').read_bytes())
-    _NATIVE_APT_INPUTS = hashlib.sha256(json.dumps({
-        'golden': closure['golden_dpkg_status_sha256'],
-        'resolved': sorted(closure['resolved'], key=lambda row: (row['package'], row['architecture'], row['version'], row['sha256']))},
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    _resolver_runtime_identity.cache_clear()
-    if args.reuse_from is not None:
-        salvage_pip_plans(args.reuse_from, stage, verified)
+    pool.native_unavailable = _native_requirement_paths(closure.get('native_discovery', {}).get('unavailable', {}))
+    if (not pool.native_unavailable.keys() <= set(native_optional)
+            or any(native_requests.get(key) != paths for key, paths in pool.native_unavailable.items())):
+        raise RuntimeError('signed APT lookup rejected a mandatory requirement')
     _pool_progress('Target metadata guest APT installation')
     runtime = _native_pool_runtime(pool)
     apt_input = runtime['root'] / 'apt-input'
@@ -10984,33 +12301,67 @@ def main(argv=None):
     write_new(apt_input/'acquired.json', json.dumps({'requested':closure['requested'],
         'artifacts':records, 'native_headers':closure.get('native_discovery',{}).get('providers',{})}, sort_keys=True))
     pool.native_guest.run([apt_input], runtime, install_apt=True)
+    conda_lock = pool.conda_lock = _explore_conda_abi(pool, conda_lock_sha256, closure, environments, runtime)
+    transaction_targets = _target_environment_module().locked_conda_targets(conda_lock,base_target=golden_target)
+    base_target_by_env={};final_target_by_env={}
+    for env,row in conda_lock['environments'].items():
+        base_target_by_env[env]=transaction_targets[row['transactions'][0]['key']]
+        final_target_by_env[env]=transaction_targets[row['transactions'][-1]['key']]
+    environment_pip_target={env:base_target_by_env[env] for env in environment_pip_phases}
+    # Static marker evaluation, wheel tags and checkpoint identities must use
+    # the selected interpreter, including its exact patch version and archive.
+    def analyze_certified_task(item):
+        env=item[1]['env_hash']
+        final=final_target_by_env[env]
+        return _explore_static_task(pool, item, analyze_static_task,
+                                    targets=(final, environment_pip_target.get(env,final)))
+    _pool_progress('Static task analysis',0,len(ordered_tasks),'recipes')
+    with _static_task_completions(ordered_tasks, static_workers, analyze_certified_task) as results:
+        static_results=list(results)
+    static_issues=sorted({issue for result in static_results for issue in result[6]})
+    if static_issues:
+        write_new(stage/'metadata'/'static-errors.json',json.dumps(static_issues,indent=2))
+        for issue in static_issues:
+            print('[pool] static issue: '+issue,file=sys.stderr,flush=True)
+        raise RuntimeError('static dependency analysis rejected before Pip resolution: '
+                           +str(len(static_issues))+' issue(s); first: '+static_issues[0])
+    pool.native_inputs = _metadata_apt_inputs(pool, closure, [golden_target, *transaction_targets.values()])
+    for retained in pool.checkpoint_sources:
+        salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs)
     requests={result[0]:result[7] for result in static_results if result[7] is not None}
     native_metadata={}
+    observations = {}
+    required_native = set()
     if requests:
         _pool_progress('Native project metadata',0,len(requests),'projects')
         def resolve_native(item):
             logical,(target,mirror,commit,commands,extras)=item
+            build_steps = set()
             requirements,remote=_static_native_local_metadata(
                 pool,target,mirror,commit,commands,extras,task_id=logical,
-                defer_build_closures=True)
-            return logical,(requirements,remote)
+                defer_build_closures=True,build_roots=build_steps)
+            return logical,(requirements,remote,build_steps)
         with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(static_workers,len(requests)),
                 thread_name_prefix='native-project-metadata') as executor:
             pending={executor.submit(resolve_native,item):item[0]
                      for item in sorted(requests.items())}
             for future in _bounded_completed(pending):
-                logical,value=_shared_future_result(future)
-                native_metadata[logical]=value
+                try:
+                    logical, value = _shared_future_result(future)
+                except _native_guest_module().NativeGuestRequired as demand:
+                    _persist_native_observation(pool, 'project:' + pending[future], demand, observations, required_native)
+                    continue
+                native_metadata[logical] = value
                 _pool_progress('Native project metadata',len(native_metadata),
                                len(requests),'projects')
 
-    # Assemble the final task plans only after exact dynamic roots have been
-    # discovered. This local pass does no Conda/Pip network or backend work.
-    _pool_progress('Dependency plan assembly',0,len(ordered_tasks),'recipes')
+    ready_tasks = [item for item in ordered_tasks if item[0] not in requests or item[0] in native_metadata]
+    _pool_progress('Dependency plan assembly', 0, len(ready_tasks), 'recipes')
+    static_by_task = {result[0]: result for result in static_results}
     with _static_task_completions(
-            ordered_tasks,static_workers,
-            lambda item:analyze_static_task(item,native_metadata),
+            ready_tasks,static_workers,
+            lambda item: (analyze_static_task(item, native_metadata) if item[0] in requests else static_by_task[item[0]]),
             stage='Dependency plan assembly') as results:
         for result in results:
             _merge_static_task_result(result,task_plan,groups,apt_requested,
@@ -11025,14 +12376,17 @@ def main(argv=None):
             print('[pool] static issue: '+issue,file=sys.stderr,flush=True)
         raise RuntimeError('static dependency closure rejected before network resolution: '
                            +str(len(static_issues))+' issue(s); first: '+static_issues[0])
-    if apt_requested | environment_roots != direct_roots or apt_upgrade_tasks != early_suppressed:
+    if (not apt_requested | environment_roots <= direct_roots or not apt_upgrade_tasks <= early_suppressed
+            or not observations and (apt_requested | environment_roots != direct_roots
+                                     or apt_upgrade_tasks != early_suppressed)):
         raise RuntimeError('native metadata changed the authenticated static APT policy')
-    # Every locked Conda archive has an immutable SHA and URL, so its volume
-    # can be measured independently of Pip/VCS discovery and without downloading it.
-    conda_entries={sha:(item['url'],stage/'downloads'/('conda-'+sha))
-                   for sha,item in conda_lock['artifacts'].items()}
-    pool.conda_volume=_locked_conda_volume(pool,conda_entries)
-    acquire_pip_groups(pool,groups)
+    try:
+        environment = {key for plan in task_plan.values() for key in plan['environment_pip_steps']}
+        recipe = {key for plan in task_plan.values()
+                  for field in ('pip_steps', 'pip_optional_steps', 'pip_build_steps') for key in plan[field]}
+        acquire_pip_groups(pool, groups, metadata_only=environment - recipe)
+    except _native_guest_module().NativeGuestRequired as demand:
+        _persist_native_observation(pool, 'pip:closure-batch', demand, observations, required_native)
     # Pin VCS inputs, resolve metadata from pyproject/setup.cfg/setup.py, and
     # propagate nested VCS references only to tasks that depend on them.
     vcs_frozen={};vcs_optional_failures={};vcs_npm_required=set()
@@ -11068,6 +12422,14 @@ def main(argv=None):
         repo_ref=repo_ref.removesuffix('.git')
         if parsed.scheme!='https' or parsed.hostname!='github.com' or not REPO.fullmatch(repo_ref):
             vcs_failure('unsupported source');continue
+        reference_id = hashlib.sha256(json.dumps([pool.operation_id, value]).encode()).hexdigest()
+        pin_checkpoint = Path('metadata/vcs-pins') / (reference_id + '.json')
+        previous_pin = _native_checkpoint(pool, pin_checkpoint)
+        if previous_pin is not None:
+            if (previous_pin['source'] != value or not COMMIT.fullmatch(previous_pin['commit'])
+                    or pinned is not None and not previous_pin['commit'].startswith(pinned)):
+                raise RuntimeError('retained VCS pin differs from source ' + value)
+            pinned = previous_pin['commit']
         if pinned and not COMMIT.fullmatch(pinned):
             if not re.fullmatch(r'[a-f0-9]{7,39}',pinned):
                 vcs_failure('unresolved Git ref');continue
@@ -11092,6 +12454,8 @@ def main(argv=None):
             pinned=match.group(1)
         try:
             folder=ensure_commit(stage,repo_ref,pinned,label='git-extra')
+            if not (stage / pin_checkpoint).is_file():
+                write_new(stage / pin_checkpoint, json.dumps({'source': value, 'commit': pinned}, sort_keys=True))
             required_dependants=set(vcs_required_tasks[value])
             optional_dependants=set(vcs_optional_tasks[value])
             def ref_targets(logical,ref):
@@ -11107,10 +12471,19 @@ def main(argv=None):
             if not relevant:
                 raise RuntimeError('VCS source has no target interpreter identity')
             deps_by_target={};nested_by_target={}
+            blocked = False
             for fingerprint,target in sorted(relevant.items()):
-                deps,nested = _native_local_metadata(pool,target,folder,pinned,[],())
-                deps_by_target[fingerprint]=(target,deps)
+                build_steps = set()
+                try:
+                    deps, nested = _native_local_metadata(pool, target, folder, pinned, [], (), build_roots=build_steps)
+                except _native_guest_module().NativeGuestRequired as demand:
+                    _persist_native_observation(pool, 'vcs:' + value + ':' + fingerprint, demand, observations, required_native)
+                    blocked = True
+                    continue
+                deps_by_target[fingerprint]=(target,deps,build_steps)
                 nested_by_target[fingerprint]=(target,nested)
+            if blocked:
+                continue
             vcs_frozen[value]=pinned
             for fingerprint,(target,nested) in nested_by_target.items():
                 for remote in nested:
@@ -11134,17 +12507,21 @@ def main(argv=None):
                         if target.as_dict() not in rows:rows.append(target.as_dict())
                         rows.sort(key=lambda row:_target_fingerprint(row))
                     if normalized not in vcs_frozen:pending.add(normalized)
-            for fingerprint,(target,deps) in sorted(deps_by_target.items()):
-                if not deps:continue
-                key=pip_group_key(target,deps)
-                required_for_target=any(fingerprint in ref_targets(item,value)
-                                        for item in required_dependants)
-                outcome=acquire_pip_group(pool,key,{
-                    'target':target.as_dict(),'requirements':sorted(deps),'constraints':[],
-                    'no_deps':False,'required':required_for_target,
-                    'tasks':sorted(required_dependants|optional_dependants),'steps':['VCS '+value]})
-                if outcome=='optional-failed':
-                    vcs_optional_failures[value]='optional VCS transitive solve unavailable'
+            for fingerprint,(target,deps,build_steps) in sorted(deps_by_target.items()):
+                dependants = {task for task in required_dependants | optional_dependants
+                              if fingerprint in ref_targets(task, value)}
+                if deps:
+                    key=pip_group_key(target,deps)
+                    outcome=acquire_pip_group(pool,key,{
+                        'target':target.as_dict(),'requirements':sorted(deps),'constraints':[],
+                        'no_deps':False,'required':bool(required_dependants & dependants),
+                        'tasks':sorted(dependants),'steps':['VCS '+value]})
+                    build_steps.add(key)
+                    if outcome=='optional-failed':
+                        vcs_optional_failures[value]='optional VCS transitive solve unavailable'
+                for task in dependants:
+                    plan = task_plan[task]
+                    plan['vcs_pip_steps'] = sorted(set(plan['vcs_pip_steps']) | build_steps)
             setup_source=git_file(folder,pinned,'setup.py') or ''
             if re.search(r'check_call\(\s*\[\s*["\']npm["\']\s*,\s*["\']install["\']',setup_source):
                 vcs_npm_required.add(value)
@@ -11153,6 +12530,9 @@ def main(argv=None):
                     if required_dependants:
                         raise RuntimeError('VCS npm closure: '+str(exc)) from exc
                     vcs_optional_failures[value]='optional VCS npm closure unavailable: '+str(exc)
+        except _native_guest_module().NativeGuestRequired as demand:
+            vcs_frozen.pop(value, None)
+            _persist_native_observation(pool, 'vcs:closure:' + value, demand, observations, required_native)
         except (RuntimeError,subprocess.CalledProcessError,OSError,ValueError) as exc:
             # Do not retain a freeze proof for a source whose required closure
             # could not be inspected. Optional `|| true` sources may fail exactly
@@ -11210,6 +12590,8 @@ def main(argv=None):
     acquired_transactions,_locked_base_python=acquire_locked_conda(pool,conda_lock)
     if acquired_transactions!=conda_transaction_plan:
         raise RuntimeError('acquired Conda transaction identities differ from prevalidated lock')
+    if observations:
+        raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
     _native_close(pool)
     with (Path(__file__).resolve().parents[1] / 'config/preparation.toml').open('rb') as stream:
         bootstrap=tomllib.load(stream)['bootstrap']
@@ -11233,10 +12615,52 @@ def main(argv=None):
                     conda_lock_sha256=conda_lock_sha256)
 
 
+def execute_locked_acquisition(argv):
+    """Run only the transfer portion of a broker-sealed acquisition plan."""
+    global _OPERATION_EVENT_FD
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--plan-fd', required=True, type=int)
+    parser.add_argument('--plan-sha256', required=True)
+    parser.add_argument('--stage', required=True, type=Path)
+    parser.add_argument('--operation-events-fd', required=True, type=int)
+    args = parser.parse_args(argv)
+    if os.geteuid() == 0:
+        raise RuntimeError('refusing privileged acquisition account')
+    signature = os.fstat(args.plan_fd)
+    if (args.plan_fd <= 2 or not stat.S_ISREG(signature.st_mode)
+            or signature.st_uid != 0 or signature.st_mode & 0o222):
+        raise RuntimeError('locked acquisition requires a sealed manifest descriptor')
+    if args.operation_events_fd <= 2 or not stat.S_ISFIFO(os.fstat(args.operation_events_fd).st_mode):
+        raise RuntimeError('locked acquisition requires a private operation event channel')
+    _OPERATION_EVENT_FD = args.operation_events_fd
+    os.set_inheritable(_OPERATION_EVENT_FD, False)
+    os.set_blocking(_OPERATION_EVENT_FD, False)
+    with os.fdopen(args.plan_fd, 'rb') as stream:
+        raw = stream.read()
+    if hashlib.sha256(raw).hexdigest() != args.plan_sha256:
+        raise RuntimeError('locked acquisition manifest changed')
+    if (args.stage.is_symlink() or not args.stage.is_dir()
+            or args.stage.stat().st_uid != os.geteuid() or args.stage.stat().st_mode & 0o077):
+        raise RuntimeError('locked acquisition lacks a broker-admitted transfer stage')
+    plan = json.loads(raw)
+    if plan.get('schema') != 2:
+        raise RuntimeError('unsupported locked acquisition schema')
+    transport = Path(__file__).resolve().parents[1] / 'shared/gpt_trace_transport/local_templates.py'
+    import runpy
+    module = runpy.run_path(str(transport))
+
+    def transfer(url, path, *, sha, limit):
+        _validate_https_endpoint(url)
+        return fetch(url, path, sha=sha, limit=limit)
+
+    module['acquire_locked_objects'](plan, args.stage, transfer)
+
 def _pool_cli_entry():
     try:
         if sys.argv[1:2] == ['--conda-elementary-run']:
             _conda_elementary_entry()
+        elif sys.argv[1:2] == ['--execute-acquisition']:
+            execute_locked_acquisition(sys.argv[2:])
         else:
             main()
     except _native_guest_module().NativeGuestRequired as exc:
@@ -11245,7 +12669,8 @@ def _pool_cli_entry():
         report = _native_requirement_paths(exc.requirements)
         if not report:
             raise RuntimeError('empty metadata native observation') from exc
-        write_new(_NATIVE_STAGE/'metadata/target-metadata-native.json', json.dumps(report, sort_keys=True))
+        write_new(_NATIVE_STAGE/'metadata/target-metadata-native.json',
+                  json.dumps(_native_request_batch(report, exc.optional), sort_keys=True))
         if _POOL_PROGRESS is not None:
             _POOL_PROGRESS.finish()
         raise SystemExit(_native_guest_module().NATIVE_METADATA_EXIT_CODE)

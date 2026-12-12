@@ -151,9 +151,10 @@ def run(*args, cwd=None, env=None, input=None, elementary=False):
 
 
 SHARED_WARM_CACHE_ROOT = Path("/mnt/gpt-trace-warm-cache")
+COMPILER_HASHES_PATH = Path("/run/gpt-trace-compiler-hashes.json")
 TASK_INPUT_ROOT = Path("/opt/swe-gym-task")
 BUILDER_WHEEL_STORE = TASK_INPUT_ROOT / "wheel-cas"
-TASK_RUNTIME_SCHEMA = 9
+TASK_RUNTIME_SCHEMA = 10
 
 
 def _phase(item, phase, state, elapsed=None):
@@ -286,6 +287,27 @@ def _compiler_conda_closure(prefix, records, executables):
     return dict(sorted(result.items()))
 
 
+def _compiler_command(arguments, ccache):
+    """Normalize our explicit launcher syntax, never a masquerading compiler."""
+    executable = shutil.which(arguments[0])
+    if executable is None:
+        raise RuntimeError('configured target compiler is missing: ' + arguments[0])
+    if os.path.samefile(executable, ccache):
+        # Exports use the explicit ccache executable followed by the actual
+        # compiler and its arguments. Reactivation can retain that export.
+        if Path(executable).name != Path(ccache).name or len(arguments) < 2 or arguments[1].startswith('-'):
+            raise RuntimeError('ambiguous compiler cache launcher: ' + shlex.join(arguments))
+        arguments = arguments[1:]
+        executable = shutil.which(arguments[0])
+        if executable is None:
+            raise RuntimeError('configured target compiler is missing: ' + arguments[0])
+        if os.path.samefile(executable, ccache):
+            raise RuntimeError('nested compiler cache launcher')
+    if Path(executable).name == Path(ccache).name:
+        raise RuntimeError('configured compiler cache launcher differs from the selected executable')
+    return [executable, *arguments[1:]]
+
+
 def compiler_cache_exports():
     shared = _shared_warm_cache()
     if shared is None or not os.environ.get('CONDA_PREFIX'):
@@ -300,7 +322,7 @@ def compiler_cache_exports():
     if folder.is_symlink():
         raise RuntimeError('unsafe shared compiler cache directory')
     folder.mkdir(exist_ok=True)
-    hashes_path = Path('/run/gpt-trace-compiler-hashes.json')
+    hashes_path = COMPILER_HASHES_PATH
     if hashes_path.is_symlink():
         raise RuntimeError('unsafe guest compiler digest cache')
     hashes = json.loads(hashes_path.read_bytes()) if hashes_path.exists() else {}
@@ -349,13 +371,12 @@ def compiler_cache_exports():
             if name == 'CC':
                 raise RuntimeError('target interpreter has no configured C compiler')
             continue
-        executable = shutil.which(arguments[0])
-        if executable is None:
-            raise RuntimeError('configured target compiler is missing: ' + arguments[0])
-        if Path(executable).resolve() == Path(ccache).resolve():
-            raise RuntimeError('nested compiler cache launcher')
-        command = [executable, *arguments[1:]]
-        toolchain = {'command': command, 'compiler': file_hash(executable), 'programs': {}}
+        command = _compiler_command(arguments, ccache)
+        executable = command[0]
+        compiler_hash = file_hash(executable)
+        if compiler_hash == identity['compiler_cache']:
+            raise RuntimeError('configured compiler is a copy of the compiler cache launcher')
+        toolchain = {'command': command, 'compiler': compiler_hash, 'programs': {}}
         executables.add(executable)
         for program in ('cc1', 'cc1plus', 'as'):
             result = subprocess.check_output(command + ['-print-prog-name=' + program], text=True).strip()
@@ -407,28 +428,40 @@ def _with_compiler_cache(commands, prefix):
 
 
 class RecipeFailure(RuntimeError):
-    def __init__(self, message, observations):
-        super().__init__(message)
+    def __init__(self, context, observations, *, diagnostic, command=None):
+        super().__init__(context + ': ' + diagnostic)
         self.native_observations = observations
+        self.recipe_context = context
+        self.recipe_diagnostic = diagnostic
+        self.recipe_command = command
 
 
-def _recipe_observations(output, marker):
+def _recipe_failure_details(output, marker, commands, *, native):
     output.seek(0)
-    observations = set()
+    observations = set() if native else None
+    failed = None
+    start = 0
+    offset = 0
     with _template_operation('scan-native-diagnostics'):
+        pattern = re.compile(re.escape(marker) + r'([0-9]+)\r?\n')
         for raw in output:
+            offset += len(raw)
             line = raw.decode(errors='replace')
-            if line.startswith(marker):
-                observations.clear()
-            else:
+            match = pattern.fullmatch(line)
+            if match is not None and int(match[1]) < len(commands):
+                failed = int(match[1])
+                start = offset
+                if observations is not None:
+                    observations.clear()
+            elif observations is not None:
                 observations.update(_native_diagnostics(line))
-    return observations
+    return failed, start, observations
 
 
-def _template_script(commands, *, marker=None):
+def _template_script(commands, *, marker=None, failure_events=False):
     for index, command in enumerate(commands):
         if marker is not None:
-            yield 'printf "%s\\n" ' + shlex.quote(marker + str(index))
+            yield 'printf "\\n%s\\n" ' + shlex.quote(marker + str(index))
         # Each pinned recipe entry is a complete Bash fragment. Keep it in the
         # same shell so activation, variables, cwd and failure semantics persist.
         if command.startswith(str(CONDA) + " create "):
@@ -436,10 +469,10 @@ def _template_script(commands, *, marker=None):
             continue
         label = f"recipe-{index}"
         yield f"printf 'GPTTRACE_TEMPLATE begin {label}\\n' >/dev/ttyS0"
-        if marker is not None:
+        if failure_events:
             yield "trap " + shlex.quote(f"printf 'GPTTRACE_TEMPLATE end {label}\\n' >/dev/ttyS0") + " EXIT"
         yield command
-        if marker is not None:
+        if failure_events:
             yield "trap - EXIT"
         yield f"printf 'GPTTRACE_TEMPLATE end {label}\\n' >/dev/ttyS0"
 
@@ -448,16 +481,16 @@ def shell(commands, *, cwd, env=None, offline=False, log=None):
     marker = None
     traced = os.environ.get("GPTTRACE_TEMPLATE_TRACE") == "1"
     elementary = False
+    native = bool(os.environ.get('GPT_TRACE_NATIVE_ROUND'))
     if traced:
-        commands = list(commands)
-        if os.environ.get('GPT_TRACE_NATIVE_ROUND'):
-            marker = 'GPTTRACE_RECIPE_' + os.urandom(16).hex() + '_'
-        if any(command.startswith(str(CONDA) + ' create ') for command in commands):
-            commands = _template_script(commands, marker=marker)
+        recipe_commands = list(commands)
+        marker = 'GPTTRACE_RECIPE_' + os.urandom(16).hex() + '_'
+        if any(command.startswith(str(CONDA) + ' create ') for command in recipe_commands):
+            commands = _template_script(recipe_commands, marker=marker, failure_events=native)
         else:
             elementary = True
-            commands = [fragment for index, command in enumerate(commands)
-                        for fragment in ((['printf "%s\\n" ' + shlex.quote(marker + str(index))] if marker else []) + [command])]
+            commands = [fragment for index, command in enumerate(recipe_commands)
+                        for fragment in (['printf "\\n%s\\n" ' + shlex.quote(marker + str(index)), command])]
     script = "set -eo pipefail\n" + "\n".join(commands) + "\n"
     if offline:
         script = "ip link set lo up\n" + script
@@ -471,10 +504,22 @@ def shell(commands, *, cwd, env=None, offline=False, log=None):
             status = (_run_elementary_pip(argv, cwd=cwd, env=env, input=None, log=output) if elementary else
                       subprocess.run(argv, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT).returncode)
             if status:
-                observations = _recipe_observations(output, marker) if marker is not None else None
+                context = f"official setup failed ({status})"
+                if log is not None:
+                    context += f"; log={log}"
+                start = 0
+                observations = None
+                command = None
+                if marker is not None:
+                    failed, start, observations = _recipe_failure_details(
+                        output, marker, recipe_commands, native=native)
+                    if failed is not None:
+                        context += f"; command_index={failed}"
+                        command = recipe_commands[failed]
                 output.seek(0, os.SEEK_END)
-                output.seek(max(0, output.tell()-16384))
-                raise RecipeFailure(f"official setup failed ({status}): {output.read().decode(errors='replace')}", observations)
+                output.seek(max(start, output.tell()-16384))
+                raise RecipeFailure(context, observations, diagnostic=output.read().decode(errors='replace'),
+                                    command=command)
 
 
 def stream_digest(path):
@@ -770,6 +815,25 @@ def _environment_native_scope(env_hash):
     return _private_os_tools()['native_scope']('environment', env_hash)
 
 
+def install_recipe_wheelhouse():
+    source = TASK_INPUT_ROOT / 'pip-index'
+    manifest = TASK_INPUT_ROOT / 'pip-inputs.json'
+    destination = ROOT / 'caches/pip-index'
+    if (source.is_symlink() or not source.is_dir() or manifest.is_symlink()
+            or destination.is_symlink() or not destination.is_dir() or any(destination.iterdir())):
+        raise RuntimeError('invalid isolated recipe wheelhouse')
+    files = _wheel_files(json.loads(manifest.read_bytes()))
+    if {path.name for path in source.iterdir()} != files.keys():
+        raise RuntimeError('recipe wheelhouse differs from the admitted file population')
+    for filename, record in files.items():
+        path = source / filename
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size != record['size']
+                or stream_digest(path) != record['sha256']):
+            raise RuntimeError('recipe archive differs from its admitted bytes: ' + filename)
+    destination.rmdir()
+    os.rename(source, destination)
+
+
 def runtime_environment(item, *, offline):
     env = _private_os_tools()['private_library_environment'](
         _environment_native_scope(item['env_hash']), build_limits(),
@@ -866,10 +930,15 @@ def verify_candidate(item, candidate, artifact, destination):
     apply_candidate(candidate, destination)
 
 
-def evaluation_setup(item, prefix, commands, folder, *, destination="/testbed"):
-    _timed(item, "replay_eval_setup",
-           lambda: shell(commands, cwd=destination, env=runtime_environment(item, offline=True),
-                         offline=True, log=folder / "eval-setup.log"))
+def evaluation_setup(item, prefix, commands, folder, *, destination="/testbed", wheel_capture):
+    if wheel_capture is None or Path(wheel_capture).is_symlink() or not Path(wheel_capture).is_dir():
+        raise RuntimeError('missing offline setup installation capture')
+    with _capture_pip_installations(prefix, wheel_capture, runtime_environment(item, offline=True),
+                                    phase='eval_setup') as env:
+        _timed(item, "replay_eval_setup",
+               lambda: shell(commands, cwd=destination, env=env,
+                             offline=True, log=folder / "eval-setup.log"))
+    _verify_replayed_wheels(item, prefix, wheel_capture)
     expected = json.loads((ROOT / "task-provenance" / (item["instance_id"] + ".json")).read_text())
     if env_inventory(prefix) != expected:
         raise RuntimeError("clean evaluator setup differs from frozen package inventory")
@@ -882,11 +951,20 @@ def evaluation_setup(item, prefix, commands, folder, *, destination="/testbed"):
 def prepare_evaluator_repository(item, artifact, folder, *, destination="/testbed"):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    return prepare(item, artifact=artifact, log=folder / "setup.log", destination=destination)
+    capture = folder / 'installed-wheel-capture'
+    _require_fresh_capture(capture)
+    return prepare(item, artifact=artifact, log=folder / "setup.log", destination=destination,
+                   wheel_capture=capture)
 
 
 def finish_evaluator_setup(item, artifact, setup, folder, *, destination="/testbed"):
-    evaluation_setup(item, recovery_env_prefix(item), setup, Path(folder), destination=destination)
+    folder = Path(folder)
+    capture = folder / 'installed-wheel-capture'
+    if capture.is_symlink() or not capture.is_dir():
+        raise RuntimeError('missing evaluator installation capture')
+    evaluation_setup(item, recovery_env_prefix(item), setup, folder, destination=destination,
+                     wheel_capture=capture)
+    shutil.rmtree(capture)
     return {"base_commit": item["base_commit"], "env_hash": item["env_hash"], "source_sha256": artifact["sha256"]}
 
 
@@ -938,7 +1016,7 @@ def _reset_task_warm_outputs(item):
         raise RuntimeError("untrusted task wheelhouse")
     if wheelhouse.exists():
         shutil.rmtree(wheelhouse)
-    for suffix in (".setup.json", ".json", ".vcs.json"):
+    for suffix in (".setup.json", ".json", ".vcs.json", ".wheel-provenance.json"):
         path = ROOT / "task-provenance" / (instance + suffix)
         if path.is_symlink():
             raise RuntimeError("untrusted task provenance path")
@@ -1022,6 +1100,7 @@ def warm_task_ready(item):
             return False
         if not _validate_vcs_provenance(item):
             return False
+        _verify_frozen_wheel_payloads(item, prefix)
         pool = ROOT / "caches/wheels"
         if pool.is_symlink() or not pool.is_dir():
             return False
@@ -1246,7 +1325,7 @@ def _publish_capture_object(objects, filename, record, source):
 
 
 
-_PIP_INSTALL_CAPTURE = r'''import hashlib, importlib.abc, importlib.machinery, inspect, json, os, re, sys, tempfile, zipfile
+_PIP_INSTALL_CAPTURE = r'''import base64, csv, hashlib, importlib.abc, importlib.machinery, inspect, json, os, re, sys, tempfile, zipfile
 from pathlib import Path
 
 
@@ -1288,6 +1367,8 @@ def capture(arguments, directory, prefix):
     scheme = arguments['scheme']
     if not all(inside(getattr(scheme, key), prefix) for key in ('purelib', 'platlib')):
         return
+    if not inside(scheme.scripts, prefix):
+        raise RuntimeError('installed wheel script scheme is outside target prefix')
     name, version, _, _ = parse_wheel_filename(path.name)
     if name != canonicalize_name(arguments['name']):
         raise RuntimeError('installed wheel name differs from Pip request')
@@ -1339,9 +1420,176 @@ def capture(arguments, directory, prefix):
         publish(receipts, {'name': name, 'version': str(version), 'filename': path.name,
                            'sha256': sha, 'size': size, 'origin': origin,
                            'record': os.path.relpath(str(record), str(prefix)),
-                           'record_sha256': digest(record)})
+                           'record_sha256': digest(record),
+                           'scripts': os.path.relpath(str(scheme.scripts), str(prefix)),
+                           'transformations': []})
     finally:
         os.unlink(temporary)
+
+
+def script_state(path, algorithm, prefix):
+    if path.is_symlink() or not path.is_file() or not inside(path, prefix):
+        raise RuntimeError('unsafe installed entry-point script: ' + str(path))
+    value = hashlib.new(algorithm)
+    if algorithm not in hashlib.algorithms_guaranteed or value.digest_size < 32:
+        raise RuntimeError('invalid installed entry-point digest algorithm')
+    size = 0
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1048576), b''):
+            value.update(block)
+            size += len(block)
+    return {'signature': algorithm + '=' + base64.urlsafe_b64encode(value.digest()).decode().rstrip('='),
+            'size': size}
+
+
+def recorded_scripts(row, prefix):
+    record = prefix / row['record']
+    scripts = prefix / row['scripts']
+    if (not inside(record, prefix) or record.is_symlink() or not record.is_file() or
+            digest(record) != row['record_sha256'] or not inside(scripts, prefix) or
+            scripts.is_symlink() or not scripts.is_dir()):
+        raise RuntimeError('installed entry-point provenance differs: ' + row['name'])
+    result = {}
+    with record.open(encoding='utf-8', newline='') as stream:
+        for relative, signature, size in csv.reader(stream):
+            raw = record.parent.parent / relative
+            target = Path(os.path.abspath(str(raw)))
+            if target.parent != scripts:
+                continue
+            if raw.resolve() != target.resolve() or target in result:
+                raise RuntimeError('ambiguous installed script ownership: ' + str(target))
+            result[target] = (signature, size)
+    return record, scripts, result
+
+
+def generator_identity(module, writer, prefix):
+    from importlib.metadata import distribution
+    dist = distribution('setuptools')
+    files = {}
+    for name in sorted({module.__name__, writer.__module__}):
+        source = Path(sys.modules[name].__file__)
+        if not inside(source, prefix) or not source.is_file() or source.is_symlink():
+            raise RuntimeError('entry-point generator is outside the target installation')
+        files[name] = digest(source)
+    return {'distribution': 'setuptools', 'version': dist.version,
+            'writer': writer.__module__ + '.' + writer.__qualname__, 'files': files}
+
+
+def observe_wrapper_scripts(module, directory, prefix):
+    # New Setuptools releases no longer implement the legacy installer.
+    # No transformation is admitted unless the actual writer boundary exists.
+    command = module.easy_install
+    original = getattr(command, 'install_wrapper_scripts', None)
+    if original is None:
+        return
+    if not callable(original) or not callable(command.write_script):
+        raise RuntimeError('Setuptools script installer capture API differs')
+
+    def install_wrapper_scripts(self, dist):
+        from pip._vendor.packaging.utils import canonicalize_name
+        from pip._vendor.packaging.version import Version
+        name = canonicalize_name(dist.project_name)
+        receipt = directory / 'receipts' / (name + '.json')
+        if receipt.is_symlink():
+            raise RuntimeError('unsafe installed wheel receipt')
+        if not receipt.is_file() or self.exclude_scripts or self.dry_run:
+            return original(self, dist)
+        row = json.loads(receipt.read_bytes())
+        if row['name'] != name:
+            raise RuntimeError('Setuptools distribution differs from captured installation: ' + name)
+        record, scripts, recorded = recorded_scripts(row, prefix)
+        writer = module.ScriptWriter.best()
+        entries = {}
+        for group in ('console_scripts', 'gui_scripts'):
+            for script, entry in dist.get_entry_map(group).items():
+                if script in entries:
+                    raise RuntimeError('ambiguous generated entry-point name: ' + script)
+                entries[script] = {'group': group, 'name': script, 'module': entry.module_name,
+                                   'attr': '.'.join(entry.attrs), 'extras': sorted(entry.extras)}
+        # Only the existing, declared entry points of this exact installed wheel
+        # are eligible. An editable checkout is not the wheel's metadata owner.
+        if not any((scripts / script) in recorded for script in entries):
+            return original(self, dist)
+        if (Version(row['version']) != Version(str(dist.version)) or
+                Path(dist.egg_info).resolve() != record.parent.resolve()):
+            raise RuntimeError('Setuptools entry-point owner differs from captured installation: ' + name)
+        if Path(os.path.abspath(self.script_dir)) != scripts:
+            raise RuntimeError('Setuptools script scheme differs from captured installation: ' + name)
+        expected = {}
+        for args in writer.get_args(dist):
+            if len(args) != 2 or not isinstance(args[1], str) or args[0] in expected:
+                raise RuntimeError('unsupported Setuptools entry-point writer output')
+            expected[args[0]] = args[1]
+        identity = generator_identity(module, writer, prefix)
+        write = self.write_script
+        old = vars(self).get('write_script')
+        had_old = 'write_script' in vars(self)
+
+        def write_script(script_name, contents, mode='t', blockers=()):
+            target = scripts / script_name
+            if target not in recorded:
+                # This is not a transformation of a file in this wheel's RECORD.
+                # It cannot provide evidence for another wheel's modified file.
+                return write(script_name, contents, mode, blockers)
+            if (Path(script_name).name != script_name or script_name not in entries or
+                    expected.get(script_name) != contents or mode != 't' or blockers):
+                raise RuntimeError('unproved Setuptools entry-point generation: ' + str(target))
+            signature, size = recorded[target]
+            algorithm, separator, _ = signature.partition('=')
+            if not separator or not size.isdecimal():
+                raise RuntimeError('unhashed entry-point script cannot be transformed: ' + str(target))
+            relative = target.relative_to(prefix).as_posix()
+            before = {'signature': signature, 'size': int(size)}
+            for event in row['transformations']:
+                if event['path'] == relative:
+                    if event['before'] != before:
+                        raise RuntimeError('discontinuous installed entry-point history: ' + relative)
+                    before = event['after']
+            if script_state(target, algorithm, prefix) != before:
+                raise RuntimeError('entry-point changed before observed transformation: ' + relative)
+            result = write(script_name, contents, mode, blockers)
+            after = script_state(target, algorithm, prefix)
+            if target.read_bytes() != contents.encode('utf-8'):
+                raise RuntimeError('generated entry-point bytes differ: ' + relative)
+            row['transformations'].append({'path': relative, 'before': before, 'after': after,
+                'phase': os.environ['GPT_TRACE_PIP_CAPTURE_PHASE'], 'entry_point': entries[script_name],
+                'generator': identity})
+            publish(receipt.parent, row)
+            return result
+
+        self.write_script = write_script
+        try:
+            return original(self, dist)
+        finally:
+            if had_old:
+                self.write_script = old
+            else:
+                del self.write_script
+
+    install_wrapper_scripts.gpttrace_capture = True
+    command.install_wrapper_scripts = install_wrapper_scripts
+
+
+OBSERVED_MODULES = ('pip._internal.operations.install.wheel', 'setuptools.command.easy_install')
+
+
+def observe_module(module, directory, prefix):
+    if module.__name__ == OBSERVED_MODULES[1]:
+        observe_wrapper_scripts(module, directory, prefix)
+        return
+    original = module.install_wheel
+    signature = inspect.signature(original)
+    if not {'name', 'wheel_path', 'scheme'} <= set(signature.parameters):
+        raise RuntimeError('Pip wheel installer capture API differs')
+
+    def install_wheel(*args, **kwargs):
+        arguments = signature.bind(*args, **kwargs).arguments
+        result = original(*args, **kwargs)
+        capture(arguments, directory, prefix)
+        return result
+
+    install_wheel.gpttrace_capture = True
+    module.install_wheel = install_wheel
 
 
 class CaptureLoader:
@@ -1353,29 +1601,20 @@ class CaptureLoader:
 
     def exec_module(self, module):
         self.delegate.exec_module(module)
-        original = module.install_wheel
-        signature = inspect.signature(original)
-        if not {'name', 'wheel_path', 'scheme'} <= set(signature.parameters):
-            raise RuntimeError('Pip wheel installer capture API differs')
-        def install_wheel(*args, **kwargs):
-            arguments = signature.bind(*args, **kwargs).arguments
-            result = original(*args, **kwargs)
-            capture(arguments, self.directory, self.prefix)
-            return result
-        install_wheel.gpttrace_capture = True
-        module.install_wheel = install_wheel
+        observe_module(module, self.directory, self.prefix)
 
 
 class CaptureFinder(importlib.abc.MetaPathFinder):
-    def __init__(self, directory, prefix):
+    def __init__(self, directory, prefix, context):
         self.directory, self.prefix = directory, prefix
+        self.gpttrace_capture_context = context
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != 'pip._internal.operations.install.wheel':
+        if fullname not in OBSERVED_MODULES:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec is None or spec.loader is None:
-            raise ImportError('Pip wheel installer is unavailable')
+            raise ImportError('installation provenance capture module is unavailable: ' + fullname)
         spec.loader = CaptureLoader(spec.loader, self.directory, self.prefix)
         return spec
 
@@ -1387,16 +1626,28 @@ def enable():
         return
     if not directory.is_dir() or directory.is_symlink():
         raise RuntimeError('invalid task wheel capture directory')
-    sys.meta_path.insert(0, CaptureFinder(directory, prefix))
+    context = (str(directory), str(prefix), os.environ['GPT_TRACE_PIP_CAPTURE_PHASE'])
+    installed = [finder.gpttrace_capture_context for finder in sys.meta_path
+                 if hasattr(finder, 'gpttrace_capture_context')]
+    if installed:
+        if installed != [context]:
+            raise RuntimeError('conflicting installation provenance observers')
+        return
+    for name in OBSERVED_MODULES:
+        if name in sys.modules:
+            observe_module(sys.modules[name], directory, prefix)
+    sys.meta_path.insert(0, CaptureFinder(directory, prefix, context))
 '''
 
 
 @contextlib.contextmanager
-def _capture_pip_installations(prefix, directory, env):
-    """Observe Pip's actual install boundary; do not re-run a backend to export its wheel."""
+def _capture_pip_installations(prefix, directory, env, *, phase='repo_setup'):
+    """Observe actual wheel installations and subsequent legacy script transformations."""
     if directory is None:
         yield env
         return
+    if phase not in ('repo_setup', 'eval_setup'):
+        raise RuntimeError('invalid installation capture phase')
     prefix, directory = Path(prefix).resolve(strict=True), Path(directory)
     if directory.is_symlink():
         raise RuntimeError('unsafe task wheel capture directory')
@@ -1411,7 +1662,8 @@ def _capture_pip_installations(prefix, directory, env):
     paths = json.loads(run(str(prefix / 'bin/python'), '-I', '-c',
                            'import json,sysconfig; print(json.dumps([sysconfig.get_path(k) for k in ("purelib","platlib")]))').decode())
     installed = []
-    capture_env = dict(env, GPT_TRACE_PIP_CAPTURE_DIR=str(directory), GPT_TRACE_PIP_CAPTURE_PREFIX=str(prefix))
+    capture_env = dict(env, GPT_TRACE_PIP_CAPTURE_DIR=str(directory), GPT_TRACE_PIP_CAPTURE_PREFIX=str(prefix),
+                       GPT_TRACE_PIP_CAPTURE_PHASE=phase)
     # The .pth affects only this disposable cloned prefix, and only while the
     # capture environment is present. No permanent template or evaluator is patched.
     line = ('import os,runpy; os.environ.get("GPT_TRACE_PIP_CAPTURE_DIR") and '
@@ -1434,31 +1686,131 @@ def _capture_pip_installations(prefix, directory, env):
             path.unlink()
 
 
+def _wheel_entry_points(source):
+    import configparser
+    import importlib.metadata
+    import zipfile
+    with zipfile.ZipFile(source) as archive:
+        records = [name for name in archive.namelist()
+                   if name.count('/') == 1 and name.endswith('.dist-info/entry_points.txt')]
+        if len(records) != 1:
+            raise RuntimeError('transformed wheel has no unique entry-point metadata')
+        parser = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
+        parser.optionxform = str
+        parser.read_string(archive.read(records[0]).decode('utf-8'))
+        if parser.defaults():
+            raise RuntimeError('invalid wheel entry-point metadata defaults')
+    entries = {}
+    for group in ('console_scripts', 'gui_scripts'):
+        if not parser.has_section(group):
+            continue
+        for name, value in parser.items(group):
+            entry = importlib.metadata.EntryPoint(name=name, value=value, group=group)
+            if name in entries:
+                raise RuntimeError('ambiguous wheel entry-point name: ' + name)
+            entries[name] = {'group': group, 'name': name, 'module': entry.module,
+                             'attr': entry.attr, 'extras': sorted(entry.extras)}
+    return entries
+
+
+def _transformed_record(prefix, record_path, rows, row, source):
+    """Apply only observed, continuous transformations of declared entry points."""
+    import base64
+    records = {}
+    for relative, signature, size in rows:
+        raw = record_path.parent.parent / relative
+        target = Path(os.path.abspath(raw))
+        if (not target.is_relative_to(prefix) or (raw != target and raw.resolve() != target.resolve()) or
+                target in records):
+            raise RuntimeError('unsafe or ambiguous installed wheel member: ' + relative)
+        records[target] = (signature, size)
+    events = row['transformations']
+    if not isinstance(events, list):
+        raise RuntimeError('invalid installed wheel transformation history')
+    if not events:
+        return records
+    scripts = Path(row['scripts'])
+    if scripts.is_absolute() or '..' in scripts.parts or scripts == Path('.'):
+        raise RuntimeError('unsafe installed wheel script scheme')
+    scripts = prefix / scripts
+    if scripts.is_symlink() or not scripts.is_dir() or not scripts.resolve().is_relative_to(prefix):
+        raise RuntimeError('unsafe installed wheel script directory')
+    entries = _wheel_entry_points(source)
+    phases = ('repo_setup', 'eval_setup')
+    phase = 0
+    for event in events:
+        if (not isinstance(event, dict) or set(event) !=
+                {'path', 'before', 'after', 'phase', 'entry_point', 'generator'}):
+            raise RuntimeError('invalid installed entry-point transformation')
+        relative = Path(event['path'])
+        target = prefix / relative
+        if (relative.is_absolute() or '..' in relative.parts or target.parent != scripts or
+                target not in records or entries.get(target.name) != event['entry_point'] or
+                target.name not in entries):
+            raise RuntimeError('transformation is not owned by a declared wheel entry point: ' + str(relative))
+        if event['phase'] not in phases or phases.index(event['phase']) < phase:
+            raise RuntimeError('out-of-order installed entry-point transformation: ' + str(relative))
+        phase = phases.index(event['phase'])
+        generator = event['generator']
+        if (not isinstance(generator, dict) or set(generator) != {'distribution', 'version', 'writer', 'files'} or
+                generator['distribution'] != 'setuptools' or not isinstance(generator['version'], str) or
+                not generator['version'] or not isinstance(generator['writer'], str) or
+                not generator['writer'] or not isinstance(generator['files'], dict) or
+                not generator['files'] or any(not isinstance(key, str) or
+                    not re.fullmatch(r'[a-f0-9]{64}', str(value)) for key, value in generator['files'].items())):
+            raise RuntimeError('invalid installed entry-point generator identity')
+        signature, size = records[target]
+        algorithm, separator, _ = signature.partition('=')
+        if not separator or not size.isdecimal() or event['before'] != {'signature': signature, 'size': int(size)}:
+            raise RuntimeError('discontinuous installed entry-point transformation: ' + str(relative))
+        after = event['after']
+        if (not isinstance(after, dict) or set(after) != {'signature', 'size'} or
+                type(after['size']) is not int or after['size'] < 0 or
+                not isinstance(after['signature'], str) or not after['signature'].startswith(algorithm + '=') or
+                algorithm not in hashlib.algorithms_guaranteed):
+            raise RuntimeError('invalid installed entry-point transformation digest')
+        value = hashlib.new(algorithm)
+        encoded = after['signature'].split('=', 1)[1]
+        if (value.digest_size < 32 or not re.fullmatch(r'[A-Za-z0-9_-]+', encoded) or
+                len(encoded) != len(base64.urlsafe_b64encode(bytes(value.digest_size)).decode().rstrip('='))):
+            raise RuntimeError('invalid installed entry-point transformation digest')
+        records[target] = (after['signature'], str(after['size']))
+    return records
+
+
 def _captured_install_wheel(prefix, directory, name, requirement, *, tags=None):
     """Re-use an exact installed wheel, including relocated wheel data and scripts."""
-    import base64
-    import csv
-    import urllib.parse
-    from packaging.utils import parse_wheel_filename
-    from packaging.version import Version
     if directory is None:
         return None
-    prefix, directory = Path(prefix).resolve(strict=True), Path(directory)
+    directory = Path(directory)
     receipt = directory / 'receipts' / (name + '.json')
     if receipt.is_symlink():
         raise RuntimeError('unsafe installed wheel receipt')
     if not receipt.is_file():
         return None
     row = json.loads(receipt.read_bytes())
+    if not re.fullmatch(r'[a-f0-9]{64}', str(row['sha256'])):
+        raise RuntimeError('invalid captured wheel object identity: ' + name)
+    source = directory / 'objects' / row['sha256']
+    return _validate_installed_wheel_receipt(prefix, row, name, requirement, source, tags=tags)
+
+
+def _validate_installed_wheel_receipt(prefix, row, name, requirement, source, *, tags=None):
+    import base64
+    import csv
+    import urllib.parse
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+    prefix = Path(prefix).resolve(strict=True)
     filename = row['filename']
     wheel_name, version, _, wheel_tags = parse_wheel_filename(filename)
     if wheel_name != name or Version(row['version']) != version or row['name'] != name:
         raise RuntimeError('installed wheel receipt identity differs')
     if tags is not None and not {str(tag) for tag in wheel_tags} & tags:
-        return None
+        raise RuntimeError('installed wheel tags differ from target: ' + filename)
     if requirement.url is None:
         if not requirement.specifier.contains(version, prereleases=True):
-            return None
+            raise RuntimeError('installed wheel version differs from requirement: ' + filename)
     else:
         raw = urllib.parse.urlsplit(requirement.url.removeprefix('git+'))
         repository, separator, commit = raw.path.rpartition('@')
@@ -1469,7 +1821,7 @@ def _captured_install_wheel(prefix, directory, name, requirement, *, tags=None):
                 (actual.scheme, actual.netloc, actual.path.removesuffix('.git')) or
                 origin.get('vcs_info', {}).get('commit_id') != commit or
                 subdirectory != ([origin['subdirectory']] if origin.get('subdirectory') else [])):
-            return None
+            raise RuntimeError('installed wheel VCS origin differs from requirement: ' + filename)
     relative = Path(row['record'])
     if relative.is_absolute() or '..' in relative.parts:
         raise RuntimeError('unsafe installed distribution RECORD path')
@@ -1477,38 +1829,129 @@ def _captured_install_wheel(prefix, directory, name, requirement, *, tags=None):
     if (not record_path.is_file() or record_path.is_symlink() or
             not record_path.resolve(strict=True).is_relative_to(prefix) or
             stream_digest(record_path) != row['record_sha256']):
-        return None
-    # The installation ledger records Pip's final RECORD, not the archive's
-    # pre-relocation RECORD. Validate every recorded hashed file against the
-    # actual installed payload, including generated scripts and native modules.
+        raise RuntimeError('installed wheel RECORD differs: ' + name + ': ' + str(relative))
+    integrity = _wheel_files({filename: {'sha256': row['sha256'], 'size': row['size']}})[filename]
+    _verified_capture_object(source, integrity)
+    with _template_operation('validate-installed-wheel'):
+        _validate_captured_wheel(source, {name: (str(requirement), requirement)}, filename=filename)
+    # Preserve the original Pip RECORD. Only observed, verified script
+    # transitions may replace its expected file state; every member is checked.
     with record_path.open(encoding='utf-8', newline='') as stream:
         rows = list(csv.reader(stream))
     if any(len(fields) != 3 for fields in rows) or len({fields[0] for fields in rows}) != len(rows):
         raise RuntimeError('invalid installed wheel RECORD')
-    root = record_path.parent.parent
-    for relative, signature, size in rows:
-        target = root / relative
+    for target, (signature, size) in _transformed_record(prefix, record_path, rows, row, source).items():
+        member = name + ': ' + target.relative_to(prefix).as_posix()
         if not target.is_file() or target.is_symlink() or not target.resolve(strict=True).is_relative_to(prefix):
-            return None
+            raise RuntimeError('installed wheel member missing or unsafe: ' + member)
         if not signature:
             if target.resolve() != record_path.resolve() and target.suffix != '.pyc':
-                return None
+                raise RuntimeError('installed wheel member has no digest: ' + member)
             continue
         algorithm, separator, expected = signature.partition('=')
-        if not separator or not size.isdecimal() or target.stat().st_size != int(size):
-            return None
+        if not separator or not size.isdecimal() or algorithm not in hashlib.algorithms_guaranteed:
+            raise RuntimeError('invalid installed wheel member digest: ' + member)
+        actual_size = target.stat().st_size
+        if actual_size != int(size):
+            raise RuntimeError(f'installed wheel member size differs: {member}; expected={size}; actual={actual_size}')
         value = hashlib.new(algorithm)
+        if value.digest_size < 32:
+            raise RuntimeError('weak installed wheel member digest: ' + member)
         with _template_operation('verify-installed-wheel-member'), target.open('rb') as stream:
             for block in iter(lambda: stream.read(1048576), b''):
                 value.update(block)
         if base64.urlsafe_b64encode(value.digest()).decode().rstrip('=') != expected:
-            return None
-    integrity = _wheel_files({filename: {'sha256': row['sha256'], 'size': row['size']}})[filename]
-    source = directory / 'objects' / integrity['sha256']
-    _verified_capture_object(source, integrity)
-    with _template_operation('validate-installed-wheel'):
-        _validate_captured_wheel(source, {name: (str(requirement), requirement)}, filename=filename)
+            raise RuntimeError('installed wheel member hash differs: ' + member)
     return filename, source, integrity
+
+
+def _wheel_provenance_path(item):
+    return ROOT / 'task-provenance' / (item['instance_id'] + '.wheel-provenance.json')
+
+
+def _require_fresh_capture(directory):
+    if directory.exists() or directory.is_symlink():
+        raise RuntimeError('unexpected installation capture state; preserved: ' + str(directory))
+
+
+def _read_wheel_provenance(item, *, root=None):
+    path = _wheel_provenance_path(item) if root is None else (
+        Path(root) / 'task-provenance' / _wheel_provenance_path(item).name)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError('missing frozen installed wheel provenance')
+    proof = json.loads(path.read_bytes())
+    if (not isinstance(proof, dict) or set(proof) != {'schema', 'receipts'} or
+            proof['schema'] != 1 or not isinstance(proof['receipts'], dict)):
+        raise RuntimeError('invalid frozen installed wheel provenance')
+    for name, row in proof['receipts'].items():
+        if (not isinstance(name, str) or name != _distribution_name(name) or
+                not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name) or not isinstance(row, dict) or
+                set(row) != {'name', 'version', 'filename', 'sha256', 'size', 'origin', 'record',
+                             'record_sha256', 'scripts', 'transformations'} or row['name'] != name or
+                not isinstance(row['transformations'], list)):
+            raise RuntimeError('invalid frozen installed wheel receipt: ' + str(name))
+    return proof['receipts']
+
+
+def _bind_wheel_provenance(receipts, wheels):
+    from packaging.utils import parse_wheel_filename
+    from packaging.version import Version
+    for name, row in receipts.items():
+        filename = row['filename']
+        identity = {'sha256': row['sha256'], 'size': row['size']}
+        parsed_name, version, _, _ = parse_wheel_filename(filename)
+        if parsed_name != name or Version(row['version']) != version or wheels.get(filename) != identity:
+            raise RuntimeError('frozen installed wheel receipt differs from exported wheel manifest: ' + name)
+
+
+def _target_wheel_tags(prefix, *, env=None):
+    return set(json.loads(run(str(Path(prefix) / 'bin/python'), '-I', '-c',
+        'import json; from pip._vendor.packaging.tags import sys_tags; '
+        'print(json.dumps([str(tag) for tag in sys_tags()]))', env=env).decode()))
+
+
+def _verify_frozen_wheel_payloads(item, prefix):
+    from packaging.requirements import Requirement
+    expected = _read_wheel_provenance(item)
+    if not expected:
+        return
+    versions = pip_versions(prefix)
+    tags = _target_wheel_tags(prefix)
+    wheelhouse = ROOT / 'wheelhouse' / item['instance_id']
+    for name, row in expected.items():
+        if name not in versions:
+            raise RuntimeError('frozen installed distribution is missing: ' + name)
+        _wheel_files({row['filename']: {'sha256': row['sha256'], 'size': row['size']}})
+        _validate_installed_wheel_receipt(prefix, row, name, Requirement(name + '==' + versions[name]),
+                                          wheelhouse / row['filename'], tags=tags)
+
+
+def _verify_replayed_wheels(item, prefix, directory):
+    """Independently observe both offline recipe phases and verify their final receipts."""
+    from packaging.requirements import Requirement
+    expected = _read_wheel_provenance(item)
+    python = str(Path(prefix) / 'bin/python')
+    versions = pip_versions(prefix)
+    editable = {_distribution_name(row['name']) for row in json.loads(
+        run(python, '-m', 'pip', 'list', '--editable', '--format=json').decode())}
+    tags = _target_wheel_tags(prefix)
+    receipts = Path(directory) / 'receipts'
+    actual = {}
+    for name in sorted(versions.keys() - editable):
+        path = receipts / (name + '.json')
+        if path.is_symlink():
+            raise RuntimeError('unsafe replayed installed wheel receipt: ' + name)
+        if path.is_file():
+            actual[name] = json.loads(path.read_bytes())
+    if actual.keys() != expected.keys():
+        raise RuntimeError('offline installed wheel receipt population differs: '
+                           + repr(sorted(actual.keys() ^ expected.keys())))
+    for name, row in actual.items():
+        if row != expected[name]:
+            fields = sorted(key for key in row.keys() | expected[name].keys() if row.get(key) != expected[name].get(key))
+            raise RuntimeError('offline installed wheel transformation provenance differs: ' + name + '; fields=' + repr(fields))
+        if _captured_install_wheel(prefix, directory, name, Requirement(name + '==' + versions[name]), tags=tags) is None:
+            raise RuntimeError('offline installed wheel receipt disappeared: ' + name)
 
 
 def _installed_wheel_evidence(prefix, requirements, env):
@@ -1704,7 +2147,8 @@ def _index_captured_wheel(cache, requirement, filename, record):
         _durable_json(path, value)
 
 
-def _capture_install_artifacts(item, prefix, requirements_file, wheelhouse, inventory, *, installed_capture=None):
+def _capture_install_artifacts(item, prefix, requirements_file, wheelhouse, inventory, *, installed_capture=None,
+                               verified_receipts=None):
     """One target activation, independent Pip transactions and durable receipts."""
     if any(wheelhouse.iterdir()):
         raise RuntimeError('wheel capture destination must start empty')
@@ -1719,20 +2163,18 @@ def _capture_install_artifacts(item, prefix, requirements_file, wheelhouse, inve
     wheels = {}
     receipt_keys = {}
     if installed_capture is not None:
-        tags = set(json.loads(run(str(Path(prefix) / 'bin/python'), '-I', '-c',
-            'import json; from pip._vendor.packaging.tags import sys_tags; '
-            'print(json.dumps([str(tag) for tag in sys_tags()]))', env=env).decode()))
+        tags = _target_wheel_tags(prefix, env=env)
         for name, (line, requirement) in requirements.items():
             matched = _captured_install_wheel(prefix, installed_capture, name, requirement, tags=tags)
             if matched is None:
-                if (Path(installed_capture) / 'receipts' / (name + '.json')).exists():
-                    raise RuntimeError('actual installed wheel receipt no longer matches: ' + name)
                 continue
             filename, source, record = matched
             target = wheelhouse / filename
             with _template_operation('retain-actual-installed-wheel'):
                 os.link(source, target)
             wheels[filename] = record
+            if verified_receipts is not None:
+                verified_receipts[name] = json.loads((Path(installed_capture) / 'receipts' / (name + '.json')).read_bytes())
             del pending[name]
     if shared is not None:
         context = os.environ['GPT_TRACE_WHEEL_BUILD_CONTEXT']
@@ -1873,7 +2315,8 @@ def warm_task(item, artifact, *, common_identity=None):
                      wheel_capture=capture_directory)
     (ROOT / "task-provenance" / (item["instance_id"] + ".setup.json")).write_text(
         json.dumps(env_inventory(prefix), sort_keys=True))
-    with _capture_pip_installations(prefix, capture_directory, runtime_environment(item, offline=False)) as env:
+    with _capture_pip_installations(prefix, capture_directory, runtime_environment(item, offline=False),
+                                    phase='eval_setup') as env:
         _timed(item, "warm_eval_setup",
                lambda: _native_recipe(item, prefix, lambda: shell(_with_compiler_cache(item["eval_setup_commands"], prefix), cwd="/testbed",
                              env=env, offline=True, log=ROOT / "logs/eval-warm.log"),
@@ -1915,10 +2358,13 @@ print(json.dumps(result))
             reqs.append(entry["name"] + "==" + entry["version"])
     requirements_file = ROOT / "resolved-requirements.txt"
     requirements_file.write_text("\n".join(reqs) + "\n")
+    verified_receipts = {}
     if reqs:
         _timed(item, "warm_capture_wheels",
                lambda: _native_recipe(item, prefix, lambda: _capture_install_artifacts(
-                   item, prefix, requirements_file, wheelhouse, inventory, installed_capture=capture_directory)))
+                   item, prefix, requirements_file, wheelhouse, inventory, installed_capture=capture_directory,
+                   verified_receipts=verified_receipts)))
+    _durable_json(_wheel_provenance_path(item), {'schema': 1, 'receipts': verified_receipts})
     requirements_file.unlink()
     shutil.rmtree(capture_directory)
     _timed(item, "warm_freeze_vcs", lambda: freeze_vcs_dependencies(item, prefix))
@@ -2013,6 +2459,7 @@ def replay_task_ready(item):
         expected = json.loads((ROOT / "task-provenance" / (item["instance_id"] + ".json")).read_text())
         if env_inventory(prefix) != expected:
             return False
+        _verify_frozen_wheel_payloads(item, prefix)
         if run("git", "-C", "/testbed", "rev-parse", "HEAD").decode().strip() != item["base_commit"]:
             return False
         verify_os_packages()
@@ -2023,8 +2470,11 @@ def replay_task_ready(item):
 
 def replay_task(item, artifact, cache):
     _timed(item, "replay_install_cache", lambda: install_setup_cache(item, cache))
-    prefix = prepare(item, artifact=artifact, log=ROOT / "logs/offline.log")
-    evaluation_setup(item, prefix, item["eval_setup_commands"], ROOT / "logs")
+    capture = TASK_INPUT_ROOT / 'replay-wheel-capture'
+    _require_fresh_capture(capture)
+    prefix = prepare(item, artifact=artifact, log=ROOT / "logs/offline.log", wheel_capture=capture)
+    evaluation_setup(item, prefix, item["eval_setup_commands"], ROOT / "logs", wheel_capture=capture)
+    shutil.rmtree(capture)
     proof = {"base_commit": item["base_commit"], "env_hash": item["env_hash"], "offline": True}
     path = Path("/opt/swe-gym-task/offline-proof.json")
     path.write_text(json.dumps(proof, sort_keys=True))
@@ -2065,11 +2515,13 @@ def freeze_downloads():
 
 
 def common_environment_ready(prefix, inventory_file, recipe_file, expected_proof):
-    temporary_files = (inventory_file.with_suffix(".json.tmp"), recipe_file.with_suffix(".json.tmp"))
+    probe_files = (inventory_file.with_suffix(".elf.json"), inventory_file.with_suffix(".headers.json"))
+    temporary_files = tuple(path.with_suffix(path.suffix + ".tmp")
+                            for path in (inventory_file, recipe_file, *probe_files))
     if (prefix.parent.is_symlink() or prefix.is_symlink() or prefix.is_mount()
             or (prefix.exists() and not prefix.is_dir())
             or any(path.is_symlink() or (path.exists() and not path.is_file())
-                   for path in (inventory_file, recipe_file, *temporary_files))):
+                   for path in (inventory_file, recipe_file, *probe_files, *temporary_files))):
         raise RuntimeError("untrusted Conda checkpoint path: " + str(prefix))
     if recipe_file.exists():
         if (prefix.is_dir() and inventory_file.is_file()
@@ -2077,10 +2529,10 @@ def common_environment_ready(prefix, inventory_file, recipe_file, expected_proof
                 and json.loads(inventory_file.read_text()) == env_inventory(prefix)):
             return True
         raise RuntimeError("committed Conda checkpoint differs; preserving " + str(prefix))
-    if prefix.exists() or inventory_file.exists() or any(path.exists() for path in temporary_files):
+    if prefix.exists() or inventory_file.exists() or any(path.exists() for path in (*probe_files, *temporary_files)):
         print("SWE-Gym rebuilding uncommitted environment: " + str(prefix), flush=True)
         inventory_file.unlink(missing_ok=True)
-        for path in temporary_files:
+        for path in (*probe_files, *temporary_files):
             path.unlink(missing_ok=True)
     return False
 
@@ -2110,48 +2562,50 @@ def commit_common_inputs(checkpoint):
     _durable_json(ROOT / names[checkpoint["kind"]], checkpoint)
 
 
-def _native_profile(prefix, *, loader_needed=False, interpreter=None, environment=None):
+def _native_profile(prefix, *, loader_needed=False, pkgconfig_needed=False, compiler_needed=True,
+                    interpreter=None, environment=None):
     """Read the real activated interpreter's build configuration in the guest."""
     code = r'''import json, os, sys, sysconfig, shlex, subprocess, shutil, re
 from pathlib import Path
-cc = shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "")
-if not cc or not shutil.which(cc[0]):
-    raise RuntimeError("configured target compiler is unavailable: " + repr(cc))
-flags = shlex.split(sysconfig.get_config_var("CFLAGS") or "")
-flags += shlex.split(os.environ.get("CFLAGS", "")) + shlex.split(os.environ.get("CPPFLAGS", ""))
-paths = list(dict.fromkeys(sysconfig.get_path(k) for k in ("include", "platinclude")))
-if not paths or not all(isinstance(p, str) and Path(p).is_dir() for p in paths):
-    raise RuntimeError("invalid target interpreter include paths")
-args = cc + flags + [arg for p in paths for arg in ("-I", p)]
 env = dict(os.environ, LC_ALL="C")
-search = subprocess.run(args + ["-E", "-v", "-x", "c", "-"], input="", text=True, env=env, capture_output=True, check=True)
-roots = []
-active = False
-for line in search.stderr.splitlines():
-    if line == "#include <...> search starts here:":
-        active = True
-    elif line == "End of search list.":
-        active = False
-    elif active and line.startswith(" "):
-        path = line.strip().split(" (framework directory)", 1)[0]
-        if not Path(path).is_absolute():
-            raise RuntimeError("nonabsolute target include directory")
-        roots.append(path)
-if not roots:
-    raise RuntimeError("target compiler did not report its include search list")
-libs = subprocess.check_output(cc + flags + ["-print-search-dirs"], text=True, env=env)
-libraries = [line.split("=", 1)[1].split(os.pathsep) for line in libs.splitlines() if line.startswith("libraries: =")]
-if len(libraries) != 1:
-    raise RuntimeError("target compiler did not report its library search list")
-probe = subprocess.run(args + ["-M", "-MG", "-MT", "native_probe", "-x", "c", "-"],
-    input="#include <Python.h>\n", capture_output=True, text=True, env=env, check=True)
-raw = probe.stdout.replace("\\\n", " ")
-if not raw.startswith("native_probe:"):
-    raise RuntimeError("invalid target compiler dependency output")
-missing = []
-for token in shlex.split(raw.split(":", 1)[1]):
-    if not Path(token).is_absolute() and not Path(token).is_file():
-        missing.append(token)
+roots, library_paths, missing = [], [], []
+if sys.argv[3] == "compiler":
+    cc = shlex.split(os.environ.get("CC") or sysconfig.get_config_var("CC") or "")
+    if not cc or not shutil.which(cc[0]):
+        raise RuntimeError("configured target compiler is unavailable: " + repr(cc))
+    flags = shlex.split(sysconfig.get_config_var("CFLAGS") or "")
+    flags += shlex.split(os.environ.get("CFLAGS", "")) + shlex.split(os.environ.get("CPPFLAGS", ""))
+    paths = list(dict.fromkeys(sysconfig.get_path(k) for k in ("include", "platinclude")))
+    if not paths or not all(isinstance(p, str) and Path(p).is_dir() for p in paths):
+        raise RuntimeError("invalid target interpreter include paths")
+    args = cc + flags + [arg for p in paths for arg in ("-I", p)]
+    search = subprocess.run(args + ["-E", "-v", "-x", "c", "-"], input="", text=True, env=env, capture_output=True, check=True)
+    active = False
+    for line in search.stderr.splitlines():
+        if line == "#include <...> search starts here:":
+            active = True
+        elif line == "End of search list.":
+            active = False
+        elif active and line.startswith(" "):
+            path = line.strip().split(" (framework directory)", 1)[0]
+            if not Path(path).is_absolute():
+                raise RuntimeError("nonabsolute target include directory")
+            roots.append(path)
+    if not roots:
+        raise RuntimeError("target compiler did not report its include search list")
+    libs = subprocess.check_output(cc + flags + ["-print-search-dirs"], text=True, env=env)
+    libraries = [line.split("=", 1)[1].split(os.pathsep) for line in libs.splitlines() if line.startswith("libraries: =")]
+    if len(libraries) != 1:
+        raise RuntimeError("target compiler did not report its library search list")
+    library_paths = libraries[0]
+    probe = subprocess.run(args + ["-M", "-MG", "-MT", "native_probe", "-x", "c", "-"],
+        input="#include <Python.h>\n", capture_output=True, text=True, env=env, check=True)
+    raw = probe.stdout.replace("\\\n", " ")
+    if not raw.startswith("native_probe:"):
+        raise RuntimeError("invalid target compiler dependency output")
+    for token in shlex.split(raw.split(":", 1)[1]):
+        if not Path(token).is_absolute() and not Path(token).is_file():
+            missing.append(token)
 loader_paths = []
 if sys.argv[1] == "loader":
     program = subprocess.check_output(["readelf", "-lW", sys.executable], text=True, env=env)
@@ -2168,8 +2622,26 @@ if sys.argv[1] == "loader":
     if not loader_paths:
         raise RuntimeError("target loader did not report system library directories")
     loader_paths += [path for path in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if Path(path).is_absolute()]
-print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": libraries[0],
-    "loader": loader_paths, "missing": sorted(set(missing))}))
+pkgconfig_paths = []
+if sys.argv[2] == "pkgconfig":
+    pkgconfig = shlex.split(os.environ.get("PKG_CONFIG") or "pkg-config")
+    if not pkgconfig or not shutil.which(pkgconfig[0]):
+        raise RuntimeError("target pkg-config is unavailable")
+    if os.environ.get("PKG_CONFIG_SYSROOT_DIR") not in (None, "", "/"):
+        raise RuntimeError("target pkg-config uses a non-system sysroot")
+    defaults = os.environ.get("PKG_CONFIG_LIBDIR")
+    if defaults is None:
+        defaults = subprocess.check_output(pkgconfig + ["--variable=pc_path", "pkg-config"],
+                                           text=True, env=env).strip()
+        if not defaults:
+            raise RuntimeError("target pkg-config did not expose its default search paths")
+    pkgconfig_paths = list(dict.fromkeys(path for path in
+        (os.environ.get("PKG_CONFIG_PATH", "") + os.pathsep + defaults).split(os.pathsep) if path))
+    if not pkgconfig_paths or any(not Path(path).is_absolute() for path in pkgconfig_paths):
+        raise RuntimeError("target pkg-config has no absolute search path population")
+print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": library_paths,
+    "loader": loader_paths, "pkgconfig": pkgconfig_paths,
+    "tools": os.environ["PATH"].split(os.pathsep), "missing": sorted(set(missing))}))
 '''
     if interpreter is None:
         command = (str(CONDA), 'run', '--prefix', str(prefix), '--no-capture-output', str(Path(prefix) / 'bin/python'))
@@ -2179,7 +2651,9 @@ print("GPTTRACE_NATIVE_PROFILE " + json.dumps({"headers": roots, "libraries": li
         if environment is None:
             raise RuntimeError('native profile needs the active metadata environment')
     output = run(*command, '-I', '-c', code,
-                 'loader' if loader_needed else 'compiler', env=environment).decode()
+                 'loader' if loader_needed else 'none',
+                 'pkgconfig' if pkgconfig_needed else 'none',
+                 'compiler' if compiler_needed else 'none', env=environment).decode()
     marker = 'GPTTRACE_NATIVE_PROFILE '
     rows = [line[len(marker):] for line in output.splitlines() if line.startswith(marker)]
     if len(rows) != 1:
@@ -2192,6 +2666,8 @@ def _native_paths(kind, name, profile):
         roots, leaves = profile['tools'], [name]
     elif kind == 'header':
         roots, leaves = profile['headers'], [name]
+    elif kind == 'pkgconfig':
+        roots, leaves = profile['pkgconfig'], [name + '.pc']
     else:
         roots = profile['loader'] if kind == 'soname' else profile['libraries']
         leaves = [name] if kind == 'soname' else ['lib' + name + '.so', 'lib' + name + '.a']
@@ -2203,6 +2679,8 @@ def _native_paths(kind, name, profile):
         for leaf in leaves:
             path = os.path.normpath(absolute + '/' + leaf).lstrip('/')
             prefixes = ('usr/bin/', 'bin/', 'usr/sbin/', 'sbin/') if kind == 'tool' else ('usr/include/', 'usr/lib/', 'lib/', 'lib64/', 'usr/lib64/')
+            if kind == 'pkgconfig':
+                prefixes = ('usr/lib/', 'lib/', 'lib64/', 'usr/lib64/', 'usr/share/pkgconfig/')
             if path.startswith(prefixes):
                 paths.add(path)
                 # Debian usrmerge names both spellings of the same guest path.
@@ -2212,22 +2690,45 @@ def _native_paths(kind, name, profile):
 
 
 def _native_diagnostics(text):
-    """Only definitive compiler, linker and runtime-loader failure diagnostics."""
+    """Only explicit native lookup failure diagnostics."""
     patterns = {
         'header': r'fatal error:\s*([A-Za-z0-9_.+/-]+): No such file or directory',
         'library': r'(?:ld|ld\.gold|ld\.lld):[^\n]*?cannot find -l([A-Za-z0-9_.+-]+)(?=[:\s]|$)',
         'soname': r'([A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)*): cannot open shared object file: No such file or directory',
     }
-    return {(kind, name) for kind, expression in patterns.items() for name in re.findall(expression, text)}
+    observed = {(kind, name) for kind, expression in patterns.items() for name in re.findall(expression, text)}
+    # pkgconf and pkg-config report the actual module identifier, which is not
+    # necessarily the library name or the distribution package name.
+    for expression in (
+            r"^\s*Package ([A-Za-z0-9_.+-]+) was not found in the pkg-config search path\.",
+            r"^\s*No package '([A-Za-z0-9_.+-]+)' found\s*$",
+            r"^\s*Package '([A-Za-z0-9_.+-]+)', required by '[^'\n]+', not found\s*$"):
+        observed.update(('pkgconfig', name) for name in re.findall(expression, text, re.M))
+    # Shell lookup errors are executable identities, not APT package names.
+    for expression in (
+            r"^[ \t]*(?:(?:/usr)?/bin/)?(?:sh|dash): [0-9]+: ([A-Za-z0-9_][A-Za-z0-9_.+-]*): not found[ \t]*$",
+            r"^[ \t]*(?:(?:/usr)?/bin/)?bash: (?:line [0-9]+: )?([A-Za-z0-9_][A-Za-z0-9_.+-]*): command not found[ \t]*$"):
+        observed.update(('tool', name) for name in re.findall(expression, text, re.M))
+    return observed
 
 
-def _native_requests(prefix, observations, *, profile=None, scope=None):
+def _native_requests(prefix, observations, *, profile=None, scope=None, interpreter=None, environment=None):
     if not observations:
         return {}
     if profile is None:
-        profile = _native_profile(prefix, loader_needed=any(kind == 'soname' for kind, _ in observations))
+        profile = _native_profile(prefix, loader_needed=any(kind == 'soname' for kind, _ in observations),
+                                  pkgconfig_needed=any(kind == 'pkgconfig' for kind, _ in observations),
+                                  compiler_needed=any(kind in {'header', 'library'} for kind, _ in observations),
+                                  interpreter=interpreter, environment=environment)
     result = {}
     for kind, name in sorted(observations):
+        if kind == 'tool' and shutil.which(name, path=os.pathsep.join(profile['tools'])) is not None:
+            continue
+        if kind == 'pkgconfig' and any((Path(root) / (name + '.pc')).is_file()
+                                       for root in profile['pkgconfig']):
+            # A present module can fail because one of its own Requires is
+            # absent. Do not request its provider again; retain missing peers.
+            continue
         paths = _native_paths(kind, name, profile)
         if not paths:
             raise RuntimeError('target did not expose a system search path for ' + kind + ':' + name)
@@ -2255,7 +2756,9 @@ def _native_recipe(item, prefix, callback, log=None):
         if observations is None:
             observations = _native_diagnostics(text)
         if observations and os.environ.get('GPT_TRACE_NATIVE_ROUND'):
-            _native_report(_native_requests(prefix, observations, scope=_environment_native_scope(item['env_hash'])))
+            requirements = _native_requests(prefix, observations, scope=_environment_native_scope(item['env_hash']))
+            if requirements:
+                _native_report(requirements)
         raise
 
 
@@ -2427,7 +2930,7 @@ print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
     return result
 
 
-def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None):
+def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None, loader_probe=None):
     """Trace executable and Python-extension roots in their actual target userland.
 
     DT_NEEDED closure is delegated to the loader, including RPATH/RUNPATH,
@@ -2445,9 +2948,10 @@ def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=No
     environment = evidence['env']
     if scope is not None:
         environment = _private_os_tools()['private_library_environment'](scope, environment, prefix=prefix)
+    loader_probe = _elf_loader_missing if loader_probe is None else loader_probe
     def probe(program, *, extension=None):
         try:
-            return _elf_loader_missing(root['interpreter'], program, environment,
+            return loader_probe(root['interpreter'], program, environment,
                                        extension=extension, search_paths=True)
         except NativeELFRelocationError as exc:
             if relocation_errors is None:
@@ -2497,6 +3001,42 @@ def verify_native_python_headers(prefix):
     return _native_requests(prefix, {('header', name) for name in profile['missing']}, profile=profile)
 
 
+def common_native_identity(manifest):
+    return hashlib.sha256(json.dumps({key: manifest[key] for key in
+        ('artifacts', 'installed_before', 'installed_after')}, sort_keys=True,
+        separators=(',', ':')).encode()).hexdigest()
+
+
+def verify_common_native(prefix, env_hash, inventory, os_identity):
+    scope = _environment_native_scope(env_hash)
+    _private_os_tools()['install_private_activation'](prefix, scope)
+    proof = {'schema': 1, 'os_identity': os_identity, 'inventory': inventory}
+    directory = ROOT / 'environments'
+
+    def committed(path):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError('unsafe native probe checkpoint')
+        return path.is_file() and json.loads(path.read_bytes()) == proof
+
+    requests = {}
+    headers = directory / (env_hash + '.headers.json')
+    if not committed(headers):
+        requests = verify_native_python_headers(prefix)
+        if not requests:
+            _durable_json(headers, proof)
+    elf = directory / (env_hash + '.elf.json')
+    errors = []
+    if not committed(elf):
+        missing = verify_native_elf(prefix, scope=scope, relocation_errors=errors)
+        for key, paths in missing.items():
+            if key in requests and requests[key] != paths:
+                raise RuntimeError('conflicting native observation identity')
+            requests[key] = paths
+        if not missing and not errors:
+            _durable_json(elf, proof)
+    return requests, errors
+
+
 def build_common(inputs):
     for folder in ("environments", "logs", "task-provenance", "wheelhouse", "caches/pip", "caches/npm", "caches/pdm", "caches/pipx"):
         (ROOT / folder).mkdir(parents=True, exist_ok=True)
@@ -2520,25 +3060,9 @@ def build_common(inputs):
     runpy.run_path(str(ROOT / 'os_packages.py'))['require_build_tools'](ROOT)
     native_requests = {}
     relocation_errors = []
-    manifest = json.loads((ROOT / 'os-manifest.json').read_bytes())
-    os_identity = hashlib.sha256(json.dumps({key: manifest[key] for key in
-        ('artifacts', 'installed_before', 'installed_after')}, sort_keys=True,
-        separators=(',', ':')).encode()).hexdigest()
+    os_identity = common_native_identity(json.loads((ROOT / 'os-manifest.json').read_bytes()))
     def check_native(prefix, env_hash, inventory):
-        scope = _environment_native_scope(env_hash)
-        _private_os_tools()['install_private_activation'](prefix, scope)
-        requests = verify_native_python_headers(prefix)
-        # The ELF proof is independent of transient acquisition observations.
-        proof = {'schema': 1, 'os_identity': os_identity, 'inventory': inventory}
-        path = ROOT / 'environments' / (env_hash + '.elf.json')
-        if path.is_symlink():
-            raise RuntimeError('unsafe ELF checkpoint')
-        errors = []
-        if not path.is_file() or json.loads(path.read_bytes()) != proof:
-            missing = verify_native_elf(prefix, scope=scope, relocation_errors=errors)
-            requests.update(missing)
-            if not missing and not errors:
-                _durable_json(path, proof)
+        requests, errors = verify_common_native(prefix, env_hash, inventory, os_identity)
         for error in errors:
             relocation_errors.append(error)
             print('SWE-Gym ELF ABI conflict: ' + error, flush=True)
@@ -2571,7 +3095,9 @@ def build_common(inputs):
                 if observed is None:
                     observed = _native_diagnostics(str(exc))
                 if observed and (prefix / 'bin/python').is_file():
-                    _native_report(_native_requests(prefix, observed, scope=_environment_native_scope(env_hash)))
+                    requirements = _native_requests(prefix, observed, scope=_environment_native_scope(env_hash))
+                    if requirements:
+                        _native_report(requirements)
                 # Retry only explicitly recognized transient transport failures;
                 # do not hide missing packages, bad hashes or solver conflicts.
                 transient = re.search(
@@ -2593,10 +3119,10 @@ def build_common(inputs):
         # Persist proof only after all official commands and the exact installed
         # package inventory succeeded. Atomic rename avoids torn JSON checkpoints.
         inventory = env_inventory(prefix)
-        check_native(prefix, env_hash, inventory)
         run("sync", "-f", str(prefix))
         _durable_json(inventory_file, inventory)
         _durable_json(recipe_file, recipe_proof)
+        check_native(prefix, env_hash, inventory)
     # Missing libraries take precedence over the ABI decision, not over its
     # evidence. The broker acquires the signed closure and reruns the probes.
     # No complete template or ELF checkpoint is written for a rejected ABI.
@@ -2709,6 +3235,7 @@ def export_setup_cache(item, output):
     """Export task-only state while reusable download bytes stay shared."""
     def perform():
         verify_os_packages()
+        receipts = _read_wheel_provenance(item)
         wheelhouse = ROOT / "wheelhouse" / item["instance_id"]
         if wheelhouse.is_symlink() or not wheelhouse.is_dir():
             raise RuntimeError("task wheelhouse is missing")
@@ -2718,6 +3245,7 @@ def export_setup_cache(item, output):
                 raise RuntimeError("unexpected task wheelhouse entry")
             wheels[path.name] = {"sha256": stream_digest(path), "size": path.stat().st_size}
         wheels = _wheel_files(wheels)
+        _bind_wheel_provenance(receipts, wheels)
         # Keep export staging on ROOT's filesystem. Hardlinks are cheap here;
         # _link_or_copy still handles /root/.local or unusual split mounts.
         with tempfile.TemporaryDirectory(prefix=".swegym-cache-", dir=ROOT) as temporary:
@@ -2779,6 +3307,7 @@ def install_setup_cache(item, artifact):
                 raise RuntimeError("content-addressed setup cache embeds duplicate wheel bytes")
             if json.loads((folder / "wheel-files.json").read_text()) != wheels:
                 raise RuntimeError("task wheel manifest differs from trusted artifact metadata")
+            _bind_wheel_provenance(_read_wheel_provenance(item, root=folder), wheels)
             wheel_store = Path(artifact.get("wheel_store", ""))
             if wheels and not _trusted_wheel_store(wheel_store):
                 raise RuntimeError("trusted task wheel store is missing")

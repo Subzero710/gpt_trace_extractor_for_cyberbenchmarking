@@ -119,9 +119,21 @@ NATIVE_METADATA_EXIT_CODE = 76
 
 
 class NativeGuestRequired(BaseException):
-    def __init__(self, requirements):
+    def __init__(self, requirements, *, optional=(), detail=None, context=None, header_failures=()):
         super().__init__('target metadata native dependency resolution required')
         self.requirements = requirements
+        self.optional = frozenset(optional)
+        self.detail = detail
+        self.context = context
+        self.header_failures = tuple(header_failures)
+        if not self.optional <= requirements.keys():
+            raise ValueError('optional native lookups lack requirements')
+
+
+class NativeSourceCompilationRejected(RuntimeError):
+    def __init__(self, diagnostic, detail):
+        super().__init__(detail)
+        self.diagnostic = diagnostic
 
 
 class NativeGuestClient:
@@ -135,21 +147,24 @@ class NativeGuestClient:
         self.script = self.source / 'scripts/native_guest_execution.py'
 
     def run(self, argv, runtime, *, timeout=None, interpreter=None, metadata_build=False,
-            input=None, install_apt=False, capture_build_requirements=False):
+            input=None, install_apt=False, capture_build_requirements=False, conda_abi=False):
         root = Path(runtime['root'])
         with tempfile.TemporaryDirectory(prefix='guest-command-', dir=root) as temporary:
             job = Path(temporary)
             request = {'schema': 1, 'source': str(self.source), 'argv': [str(arg) for arg in argv],
                        'root': str(root), 'env': runtime['env'], 'interpreter': str(interpreter) if interpreter is not None else None,
                        'timeout': timeout, 'metadata_build': metadata_build, 'install_apt': install_apt,
-                       'capture_build_requirements': capture_build_requirements,
+                       'capture_build_requirements': capture_build_requirements, 'conda_abi': conda_abi,
                        'has_input': input is not None, 'build_resolver': callable(runtime.get('_native_build_resolver')),
                        'context': runtime.get('_native_source_context'), 'local': str(self.local),
                        'git_clone_evidence': runtime.get('_native_git_clone_evidence')}
             if input is not None:
                 (job / 'input').write_bytes(input)
             atomic_json(job / 'request.json', request)
-            command = ['/usr/bin/python3', '-I', '-B', str(self.script), '--execute', str(job)]
+            if conda_abi and (install_apt or metadata_build or capture_build_requirements or interpreter is not None or input is not None):
+                raise ValueError('Conda ABI exploration must use its isolated request mode')
+            executable = str(self.local / 'conda/bin/python') if conda_abi else '/usr/bin/python3'
+            command = [executable, '-I', '-B', str(self.script), '--execute', str(job)]
             if not install_apt:
                 command = ['/usr/bin/setpriv', '--reuid', str(self.uid), '--regid', str(self.gid), '--clear-groups', '--no-new-privs', *command]
             active = {}
@@ -221,9 +236,16 @@ class NativeGuestClient:
                                 if capture_build_requirements:
                                     return result['build_requirements']
                                 return (job / 'stdout').read_bytes()
+                            detail = 'target metadata command failed: ' + result['error']
                             if result.get('requirements'):
-                                raise NativeGuestRequired(result['requirements'])
-                            raise RuntimeError('target metadata command failed: ' + result['error'])
+                                raise NativeGuestRequired(result['requirements'], detail=detail,
+                                    context=request['context'], header_failures=result.get('header_failures', ()))
+                            if 'compiler_rejection' in result:
+                                diagnostic = result['compiler_rejection']
+                                if not isinstance(diagnostic, str) or not diagnostic:
+                                    raise RuntimeError('invalid target compilation rejection evidence')
+                                raise NativeSourceCompilationRejected(diagnostic, detail)
+                            raise RuntimeError(detail)
                         if not active and time.monotonic() - last >= self.limit:
                             raise TimeoutError('target metadata orchestration stalled outside an elementary operation')
                     time.sleep(self.cadence)
@@ -342,6 +364,17 @@ def execute(job):
             with pool._registered_operation('grow target root filesystem'):
                 subprocess.run(['resize2fs', root_device], check=True, timeout=pool._operation_timeout())
             output = b''
+        elif request['conda_abi']:
+            if len(request['argv']) != 1:
+                raise RuntimeError('invalid Conda ABI exploration request')
+            abi = pool._conda_abi_module()
+            os.environ.clear()
+            os.environ.update(runtime['env'], CONDA_OFFLINE='true', CONDA_NO_PLUGINS='true', CONDA_SOLVER='classic')
+            try:
+                output = json.dumps(abi.explore_guest(json.loads(Path(request['argv'][0]).read_bytes()),
+                                                     runtime_module, pool, runtime), sort_keys=True).encode()
+            except abi.MissingNativeLibraries as exc:
+                raise pool._native_guest_module().NativeGuestRequired(exc.requirements) from exc
         else:
             interpreter = request['interpreter']
             if interpreter is not None and Path(interpreter).is_relative_to(local / 'envs'):
@@ -371,18 +404,22 @@ def execute(job):
             result['git_clone_evidence'] = runtime['_native_git_clone_evidence']
     except BaseException as exc:
         result['error'] = type(exc).__name__ + ': ' + str(exc)
+        if isinstance(exc, pool._native_guest_module().NativeGuestRequired):
+            result['requirements'] = exc.requirements
+        if isinstance(exc, pool._native_guest_module().NativeSourceCompilationRejected):
+            result['compiler_rejection'] = exc.diagnostic
         if request['metadata_build'] and request['interpreter'] is not None:
+            if getattr(exc, 'header_failures', ()):
+                result['header_failures'] = exc.header_failures
             observations = getattr(exc, 'native_observations', None)
             if observations:
                 try:
-                    with pool._registered_operation('target native compiler diagnostic'):
+                    with pool._registered_operation('target native lookup diagnostic'):
                         prefix = Path(request['interpreter']).parent.parent
-                        profile = runtime_module._native_profile(prefix,
-                            loader_needed=any(kind == 'soname' for kind, _ in observations),
-                            interpreter=request['interpreter'], environment=runtime['env'])
                         os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
                         scope = os_tools.native_scope('metadata', str(request['interpreter']))
-                        result['requirements'] = runtime_module._native_requests(prefix, observations, profile=profile, scope=scope)
+                        result['requirements'] = runtime_module._native_requests(prefix, observations, scope=scope,
+                            interpreter=request['interpreter'], environment=runtime['env'])
                 except BaseException as diagnostic:
                     result['error'] += '; native diagnostics: ' + str(diagnostic)
     finally:

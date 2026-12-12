@@ -41,6 +41,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from conda_abi_lock import historical_artifacts, integrate_abi_result
+
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 ALLOWED_HOSTS = frozenset({"conda.anaconda.org", "repo.anaconda.com"})
 ADAPTER = Path("apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym")
@@ -451,67 +453,6 @@ def validate_abi(root, lock, environments, args):
     if result.get('target') != expected_target:
         raise RuntimeError('ABI validation target/source identity differs')
     return integrate_abi_result(lock, result)
-
-
-def historical_artifacts(lock):
-    artifacts = dict(lock['artifacts'])
-    for sha, record in lock.get('abi_provenance', {}).get('unused_artifacts', {}).items():
-        if sha in artifacts and artifacts[sha] != record:
-            raise RuntimeError('conflicting historical archive metadata')
-        artifacts[sha] = record
-    return artifacts
-
-
-def integrate_abi_result(lock, result):
-    """Publish only a complete receipt for every original transaction."""
-    if (result.get('schema') != 1 or not isinstance(result.get('conda_version'), str)
-            or set(result.get('target', {})) != {'os_manifest_sha256', 'runtime_sha256', 'os_packages_sha256', 'validator_sha256'}
-            or any(not SHA.fullmatch(str(value)) for value in result['target'].values())):
-        raise RuntimeError('invalid Conda ABI validation receipt')
-    receipts = result['transactions']
-    expected = {tx['key'] for env in lock['environments'].values() for tx in env['transactions']}
-    if set(receipts) != expected:
-        raise RuntimeError('incomplete ABI validation coverage')
-    import copy
-    updated = copy.deepcopy(lock)
-    original_artifacts = historical_artifacts(lock)
-    source_transactions = lock.get('abi_provenance', {}).get('source_transactions',
-        {key: row['transactions'] for key, row in lock['environments'].items()})
-    validation = {}
-    for key, environment in updated['environments'].items():
-        previous = lock['environments'][key]['transactions']
-        validated = []
-        for tx in previous:
-            proof = receipts[tx['key']]
-            row = proof['validated']
-            if proof['original'] != tx or set(row) != set(tx) or row['key'] != tx['key'] or row['python'] != tx['python']:
-                raise RuntimeError('ABI validation transaction differs from original identity')
-            packages = row['packages']
-            if not packages or len(packages) != len(set(packages)) or any(sha not in original_artifacts for sha in packages):
-                raise RuntimeError('ABI validation escaped historical archive universe')
-            names = [original_artifacts[sha]['name'] for sha in packages]
-            if len(names) != len(set(names)):
-                raise RuntimeError('duplicate package in validated transaction')
-            python, = [original_artifacts[sha]['version'] for sha in packages if original_artifacts[sha]['name'] == 'python']
-            if '.'.join(python.split('.')[:2]) != row['python']:
-                raise RuntimeError('validated Python minor differs')
-            changed = set(packages) != set(tx['packages'])
-            if changed and not proof['conflicts']:
-                raise RuntimeError('unmotivated ABI change')
-            if any(set(conflict['packages']) == set(packages) for conflict in proof['conflicts']):
-                raise RuntimeError('ABI validation published a rejected combination')
-            validated.append(row)
-        environment['transactions'] = validated
-        validation[key] = [{'key': tx['key'], 'original': tx['packages'],
-            'validated': receipts[tx['key']]['validated']['packages'],
-            'rejected': [{'packages': conflict['packages'], 'owners': conflict['owners']}
-                         for conflict in receipts[tx['key']]['conflicts']]} for tx in previous]
-    referenced = {sha for env in updated['environments'].values() for tx in env['transactions'] for sha in tx['packages']}
-    updated['artifacts'] = {sha: original_artifacts[sha] for sha in sorted(referenced)}
-    updated['abi_provenance'] = {'schema': 1, 'source_transactions': source_transactions,
-        'unused_artifacts': {sha: record for sha, record in original_artifacts.items() if sha not in referenced},
-        'conda_version': result['conda_version'], 'target': result['target'], 'validation': validation}
-    return updated
 
 
 def write_lock(lock_path, lock, previous_bytes):

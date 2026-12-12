@@ -58,17 +58,19 @@ def test_warm_git_configuration_without_home(tmp_path, monkeypatch, with_vcs):
             assert len(subprocess.check_output(['git', 'config', '--global', '--get-regexp', 'insteadOf'], text=True).splitlines()) == 2
 
 
-@pytest.mark.parametrize('trim', [False, True])
+@pytest.mark.parametrize('memory_probe', [False, True])
 @pytest.mark.parametrize('shared', [False, True])
-def test_firstboot_never_allocates_or_enables_swap(trim, shared):
-    script = builder.firstboot('true', trim=trim, shared_warm_cache=shared)
+def test_firstboot_never_allocates_or_enables_swap(memory_probe, shared):
+    script = builder.firstboot('true', shared_warm_cache=shared, memory_probe=memory_probe)
     subprocess.run(['bash', '-n'], input=script, text=True, check=True)
     assert 'swapon' not in script
     assert 'mkswap' not in script
     assert 'fallocate' not in script
     assert 'swapoff -a' in script
     assert 'remove-legacy-swap rm --' in script
-    assert ('filesystem-trim fstrim -av' in script) is trim
+    trim = 'template_step filesystem-trim fstrim -av'
+    assert f'if [ "$rc" -eq 0 ] && ! {trim}; then' in script
+    assert script.index(trim) < script.index('template_step completion-proof sync')
     assert ('template_step cache-mount mount' in script) is shared
 
 
@@ -82,7 +84,9 @@ def test_task_boot_preserves_native_stderr():
                  'identity': {'pool_inputs_sha256': pool_inputs},
                  'digest': builder.digest, 'GUEST': builder.GUEST}
     exec(compile(ast.Module(body=[node], type_ignores=[]), '<task_boot>', 'exec'), namespace)
-    script, _ = namespace['task_boot']({'instance_id': 'sample'}, {}, mode='warm')
+    script, completion = namespace['task_boot']({'instance_id': 'sample'}, {}, pool_inputs, mode='warm')
+    assert completion['scope'] == pool_inputs
+    assert script.index("module['install_recipe_wheelhouse']()") < script.index("module['warm_task'](")
     python = script.split("<<'PY_GUEST'\n", 1)[1].rsplit('\nPY_GUEST', 1)[0]
     compile(python, '<guest>', 'exec')
     warm_calls = [call for call in ast.walk(ast.parse(python)) if isinstance(call, ast.Call)

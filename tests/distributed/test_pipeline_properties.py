@@ -412,52 +412,66 @@ def test_publication_proof_binds_exact_bytes_and_operation(payload):
 
 
 @settings(max_examples=20, deadline=None)
-@given(st.integers(min_value=1, max_value=10), st.integers(min_value=0, max_value=3), st.booleans())
-def test_publication_retries_preserve_one_sealed_generation(attempt, interruptions, renamed):
-    if os.geteuid() != 0:
-        pytest.skip('publication ownership contract requires root')
+@given(st.integers(min_value=1, max_value=10), st.booleans(), st.booleans())
+def test_locked_publication_replays_the_same_verified_pool(attempt, interrupted, renamed):
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        base = root/'base'; base.write_bytes(b'unchanged base')
-        directory = root/'dependency-pool'; directory.mkdir()
-        operation = hashlib.sha256(jobs.canonical([attempt, interruptions, renamed])).hexdigest()
-        original = directory/('incoming-' + operation + '-' + str(attempt))
+        directory = root / 'dependency-pool'
+        directory.mkdir()
+        operation = hashlib.sha256(jobs.canonical([attempt, interrupted, renamed])).hexdigest()
+        state = {'operation_id': operation, 'attempt': attempt, 'exploration_proof': 'b' * 64,
+                 'built_generation': 'c' * 64}
+        original = directory / jobs._incoming_name(state)
         original.mkdir()
-        inventory = {'kind': 'download-only-pool', 'complete': True, 'operation_id': operation}
+        payload = b'one verified object'
+        sha = hashlib.sha256(payload).hexdigest()
+        for name in ('alias', 'object'):
+            (original / name).write_bytes(payload)
+        inventory = {'kind': 'download-only-pool', 'complete': True, 'operation_id': operation,
+                     'objects': {}, 'url_index': {},
+                     'files': [{'path': name, 'sha256': sha, 'size': len(payload)}
+                               for name in ('alias', 'object')]}
         raw = jobs.canonical(inventory)
-        (original/'inventory.json').write_bytes(raw)
-        (original/'inventory.json').chmod(0o444)
-        original.chmod(0o555)
-        ready = directory/'ready'
-        if renamed: original.rename(ready)
+        (original / 'inventory.json').write_bytes(raw)
         proof = {'kind': inventory['kind'], 'manifest_sha256': hashlib.sha256(raw).hexdigest(),
-                 'runtime_integrated': 'pending'}
-        calls = []
-        def integrate(manager, state, folder, result):
-            assert folder == ready and result == proof
-            assert state['publication_attempt'] == attempt
-            calls.append(state['attempt'])
-            if len(calls) <= interruptions:
-                raise OSError('generated integration interruption')
-            return {**result, 'runtime_integrated': True}
-        state = {'operation_id': operation, 'attempt': attempt, 'publication_verified': proof,
-                 'publication_attempt': attempt}
-        manager = SimpleNamespace(base=base)
-        account = SimpleNamespace(pw_uid=1, pw_gid=os.getgid())
-        try:
-            with patch('pwd.getpwnam', return_value=account), \
-                    patch.object(jobs, '_integrate_published_pool', side_effect=integrate):
-                for retry in range(interruptions + 1):
-                    state['attempt'] = attempt + retry + 1
-                    if retry < interruptions:
-                        with pytest.raises(OSError, match='interruption'):
-                            jobs._prepare(manager, state)
-                    else:
-                        assert jobs._prepare(manager, state)['runtime_integrated'] is True
-            assert (ready/'inventory.json').read_bytes() == raw
-            assert not original.exists()
-            assert sorted(path.name for path in directory.iterdir()) == ['ready']
-            assert base.read_bytes() == b'unchanged base'
-        finally:
-            for path in directory.iterdir():
-                if path.is_dir(): path.chmod(0o700)
+                 'runtime_integrated': 'pending', 'pool_directory': str(original)}
+        candidate = {'stage': original.name, 'proof': proof}
+        state['exploration_candidate'] = candidate
+        state['acquisition_candidate'] = candidate
+        state['integration_progress'] = {'stage': 'plan', 'stage_epoch': 1, 'unit': 'bytes'}
+        plan = {**jobs.pool_acquisition(inventory, {'alias', 'object'}), 'schema': 2,
+                'candidate': candidate, 'exploration': candidate, 'generation': state['built_generation'],
+                'exploration_proof': state['exploration_proof'], 'assignment': 'd' * 64,
+                'predecessor': None}
+        state['acquisition_plan'] = hashlib.sha256(jobs.canonical(plan) + b'\n').hexdigest()
+        manager = SimpleNamespace(root=root, lock=contextlib.nullcontext)
+        manager._read = lambda _operation: state.copy()
+        manager._write = state.update
+        journal = jobs._plan_file(manager, state)
+        journal.parent.mkdir()
+        jobs.atomic_json(journal, plan)
+        expected = journal.read_bytes()
+        ready = directory / 'ready'
+        if renamed:
+            (original / 'object').unlink()
+            os.link(original / 'alias', original / 'object')
+            original.rename(ready)
+
+        def sync(path):
+            if interrupted and path == original:
+                raise OSError('generated interruption after an acquisition link')
+
+        with patch.object(jobs, 'safe', side_effect=lambda path, **kwargs: Path(path)):
+            if interrupted and not renamed:
+                with patch.object(jobs, 'sync_directory', side_effect=sync), \
+                        pytest.raises(OSError, match='interruption'):
+                    jobs._publish_acquisition_plan(manager, state, directory, None)
+                assert (original / 'alias').samefile(original / 'object')
+            result_dir, result = jobs._publish_acquisition_plan(manager, state, directory, None)
+            assert result_dir == ready
+            assert result == {**proof, 'pool_directory': str(ready), 'generation': state['built_generation']}
+            assert jobs._publish_acquisition_plan(manager, state, directory, None) == (ready, result)
+        assert (ready / 'inventory.json').read_bytes() == raw
+        assert (ready / 'alias').samefile(ready / 'object')
+        assert sorted(path.name for path in directory.iterdir()) == ['ready']
+        assert journal.read_bytes() == expected

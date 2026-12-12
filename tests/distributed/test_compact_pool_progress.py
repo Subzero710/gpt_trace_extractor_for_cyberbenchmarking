@@ -63,8 +63,8 @@ def test_failed_subprocess_reports_tail(monkeypatch,capsys):
     assert 'failure detail' in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('variants', [1, 2])
-def test_global_pip_progress_tracks_distinct_passes_and_recursive_closures(tmp_path, monkeypatch, variants):
+@pytest.mark.parametrize('variant', [0, 1])
+def test_pip_trial_progress_tracks_distinct_passes_and_recursive_closures(tmp_path, monkeypatch, variant):
     import hashlib
     import json
     import threading
@@ -93,7 +93,7 @@ def test_global_pip_progress_tracks_distinct_passes_and_recursive_closures(tmp_p
         snapshots.append(json.loads(path.read_bytes()))
     monkeypatch.setattr(pool, '_pool_progress', observe)
     monkeypatch.setattr(pool, '_pip_worker_controls', lambda: (2, 2))
-    monkeypatch.setattr(pool, '_global_pip_policy', lambda: variants)
+    monkeypatch.setattr(pool, '_global_pip_policy', lambda: variant + 1)
     calls = []
     lock = threading.Lock()
 
@@ -140,11 +140,11 @@ def test_global_pip_progress_tracks_distinct_passes_and_recursive_closures(tmp_p
     assert by_stage['Pip source evidence'][-1]['completed'] == expected
     assert by_stage['Pip materialization'][-1]['unit'] == 'bytes'
     assert by_stage['Pip materialization'][-1]['completed'] == expected * 1024
-    assert ('Pip alternatives' in by_stage) == (variants > 1)
-    if variants > 1:
+    assert ('Pip alternatives' in by_stage) == (variant != 0)
+    if variant:
         assert by_stage['Pip alternatives'][-1]['completed'] == len(groups)
     assert sum(phase == 'plan' and not alternative for _, phase, alternative in calls) == expected
-    assert sum(alternative for _, _, alternative in calls) == (len(groups) if variants > 1 else 0)
+    assert sum(alternative for _, _, alternative in calls) == (len(groups) if variant else 0)
     assert sum(phase == 'sources' for _, phase, _ in calls) == expected
     assert sum(phase == 'publish' for _, phase, _ in calls) == expected
 

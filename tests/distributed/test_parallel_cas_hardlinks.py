@@ -108,7 +108,7 @@ def test_parallel_conda_targets_share_verified_cas_archive_without_failure(tmp_p
                           (sha_common, 'shared-1-0.conda'),
                           (sha_pip, 'pip-1-0.conda')):
             artifacts[sha] = {'url': 'https://conda.anaconda.org/example/linux-64/' + name,
-                              'version': versions.get(sha, '1'),
+                              'version': versions.get(sha, '1'), 'build': '0', 'sha256': sha,
                               'name': ('python' if sha in versions else 'pip' if sha == sha_pip else 'shared')}
         instance.conda_lock = {
             'artifacts': artifacts,

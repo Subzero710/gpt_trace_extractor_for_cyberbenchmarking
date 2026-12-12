@@ -29,6 +29,116 @@ pool = load(ROOT / 'scripts/superbench_pool.py')
 guest = load(ADAPTER / 'os_packages.py')
 
 
+def test_recipe_guest_sees_only_exact_admitted_archives(tmp_path, monkeypatch):
+    runtime = load(ADAPTER / 'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', tmp_path / 'guest')
+    monkeypatch.setattr(runtime, 'TASK_INPUT_ROOT', tmp_path / 'incoming')
+    input_dir = runtime.TASK_INPUT_ROOT / 'pip-index'
+    input_dir.mkdir(parents=True)
+    destination = runtime.ROOT / 'caches/pip-index'
+    destination.mkdir(parents=True)
+    payload = b'verified recipe archive'
+    archive = input_dir / 'fixture-1-py3-none-any.whl'
+    archive.write_bytes(payload)
+    receipt = {archive.name: {'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload)}}
+    (runtime.TASK_INPUT_ROOT / 'pip-inputs.json').write_text(json.dumps(receipt))
+    outside = input_dir / 'unrelated.whl'
+    outside.write_bytes(b'other recipe input')
+    with pytest.raises(RuntimeError, match='admitted file population'):
+        runtime.install_recipe_wheelhouse()
+    outside.unlink()
+    archive.write_bytes(b'x' * len(payload))
+    with pytest.raises(RuntimeError, match='admitted bytes'):
+        runtime.install_recipe_wheelhouse()
+    archive.write_bytes(payload)
+    runtime.install_recipe_wheelhouse()
+    assert {path.name: path.read_bytes() for path in destination.iterdir()} == {archive.name: payload}
+    assert not input_dir.exists()
+
+
+
+@pytest.mark.parametrize('diagnostic', [
+    "Package fixture-module was not found in the pkg-config search path.",
+    "No package 'fixture-module' found",
+    "Package 'fixture-module', required by 'virtual:world', not found",
+])
+def test_pkgconfig_diagnostic_uses_signed_file_provider(diagnostic, tmp_path, monkeypatch):
+    runtime = load(ADAPTER/'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', ADAPTER)
+    observations = runtime._native_diagnostics(diagnostic)
+    assert observations == {('pkgconfig', 'fixture-module')}
+    assert not runtime._native_diagnostics('Please install development packages')
+    roots = ['/usr/lib/fixture/pkgconfig', '/usr/share/pkgconfig', str(tmp_path)]
+    requests = runtime._native_requests(None, observations, profile={'pkgconfig': roots})
+    key, = requests
+    assert requests[key] == ['usr/lib/fixture/pkgconfig/fixture-module.pc',
+                             'usr/share/pkgconfig/fixture-module.pc']
+    assert guest.native_requirement_paths(requests) == requests
+    matches = native.contents_matches(
+        ['usr/share/pkgconfig/fixture-module.pc libdevel/unrelated-package-name',
+         'usr/share/doc/fixture-module.pc docs/wrong'],
+        {key: set(requests[key])})
+    assert native.unique_providers(matches, set())[key] == {
+        'package': 'unrelated-package-name', 'paths': ['usr/share/pkgconfig/fixture-module.pc']}
+    with pytest.raises(RuntimeError, match='invalid native provider path'):
+        guest.native_requirement_paths({'pkgconfig:fixture-module': ['usr/share/doc/fixture-module.pc']})
+    (tmp_path/'fixture-module.pc').write_text('invalid pkg-config file')
+    assert runtime._native_requests(None, observations, profile={'pkgconfig': roots}) == {}
+    requests = runtime._native_requests(None, observations | {('pkgconfig', 'missing-peer')},
+                                        profile={'pkgconfig': roots})
+    assert len(requests) == 1 and next(iter(requests)).startswith('pkgconfig:missing-peer@')
+
+@pytest.mark.parametrize('diagnostic', [
+    '  /bin/sh: 1: fixture-tool: not found',
+    '/usr/bin/dash: 3: fixture-tool: not found',
+    'sh: 1: fixture-tool: not found',
+    '  /bin/bash: line 1: fixture-tool: command not found',
+    'bash: fixture-tool: command not found',
+])
+def test_shell_tool_diagnostic_uses_signed_file_provider(diagnostic, tmp_path, monkeypatch):
+    import os
+    import sys
+    runtime = load(ADAPTER/'guest_runtime.py')
+    monkeypatch.setattr(runtime, 'ROOT', ADAPTER)
+    observed = runtime._native_diagnostics(diagnostic)
+    assert observed == {('tool', 'fixture-tool')}
+    for unrelated in ('fixture-tool: not found', '/bin/sh: 1: ./fixture-tool: not found',
+                      '/bin/sh: 1: fixture-tool: Permission denied',
+                      'print("/bin/sh: 1: fixture-tool: not found")',
+                      'Package fixture-tool was not found'):
+        assert not runtime._native_diagnostics(unrelated)
+    # The target interpreter supplies its actual PATH; an unavailable compiler
+    # cannot prevent resolving an executable lookup unrelated to compilation.
+    target_path = os.pathsep.join([str(tmp_path), '/usr/bin', '/bin'])
+    env = {**os.environ, 'PATH': target_path, 'CC': str(tmp_path/'missing-compiler')}
+    requests = runtime._native_requests(Path(sys.prefix), observed,
+        interpreter=sys.executable, environment=env)
+    key, = requests
+    assert key.startswith('tool:fixture-tool@')
+    assert requests[key] == ['bin/fixture-tool', 'usr/bin/fixture-tool']
+    assert guest.native_requirement_paths(requests) == requests
+    matches = native.contents_matches(
+        ['usr/bin/fixture-tool utils/different-provider-name',
+         'usr/share/doc/fixture-tool docs/wrong'], {key: set(requests[key])})
+    assert native.unique_providers(matches, set())[key] == {
+        'package': 'different-provider-name', 'paths': ['usr/bin/fixture-tool']}
+    # Present executables are not re-requested, including those in the prefix.
+    tool = tmp_path/'fixture-tool'
+    tool.write_text('#!/bin/sh\nexit 0\n')
+    tool.chmod(0o755)
+    assert runtime._native_requests(Path(sys.prefix), observed,
+        interpreter=sys.executable, environment=env) == {}
+
+
+def test_lxml_shell_diagnostics_are_executable_lookups():
+    runtime = load(ADAPTER/'guest_runtime.py')
+    assert runtime._native_diagnostics(
+        'Error: Please make sure the libxml2 and libxslt development packages are installed.\n'
+        '  /bin/sh: 1: pkg-config: not found\n\n'
+        '  /bin/sh: 1: xslt-config: not found\n') == {
+            ('tool', 'pkg-config'), ('tool', 'xslt-config')}
+
+
 def test_pinned_base_and_environment_roots():
     pins = json.loads((ADAPTER / 'pins.json').read_bytes())
     contract = json.loads((ADAPTER / 'contract.json').read_bytes())
@@ -278,11 +388,11 @@ def test_shared_capture_invalidates_on_environment_and_context(tmp_path):
     assert first != runtime._capture_cache_identity('a'*64, req, {'pip_freeze':'a'}, {'CFLAGS':'-O0'})
 
 
-def test_native_repair_has_no_revision_allowlist():
+def test_artifact_donor_has_no_revision_allowlist():
     import ast
     path = ROOT/'apps/workstation-broker/src/workstation_broker/preparation.py'
     tree = ast.parse(path.read_text())
-    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_native_apt_repair_compatible')
+    node = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_metadata_artifact_compatible')
     assert not any(isinstance(item, ast.Constant) and isinstance(item.value, str)
                    and len(item.value) == 64 and all(char in '0123456789abcdef' for char in item.value)
                    for item in ast.walk(node))
@@ -467,7 +577,8 @@ def test_actual_pip_install_capture_retains_ephemeral_wheel_bytes(tmp_path):
     record_path = prefix/receipt['record']
     installed = record_path.parent.parent/'fixture/__init__.py'
     installed.write_bytes(b'changed')
-    assert runtime._captured_install_wheel(prefix, directory, 'fixture', Requirement('fixture==1')) is None
+    with pytest.raises(RuntimeError, match='installed wheel member (size|hash) differs: fixture:'):
+        runtime._captured_install_wheel(prefix, directory, 'fixture', Requirement('fixture==1'))
     assert not list(prefix.rglob('gpttrace-capture-*.pth'))
 
 
@@ -616,6 +727,131 @@ def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
     assert 'usr/include/gpttrace_fixture_missing_native_header.h' in paths
     assert not active
 
+    # The backend probes pkg-config, captures stderr and deliberately emits
+    # only a generic message, as real native extension backends can do.
+    module = 'gpttrace-fixture-missing-' + hashlib.sha256(str(tmp_path).encode()).hexdigest()
+    backend = '''import subprocess
+import sys
+
+def get_requires_for_build_wheel(config_settings=None):
+    result = subprocess.run(["pkg-config", "--modversion", MODULE],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        print("Native development files are unavailable")
+        sys.exit(1)
+    return []
+'''.replace('MODULE', repr(module))
+    (source/'fixture_backend.py').write_text(backend)
+    calls.clear()
+    with pytest.raises(transport.NativeGuestRequired) as error:
+        client.run([str(python), '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-deps',
+                    '--report', report, source], runtime, interpreter=python,
+                   metadata_build=True, capture_build_requirements=True)
+    key, = error.value.requirements
+    paths = error.value.requirements[key]
+    assert key.startswith('pkgconfig:' + module + '@')
+    assert all(path.endswith('/' + module + '.pc') for path in paths)
+    assert guest.native_requirement_paths(error.value.requirements) == error.value.requirements
+    assert not active
+
+    # The same failed shell lookup seen in real metadata backends. Neither
+    # the shell's stderr nor a compiler is required by the backend itself.
+    tool = 'fixture-tool-' + hashlib.sha256(str(tmp_path).encode()).hexdigest()
+    tool_backend = (
+        'import subprocess, sys\n'
+        'def get_requires_for_build_wheel(config_settings=None):\n'
+        '    result = subprocess.run(' + repr(tool) + ', shell=True,\n'
+        '                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n'
+        '    if result.returncode:\n'
+        '        print("Native tool unavailable")\n'
+        '        sys.exit(1)\n'
+        '    return []\n')
+    (source/'fixture_backend.py').write_text(tool_backend)
+    tool_runtime = {**runtime, 'env': {**runtime['env'], 'CC': str(tmp_path/'missing-compiler')}}
+    with pytest.raises(transport.NativeGuestRequired) as error:
+        client.run([str(python), '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-deps',
+                    '--report', report, source], tool_runtime, interpreter=python,
+                   metadata_build=True, capture_build_requirements=True)
+    key, = error.value.requirements
+    assert key.startswith('tool:' + tool + '@')
+    assert error.value.requirements[key] == ['bin/' + tool, 'usr/bin/' + tool]
+    assert guest.native_requirement_paths(error.value.requirements) == error.value.requirements
+    assert not active
+
+    # An optional probe in a successful hook must not create an APT request.
+    (source/'fixture_backend.py').write_text(backend.replace('sys.exit(1)', 'pass') + '''
+from pathlib import Path
+
+def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+    target = Path(metadata_directory) / "fixture_project-1.dist-info"
+    target.mkdir()
+    (target/"METADATA").write_text("Metadata-Version: 2.1\\nName: fixture-project\\nVersion: 1\\n")
+    (target/"WHEEL").write_text("Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+    return target.name
+''')
+    client.run([str(python), '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-deps',
+                '--report', report, source], runtime, interpreter=python,
+               metadata_build=True, capture_build_requirements=True)
+    assert not active
+
+
+    # A real source-level C error is a negative compilation witness, not a
+    # request for more system packages and not a broken guest protocol.
+    (source/'fixture_backend.py').write_text('''import subprocess
+from pathlib import Path
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+    target = Path(metadata_directory) / "fixture_project-1.dist-info"
+    target.mkdir()
+    (target/"METADATA").write_text("Metadata-Version: 2.1\\nName: fixture-project\\nVersion: 1\\n")
+    (target/"WHEEL").write_text("Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+    return target.name
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    Path("fixture.c").write_text("struct fixture { int present; }; int f(struct fixture *p) { return p->absent; }\\n")
+    subprocess.run(["gcc", "-c", "fixture.c", "-o", "fixture.o"], check=True)
+''')
+    build = [str(python), '-m', 'pip', 'wheel', '--no-deps', '--wheel-dir', exchange/'wheels', source]
+    build_runtime = {**runtime, '_native_source_context': {'kind': 'pypi-build-sdist', 'name': 'fixture-project'}}
+    with pytest.raises(transport.NativeSourceCompilationRejected) as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert 'fixture.c:' in error.value.diagnostic
+    assert 'has no member named' in error.value.diagnostic
+    assert not active
+    backend_file = source/'fixture_backend.py'
+    original_backend = backend_file.read_text()
+    backend_file.write_text(original_backend.replace(
+        'struct fixture { int present; }; int f(struct fixture *p) { return p->absent; }',
+        'enum {switch};'))
+    with pytest.raises(transport.NativeSourceCompilationRejected) as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert 'fixture.c:' in error.value.diagnostic
+    assert 'expected identifier' in error.value.diagnostic or 'cannot use keyword' in error.value.diagnostic
+    assert not active
+    missing_header = 'fixture-native-' + hashlib.sha256(str(tmp_path).encode()).hexdigest() + '.h'
+    backend_file.write_text(original_backend.replace(
+        'struct fixture { int present; }; int f(struct fixture *p) { return p->absent; }',
+        '#include <' + missing_header + '>'))
+    with pytest.raises(transport.NativeGuestRequired) as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert error.value.context == build_runtime['_native_source_context']
+    assert not error.value.optional
+    assert {pool._source_header_name(line) for line in error.value.header_failures} == {missing_header}
+    assert pool._source_native_rejection(error.value.requirements, error.value.header_failures)
+    assert not active
+    backend_file.write_text(original_backend.split('def build_wheel(')[0].replace(
+        'def get_requires_for_build_wheel(config_settings=None):\n    return []',
+        'def get_requires_for_build_wheel(config_settings=None):\n'
+        '    subprocess.run(["gcc", "-c", "fixture.c", "-o", "fixture.o"], check=False)\n'
+        '    return []') + 'def build_wheel(*args, **kwargs):\n    raise RuntimeError("fixture infrastructure error")\n')
+    with pytest.raises(RuntimeError, match='fixture infrastructure error') as error:
+        client.run(build, build_runtime, interpreter=python, metadata_build=True, capture_build_requirements=True)
+    assert not isinstance(error.value, transport.NativeSourceCompilationRejected)
+    assert not active
+
 
 def test_sealed_cas_guest_links_only_admitted_immutable_inodes(tmp_path):
     import os
@@ -669,10 +905,11 @@ def test_native_metadata_exception_is_preserved_across_worker_entry(tmp_path, mo
     identity = 'header:fixture.h@'+hashlib.sha256(json.dumps(paths,separators=(',',':')).encode()).hexdigest()
     requirements = {identity:paths}
     def fail():
-        raise transport.NativeGuestRequired(requirements)
+        raise transport.NativeGuestRequired(requirements, optional=requirements)
     monkeypatch.setattr(pool,'main',fail)
     monkeypatch.setattr('sys.argv',['superbench_pool.py'])
     with pytest.raises(SystemExit) as failure:
         pool._pool_cli_entry()
     assert failure.value.code == transport.NATIVE_METADATA_EXIT_CODE
-    assert json.loads((stage/'metadata/target-metadata-native.json').read_bytes()) == requirements
+    assert json.loads((stage/'metadata/target-metadata-native.json').read_bytes()) == {
+        'requirements': requirements, 'optional': [identity]}

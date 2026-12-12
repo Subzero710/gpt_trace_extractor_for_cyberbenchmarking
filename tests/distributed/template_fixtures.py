@@ -104,7 +104,7 @@ class CgroupFilesystemFixture:
             return self.original_close(state)
 
 
-def fixture(parent, *, activate=True, label="repo"):
+def fixture(parent, *, activate=True, label="repo", scoped=False):
     parent = Path(parent)
     root = parent / "templates"
     namespace = root / "swe-gym-lite"
@@ -218,13 +218,37 @@ def fixture(parent, *, activate=True, label="repo"):
         **{key: local.digest(folder / "audit" / name) for name, key in (
             ("environment-downloads.json", "environment_downloads_sha256"),
             ("task-inventories.json", "task_inventories_sha256"), ("vcs-provenance.json", "vcs_provenance_sha256"))}}
+    scopes = {}
+    alternate_task = None
+    alternate_scope = None
+    if scoped:
+        observations = {}
+        for logical, row in mapping.items():
+            key = row['setup_cache']
+            scope = hashlib.sha256(logical.encode()).hexdigest()
+            scopes[logical] = scope
+            observations[logical] = {scope: {'cache_record': artifacts[key], 'vcs': {},
+                'inventories': inventories[logical], 'prepared': proofs[logical],
+                'downloads': 'audit/' + key + '.downloads.json'}}
+        alternate_task = min(mapping)
+        key = mapping[alternate_task]['setup_cache']
+        alternate = folder / 'setup-caches' / (key + '-alternate.tar.gz')
+        alternate.write_bytes(b'verified alternate setup for the same task')
+        alternate.chmod(0o444)
+        alternate_scope = hashlib.sha256(b'alternate scoped inputs').hexdigest()
+        cache = {**artifacts[key], 'path': alternate.relative_to(folder).as_posix(),
+                 'size': alternate.stat().st_size, 'sha256': local.digest(alternate)}
+        observations[alternate_task][alternate_scope] = {**observations[alternate_task][scopes[alternate_task]],
+            'cache_record': cache, 'prepared': {**proofs[alternate_task], 'setup_cache_sha256': cache['sha256']}}
+        local.atomic_json(folder / 'audit/recipe-proofs.json', observations)
+        resolved['recipe_proofs_sha256'] = local.digest(folder / 'audit/recipe-proofs.json')
     generation = hashlib.sha256(local.canonical(resolved)).hexdigest()
     local.atomic_json(folder / "resolved-inputs.json", resolved)
     coverage={"tasks":len(contract["tasks"]),"repos":len({row["repo"] for row in contract["tasks"].values()}),
               "env_hashes":len(contract["environments"])}
     manifest = {**resolved, "generation": generation, "resolved_inputs_sha256": local.digest(folder / "resolved-inputs.json"),
         "invariants": {**coverage, "unmapped_tasks": 0, "missing_base_commits": 0},
-        "env_mapping": {key: row["stored_name"] for key, row in contract["environments"].items()}}
+        "env_mapping": {key: row["stored_name"] for key, row in contract["environments"].items()}, "allocation": {}}
     local.atomic_json(folder / "manifest.json", manifest)
     local.seal_validation(folder, expected)
     builder = load("fixture_local_builder", ROOT / "scripts/build_local_templates.py")
@@ -244,4 +268,5 @@ def fixture(parent, *, activate=True, label="repo"):
     return SimpleNamespace(root=root, folder=final, base=base, common=final / "common.qcow2", repo=repo,
         manifest=manifest, resolved=resolved, expected=expected, registry_path=namespace / "registry.json",
         registry=factory(root, base), factory=factory, infos=infos, generation=generation, artifacts=artifacts,
-        task_artifacts=mapping, task1=own[0], task2=own[1], contract=contract)
+        task_artifacts=mapping, task1=own[0], task2=own[1], contract=contract,
+        scopes=scopes, alternate_task=alternate_task, alternate_scope=alternate_scope)

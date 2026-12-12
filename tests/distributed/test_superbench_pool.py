@@ -803,6 +803,20 @@ class TestNativeHistoricalProviders(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'no unique'):
             pool._select_signed_native_providers(native, historical, set())
 
+    def test_only_exploratory_missing_provider_can_be_negative(self):
+        key = 'header:fixture.h'
+        native = {key: set()}
+        with self.assertRaisesRegex(RuntimeError, 'no unique'):
+            pool._partition_native_providers(native, {}, set(), set())
+        self.assertEqual(pool._partition_native_providers(native, {}, set(), {key}), ({}, {key}))
+        historical = {key: {('fixture-dev', 'usr/include/fixture.h')}}
+        providers, unavailable = pool._partition_native_providers(native, historical, set(), {key})
+        self.assertEqual(providers[key]['package'], 'fixture-dev')
+        self.assertEqual(unavailable, set())
+        historical[key].add(('other-dev', 'usr/include/fixture.h'))
+        with self.assertRaisesRegex(RuntimeError, 'no unique'):
+            pool._partition_native_providers(native, historical, set(), {key})
+
     def test_target_native_observation_enables_historical_indexes_before_transaction(self):
         module = pool._native_requirements_module()
         policy = ROOT / 'config/preparation.toml'
@@ -851,7 +865,7 @@ class TestNativeHistoricalProviders(unittest.TestCase):
             with patch.object(candidate, 'download', side_effect=download), \
                  patch.object(pool, 'invoke', side_effect=lambda args, **kw: 'pub:::::::::\nfpr:::::::::' + key_paths[args[-1]] + ':\n'), \
                  patch.object(pool, '_native_requirements_module', return_value=module), \
-                 patch.object(pool, '_native_requirement_paths', return_value={identity: paths}), \
+                 patch.object(pool, '_native_request_batch', return_value={'requirements': {identity: paths}, 'optional': []}), \
                  patch.object(pool, '_run_apt_downloads', side_effect=lambda args: calls.append(('update', any('sources-historical.list' in v for v in args)))), \
                  patch.object(pool, '_verify_golden_dpkg_inventory'), \
                  patch.object(pool, '_signed_contents_matches', side_effect=scan), \
@@ -906,6 +920,75 @@ def verified_registry_fixture(name, version):
     return {'kind':'wheel','name':name,'version':version,'filename':filename,
             'item':{'url':'https://files.pythonhosted.org/'+filename,
                     'digests':{'sha256':hashlib.sha256(f'{name}/{version}'.encode()).hexdigest()}}}
+
+
+class TestLockedSetupSyntaxProbe(unittest.TestCase):
+    @staticmethod
+    def source_archive(root, source, *, zipped, pyproject=None):
+        import tarfile
+        import zipfile
+        buffer = io.BytesIO()
+        entries = {'fixture/setup.py': source}
+        if pyproject is not None:
+            entries['fixture/pyproject.toml'] = pyproject
+        if zipped:
+            with zipfile.ZipFile(buffer, 'w') as archive:
+                for name, data in entries.items():
+                    archive.writestr(name, data)
+        else:
+            with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+                for name, data in entries.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+        payload = buffer.getvalue()
+        path = root / hashlib.sha256(payload).hexdigest()
+        path.write_bytes(payload)
+        return path
+
+    def test_setup_syntax_accepts_warnings_and_never_executes_source(self):
+        source = b'# coding: latin-1\npattern = "\\d"\nlabel = "\xe9"\nraise AssertionError("executed setup.py")\n'
+        for zipped in (False, True):
+            with self.subTest(zipped=zipped), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = self.source_archive(root, source, zipped=zipped)
+                pool._check_legacy_setup_syntax(archive, Path(sys.executable),
+                                                {'root': root, 'env': dict(os.environ)})
+
+    def test_setup_syntax_rejects_real_errors_even_without_line_number(self):
+        for source, location in ((b'pattern = "\\d"\nif :\n    pass\n', ' at line 2'),
+                                 (b'\x00', ''),
+                                 (b'# coding: nonexistent_fixture_encoding\npass\n', '')):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = self.source_archive(root, source, zipped=False)
+                interpreter = Path(sys.executable)
+                with self.assertRaises(pool._IncompatibleSourceSyntax) as caught:
+                    pool._check_legacy_setup_syntax(archive, interpreter,
+                                                    {'root': root, 'env': dict(os.environ)})
+                self.assertEqual(str(caught.exception),
+                                 'verified source setup.py cannot compile on ' + str(interpreter) + location)
+
+    def test_setup_syntax_rejects_corrupt_protocol_without_reinterpreting_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = self.source_archive(root, b'pass\n', zipped=False)
+            for response in (b'diagnostic\nvalid\n', b'invalid:None', b'invalid:0', b'\xff', b''):
+                with self.subTest(response=response), patch.object(pool, '_native_run', return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, 'invalid locked Python setup.py syntax-probe response') as caught:
+                        pool._check_legacy_setup_syntax(archive, Path(sys.executable),
+                                                        {'root': root, 'env': dict(os.environ)})
+                    self.assertNotIsInstance(caught.exception, pool._IncompatibleSourceCandidate)
+                    self.assertIn(repr(response), str(caught.exception))
+
+    def test_setup_syntax_does_not_preflight_other_backends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = self.source_archive(root, b'if :\n', zipped=True,
+                pyproject=b'[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n')
+            with patch.object(pool, '_native_run', side_effect=AssertionError('unexpected syntax probe')):
+                pool._check_legacy_setup_syntax(archive, Path(sys.executable),
+                                                {'root': root, 'env': dict(os.environ)})
 
 
 class TestGlobalPipArtifactPool(unittest.TestCase):
@@ -2543,24 +2626,9 @@ class TestVerifiedPoolResume(unittest.TestCase):
                 self.assertEqual(pool.mirror_commits(root,repo,{commit}),folder)
 
     def test_broker_selects_only_a_quiescent_matching_legacy_stage(self):
-        import ast
-        import re
-        import stat
-        import types
-        source=(ROOT/'apps/workstation-broker/src/workstation_broker/preparation.py').read_text()
-        tree=ast.parse(source)
-        names={'_salvage_identity','_retained_stage_score','retained_dependency_stage'}
-        methods=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in names]
-        self.assertEqual({x.name for x in methods},names)
-        class Scope:
-            members=staticmethod(lambda state: [])
-        namespace={'Path':Path,'SHA':re.compile(r'[0-9a-f]{64}\Z'),
-                   'TERMINAL':{'interrupted','canceled','failed','ready'},
-                   'JobScope':Scope,'hashlib':hashlib,'RuntimeError':RuntimeError,
-                   'ValueError':ValueError,'stat':stat}
-        exec(compile(ast.fix_missing_locations(ast.Module(body=methods,type_ignores=[])),
-                     '<retained-stage>', 'exec'),namespace)
-        select=namespace['retained_dependency_stage']
+        from types import SimpleNamespace
+        from workstation_broker import preparation
+        select = preparation.retained_dependency_stage
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);poolroot=root/'pool';poolroot.mkdir()
             legacy=poolroot/'incoming';legacy.mkdir(mode=0o700)
@@ -2580,13 +2648,14 @@ class TestVerifiedPoolResume(unittest.TestCase):
                 root=jobs
                 def _read(self,op):return previous
                 def _containers(self,state):return []
-            account=types.SimpleNamespace(pw_uid=os.getuid())
-            self.assertEqual(select(Manager(),poolroot,active,account),legacy)
-            previous['phase']='running'
-            self.assertIsNone(select(Manager(),poolroot,active,account))
-            previous['phase']='interrupted'
-            active['compatibility']['pool_schema']=5
-            self.assertIsNone(select(Manager(),poolroot,active,account))
+            with patch.object(preparation.JobScope, 'members', return_value=[]):
+                account=SimpleNamespace(pw_uid=os.getuid())
+                self.assertEqual(select(Manager(),poolroot,active,account),legacy)
+                previous['phase']='running'
+                self.assertIsNone(select(Manager(),poolroot,active,account))
+                previous['phase']='interrupted'
+                active['compatibility']['pool_schema']=5
+                self.assertIsNone(select(Manager(),poolroot,active,account))
 
     def test_retained_symlink_is_rejected_without_modification(self):
         with tempfile.TemporaryDirectory() as tmp:
