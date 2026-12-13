@@ -55,7 +55,7 @@ def candidate(tmp_path):
 
 
 @pytest.mark.parametrize('variants', [1, 2])
-def test_exploration_proves_alternatives_and_acquires_only_the_baseline(tmp_path, candidate, variants):
+def test_exploration_discovers_alternatives_without_acquiring_wheels(tmp_path, candidate, variants):
     candidate.operation_id = 'a' * 64
     env=target()
     (tmp_path/'metadata').mkdir()
@@ -89,13 +89,9 @@ def test_exploration_proves_alternatives_and_acquires_only_the_baseline(tmp_path
          patch.object(pool,'_materialize_solution',side_effect=materialize), \
          patch.object(pool,'_resolver_runtime_identity',return_value={'test':'sealed'}):
         pool.acquire_pip_groups(candidate,initial)
-    assert sum(1 for event in events if event[0]=='download') == 2
-    plans=[json.loads((tmp_path/'metadata'/('pip-plan-'+key+'.json')).read_text()) for key in initial]
-    versions=[{row['name']:row['version'] for row in plan['packages']} for plan in plans]
-    assert [version['common'] for version in versions] == ['1', '2']
-    count = 4
-    assert len({row['sha256'] for plan in plans for row in plan['packages']}) == count
-    assert len(list(candidate.objects.glob('*/*'))) == count
+    assert not [event for event in events if event[0]=='download']
+    assert not list((tmp_path/'metadata').glob('pip-plan-*.json'))
+    assert not list(candidate.objects.glob('*/*'))
     catalog = json.loads((tmp_path/'metadata/pip-exploration.json').read_bytes())
     assert any(len(options) > 1 for options in catalog['candidates'].values()) == (variants > 1)
 
@@ -237,7 +233,7 @@ def test_incompatible_literal_pin_has_empty_domain_without_pypi(candidate):
         assert pool._candidate_versions(candidate,'botocore',reqs,[],env)==[]
 
 
-def test_recursive_build_dependency_resolved_before_parent_publication(tmp_path, candidate):
+def test_recursive_build_dependency_discovered_without_wheel_acquisition(tmp_path, candidate):
     env=target()
     (tmp_path/'metadata').mkdir()
     groups={'root':group(env,'root')}
@@ -271,11 +267,9 @@ def test_recursive_build_dependency_resolved_before_parent_publication(tmp_path,
              patch.object(pool,'_materialize_solution',side_effect=materialize):
             pool.acquire_pip_groups(candidate,groups)
     assert ('plan',child_key) in events
-    assert ('materialize',child_key) in events
-    assert events.index(('plan',child_key)) < events.index(('materialize',child_key))
-    assert (tmp_path/'metadata'/('pip-plan-'+child_key+'.json')).exists()
-    parent=json.loads((tmp_path/'metadata/pip-plan-root.json').read_text())
-    assert child_key in parent['build_plans']
+    assert ('materialize',child_key) not in events
+    assert not list((tmp_path/'metadata').glob('pip-plan-*.json'))
+    assert set(candidate._metadata_only_pip) == {'root', child_key}
 
 
 def test_phase_budget_rejects_before_any_materialization(tmp_path, candidate):

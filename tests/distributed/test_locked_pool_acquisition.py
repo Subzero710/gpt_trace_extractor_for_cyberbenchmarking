@@ -86,7 +86,7 @@ def test_fetch_worker_consumes_a_nonempty_manifest_without_resolution(tmp_path, 
     import superbench_pool as pool
 
     payload = b'authenticated wheel bytes'
-    plan = {**pool_acquisition(inventory_for(payload), set()), 'schema': 2}
+    plan = {**pool_acquisition(inventory_for(payload), set()), 'schema': 3}
     source = tmp_path / 'plan.json'
     raw = json.dumps(plan).encode()
     source.write_bytes(raw)
@@ -155,8 +155,8 @@ def test_fetch_resolver_runtime_uses_the_worker_interpreter(monkeypatch):
 
 
 @pytest.mark.parametrize('scenario', [None, 'exploration', 'proof-changed', 'seed-changed', 'lock', 'publication',
-                                       'missing-object', 'native-round'])
-def test_pip_assignment_is_exercised_before_lock_and_published_without_building(tmp_path, monkeypatch, scenario):
+                                       'cached-alternate', 'native-round', 'materialization-failed', 'sri', 'sri-publication'])
+def test_discover_lock_acquire_then_build_only_selected_recipes(tmp_path, monkeypatch, scenario):
     from contextlib import nullcontext
     import io
     import json
@@ -235,17 +235,8 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
             return [common_one, left, small]
         return [common_two, large, left]
 
-    def materialize(candidate, rows, key, *args, **kwargs):
-        for row in rows:
-            sha = row['sha256']
-            path = candidate.objects / sha[:2] / sha
-            with candidate._state_lock:
-                if not path.exists():
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(payloads[sha])
-                candidate.reference(sha, 'python', key, len(payloads[sha]))
-                candidate.by_url[row['url']] = sha
-        return rows
+    def materialize(*args, **kwargs):
+        pytest.fail('wheel materialized during discovery')
 
     monkeypatch.setattr(pool, '_native_resolve_registry', resolve)
     monkeypatch.setattr(pool, '_materialize_solution', materialize)
@@ -290,15 +281,39 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         monkeypatch.setattr(broker, '_make_pool_parent', lambda target, _: target.parent.mkdir(parents=True, exist_ok=True))
     monkeypatch.setattr(broker, 'trusted_fetch_python', lambda: 'trusted')
     monkeypatch.setattr(broker, '_fetch_resolver_runtime', lambda _: pool._resolver_runtime_identity())
-    def compose(template_root, base, source_root, witness, recipes, proof, inventory):
-        assert witness == baseline_generation
-        chosen = (common_two, left, large) if scenario == 'missing-object' else (common_one, left, small)
-        assert recipes['left'] == pool.pip_assignment_identity({row['filename']: row['sha256'] for row in chosen})
-        assert late['sha256'] in inventory['objects']
-        events.append(('compose', None))
-        return final_generation
+    monkeypatch.setattr(broker, '_project_system_discovery', broker._project_conda_discovery)
+    chosen = (common_two, left, large) if scenario == 'cached-alternate' else (common_one, left, small)
+    selected_archives = {row['sha256']: row for row in (*chosen, right, common_one, metadata_only, late)}
+    cached = {row['sha256'] for row in (common_two, large)} if scenario == 'cached-alternate' else set()
+    registry_plan = {}
+    registry_sha = None
+    if scenario in ('sri', 'sri-publication'):
+        import base64
+        registry_body = b'fixture npm archive'
+        registry_sha = hashlib.sha256(registry_body).hexdigest()
+        payloads[registry_sha] = registry_body
+        registry_integrity = 'sha512-' + base64.b64encode(hashlib.sha512(registry_body).digest()).decode('ascii')
+        registry_plan = {pool.sri_plan_identity(registry_integrity): {
+            'integrity': registry_integrity, 'size': len(registry_body),
+            'sources': {'https://registry.npmjs.org/fixture/-/fixture.tgz': {'npm': ['fixture']}}}}
+    expected_archives = set(selected_archives) | ({registry_sha} if registry_sha is not None else set())
+    def build(args, *, progress, observe_native, recipe_options, recipe_archives):
+        assert state['acquisition_plan'] and state['publication_verified']['runtime_integrated'] == 'pending'
+        assert {task: len(options) for task, options in recipe_options.items()} == {'left': 1, 'right': 1}
+        assert next(iter(recipe_options['left'].values())) == {row['filename']: row['sha256'] for row in chosen}
+        assert set(recipe_archives) == expected_archives
+        for sha, path in recipe_archives.items():
+            assert path.read_bytes() == payloads[sha]
+        events.append(('build', None))
+        if scenario == 'materialization-failed':
+            observe_native('left', {'header:first.h': ['usr/include/first.h']})
+        state['built_generation'] = final_generation
+        return tmp_path / final_generation
 
-    builder = SimpleNamespace(compose_generation=compose)
+    builder = SimpleNamespace(build=build, VIRTUAL_GIB=1, FREE_SPACE_GIB=1)
+    monkeypatch.setattr(broker, '_check_materialized_generation', lambda *args: None)
+    monkeypatch.setattr(broker, '_template_registry', lambda *args: object())
+    monkeypatch.setattr(broker, 'activate', lambda *args: events.append(('activate', None)))
     monkeypatch.setattr(broker, '_preparation_source_module',
                         lambda manager, filename, expected=None: pool if filename == 'superbench_pool.py' else builder)
     original_chmod = Path.chmod
@@ -323,7 +338,18 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
                     destination.parent.mkdir(exist_ok=True, parents=True)
                     if not destination.exists():
                         os.link(path, destination)
-        pool.acquire_pip_groups(experiment, groups, metadata_only={env_key})
+        if scenario == 'native-round' and not current.get('exploration_round'):
+            events.append(('native', None))
+            raise broker.NativeResolutionRequired({'header:first.h': ['usr/include/first.h']})
+        for sha in cached:
+            target = experiment.objects / sha[:2] / sha
+            target.parent.mkdir(exist_ok=True, parents=True)
+            if not target.exists():
+                target.write_bytes(payloads[sha])
+                target.chmod(0o444)
+        pool.acquire_pip_groups(experiment, groups)
+        broker.atomic_json(folder / "metadata/conda-acquisition.json", {})
+        broker.atomic_json(folder / "metadata/npm-acquisition.json", registry_plan)
         expected = [file for file in sorted(folder.rglob('*')) if file.is_file()]
         inventory = {'kind': 'download-only-pool', 'complete': True, 'issues': [], 'operation_id': operation,
                      'objects': experiment.links, 'url_index': experiment.by_url, 'provenance': experiment.provenance,
@@ -337,42 +363,15 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         state['exploration_sealing'] = {'stage': folder.name, 'proof': proof}
         state['integration_progress'] = {'stage': 'plan', 'stage_epoch': 1, 'unit': 'bytes'}
         if not current.get('exploration_round'):
-            assert small['sha256'] not in inventory['objects']
-            assert heavy['sha256'] not in inventory['objects']
+            assert set(inventory['objects']) == cached
         return state.copy()
 
     def seal(manager, current, root):
         state['exploration_candidate'] = state.pop('exploration_sealing')
         return state.copy()
 
-    baseline_native = {'header:first.h': ['usr/include/first.h']}
-    alternate_native = {'tool:other': ['usr/bin/other']}
-
-    def exercise(manager, current, folder, candidate, recipes, archives):
-        assert current.get('acquisition_plan') is None
-        assert current.get('exploration_proof') is None
-        assert candidate['proof']['pool_directory'] == str(folder)
-        assert {task: len(options) for task, options in recipes.items()} == {'left': 2, 'right': 1}
-        assert {frozenset(files.values()) for files in recipes['left'].values()} == {
-            frozenset(row['sha256'] for row in (common_one, left, small)),
-            frozenset(row['sha256'] for row in (common_two, left, large))}
-        assert late['sha256'] not in archives and heavy['sha256'] not in archives
-        for sha, path in archives.items():
-            assert path.read_bytes() == payloads[sha]
-        if scenario == 'native-round':
-            if not current.get('exploration_round'):
-                events.append(('native', None))
-                raise broker.NativeResolutionRequired({**baseline_native, **alternate_native})
-            assert current['exploration_round'] == 1
-            assert current['native_requests'] == {**baseline_native, **alternate_native}
-        if current.get('built_generation') is None:
-            events.append(('recipes', None))
-            state['built_generation'] = baseline_generation
-        return baseline_generation
-
     monkeypatch.setattr(broker, '_acquire_exploration_candidate', acquire)
     monkeypatch.setattr(broker, '_seal_exploration_candidate', seal)
-    monkeypatch.setattr(broker, '_build_proved_templates', exercise)
 
     def run(manager, state, root, account, interpreter, source, program, output, argv, *, extra_fds):
         assert argv[0] == '--execute-acquisition'
@@ -380,9 +379,18 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         raw = os.read(extra_fds[0], os.fstat(extra_fds[0]).st_size)
         assert hashlib.sha256(raw).hexdigest() == argv[4]
         plan = json.loads(raw)
-        phase = 'publication' if state.get('acquisition_plan') else 'exploration'
-        expected = [small] if phase == 'exploration' else [metadata_only, late]
-        records = {row['sha256']: row for row in expected}
+        assert state.get('acquisition_plan')
+        phase = 'publication'
+        if '--sri-only' in argv:
+            assert plan['sri_transfers'] == registry_plan
+            def transfer(url, path, *, sri, limit):
+                assert sri == registry_integrity and limit == len(registry_body)
+                events.append(('sri-transfer', phase))
+                path.write_bytes(registry_body)
+                path.chmod(0o600)
+            pool.acquire_sri_archives(registry_plan, output, (), transfer=transfer)
+            return 0
+        records = {sha: row for sha, row in selected_archives.items() if sha not in cached}
         assert plan['remaining_bytes'] == sum(row['download_size'] for row in records.values())
 
         def fetch(url, path, *, sha, limit):
@@ -401,7 +409,7 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
 
         def interrupt_after_receipt(path, value):
             original_atomic_json(path, value)
-            if value.get('generation') == baseline_generation:
+            if value.get('schema') == 3 and 'optimizer_seed' in value:
                 raise OSError('fixture interruption after the first recipe proof')
 
         with monkeypatch.context() as harness:
@@ -410,7 +418,7 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
                 broker._explore_preparation(manager, state.copy(), root, account, None)
     explored = broker._explore_preparation(manager, state.copy(), root, account, None)
     certified = broker._read_exploration_proof(manager, explored)
-    assert certified['schema'] == 2
+    assert certified['schema'] == 3
     assert certified['optimizer_seed']
     assert {task: len(rows) for task, rows in certified['recipes'].items()} == {'left': 2, 'right': 1}
     assert not list(root.rglob(late['sha256']))
@@ -426,10 +434,6 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
         pytest.fail('Pip closure validation after exploration sealing')
     monkeypatch.setattr(pool, '_pip_plan_data', no_graph_validation)
     monkeypatch.setattr(pool, '_validate_pip_plan_graph', no_graph_validation)
-    if scenario == 'missing-object':
-        # A storage loss before locking changes cost, never the set of certified solutions.
-        for path in root.rglob(small['sha256']):
-            path.unlink()
     if scenario == 'lock':
         def interrupt_lock(value):
             if value.get('acquisition_plan'):
@@ -443,15 +447,11 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
     locked = broker._lock_acquisition_plan(manager, explored, root, None)
     lock_bytes = broker._plan_file(manager, state).read_bytes()
     manifest = json.loads(lock_bytes)
-    assert manifest['generation'] == final_generation
-    expected_size = late['download_size'] + metadata_only['download_size']
-    assert manifest['remaining_bytes'] == expected_size
-    assert manifest['proof_generation'] == certified['generation']
-    def no_functional_work(*args, **kwargs):
-        pytest.fail('functional work after acquisition lock')
-    monkeypatch.setattr(broker, '_build_proved_templates', no_functional_work)
-    monkeypatch.setattr(broker, '_preparation_source_module', no_functional_work)
-    if scenario == 'publication':
+    assert 'generation' not in manifest
+    assert manifest['remaining_bytes'] == sum(row['download_size'] for sha, row in selected_archives.items() if sha not in cached)
+    assert manifest['exploration_proof'] == state['exploration_proof']
+    assert not [event for event in events if event[0] in ('build', 'transfer')]
+    if scenario in ('publication', 'sri-publication'):
         def interrupt_publication(value):
             if 'publication_verified' in value:
                 raise OSError('fixture interruption after the atomic rename')
@@ -463,20 +463,29 @@ def test_pip_assignment_is_exercised_before_lock_and_published_without_building(
                 broker._publish_acquisition_plan(manager, locked, root, account)
         assert broker._locked_publication_matches(manager, state, root / 'ready')
     ready, proof = broker._publish_acquisition_plan(manager, state.copy(), root, account)
-    assert proof['generation'] == final_generation
-    unused = small['sha256'] if scenario == 'missing-object' else large['sha256']
-    assert unused not in json.loads((ready / 'inventory.json').read_bytes())['objects']
-    if scenario != 'missing-object':
-        assert (stage / f'objects/sha256/{unused[:2]}/{unused}').read_bytes() == payloads[unused]
-    late_path = manifest['objects'][late['sha256']]['path']
-    assert (ready / late_path).read_bytes() == payloads[late['sha256']]
+    assert 'generation' not in proof
+    assert proof['runtime_integrated'] == 'pending'
+    assert set(json.loads((ready / 'inventory.json').read_bytes())['objects']) == expected_archives
+    if registry_plan:
+        assert json.loads((ready / 'metadata/npm-acquisition-results.json').read_bytes())['plan'] == state['acquisition_plan']
     assert broker._publish_acquisition_plan(manager, state.copy(), root, account) == (ready, proof)
+    if scenario == 'materialization-failed':
+        with pytest.raises(RuntimeError, match='plan retained unchanged'):
+            broker._materialize_templates(manager, state.copy(), ready, proof)
+        assert state['publication_verified']['runtime_integrated'] == 'pending'
+        assert state['materialization_observations']
+    else:
+        result = broker._materialize_templates(manager, state.copy(), ready, proof)
+        assert result['generation'] == final_generation and result['runtime_integrated'] is True
     assert broker._plan_file(manager, state).read_bytes() == lock_bytes
-    expected = [('transfer', 'exploration'), ('recipes', None), ('optimize', None), ('compose', None),
-                ('transfer', 'publication'), ('transfer', 'publication')]
+    expected = [('optimize', None)] + [('transfer', 'publication')] * len(set(selected_archives)-cached)
+    if registry_plan:
+        expected.append(('sri-transfer', 'publication'))
+    expected.append(('build', None))
+    if scenario != 'materialization-failed':
+        expected.append(('activate', None))
     if scenario == 'native-round':
-        expected.insert(1, ('native', None))
-        assert len([event for event in events if event[0] == 'resolve']) == 6
+        expected.insert(0, ('native', None))
     assert [event for event in events if event[0] != 'resolve'] == expected
     with pytest.raises(RuntimeError, match='cannot reopen completed exploration'):
         broker._explore_preparation(manager, explored, root, account, None)

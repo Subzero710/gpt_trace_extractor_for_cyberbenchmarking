@@ -95,23 +95,44 @@ def test_discover_exposes_only_annotated_or_attachment_tools_without_forcing(
 
 
 def test_fetch_only_downloads_adapter_owned_source_files(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from gpt_trace_runner.superbench.adapters import gaia
+
     monkeypatch.setenv("GPT_TRACE_SUPERBENCH_SOURCE_ROOT", str(tmp_path))
     adapter = GAIAAdapter()
     calls = []
+    attachment = "2023/validation/sample.txt"
+    payload = b"42\n"
 
     def fake_fetch(filename):
-        calls.append(filename)
-        destination = adapter._local_path(filename)
+        assert filename == GAIA_METADATA_FILE
+        calls.append(('metadata', filename))
+        return _write_metadata(adapter._local_path(filename))
+
+    def discover(storage, *, url, revision, **kwargs):
+        calls.append(('discover', url))
+        return {'url': url, 'revision': revision, 'etag': hashlib.sha256(payload).hexdigest(),
+                'size': len(payload)}
+
+    def acquire(storage, destination, *, url, revision, locked, **kwargs):
+        plan, = adapter.source_root.glob('source-plan-*.json')
+        assert json.loads(plan.read_bytes())['inputs']['files'][attachment] == locked
+        assert not plan.stat().st_mode & 0o222
+        calls.append(('acquire', url))
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if filename == GAIA_METADATA_FILE:
-            _write_metadata(destination)
-        else:
-            destination.write_text("42\n", encoding="utf-8")
+        destination.write_bytes(payload)
         return destination
 
     monkeypatch.setattr(adapter, "_fetch_file", fake_fetch)
+    monkeypatch.setattr(gaia, 'discover_artifact', discover)
+    monkeypatch.setattr(gaia, 'fetch_artifact', acquire)
     adapter.fetch()
-    assert calls == [GAIA_METADATA_FILE, "2023/validation/sample.txt"]
+    url = adapter._remote_url(attachment)
+    assert calls == [('metadata', GAIA_METADATA_FILE), ('discover', url), ('acquire', url)]
+    adapter.fetch()
+    assert calls[-1] == ('acquire', url)
+    assert len(calls) == 4
 
 
 @pytest.mark.asyncio

@@ -555,7 +555,7 @@ def test_abi_probe_reports_real_missing_soname_without_rejecting_archive(tmp_pat
 
 
 @pytest.mark.parametrize('cached', [True, False])
-def test_conda_exploration_measures_archive_population_once(tmp_path, monkeypatch, cached):
+def test_conda_exploration_acquires_only_demanded_archives(tmp_path, monkeypatch, cached):
     import io
     import time
     import distributed
@@ -601,18 +601,82 @@ def test_conda_exploration_measures_archive_population_once(tmp_path, monkeypatc
             snapshots.append(current)
     monkeypatch.setattr(progress, '_publish_snapshot', publish)
     monkeypatch.setattr(pool, '_POOL_PROGRESS', progress)
-    # Exercise the actual exploration entry point, stopping at the VM boundary.
-    class BootstrapReached(Exception):
+    from types import SimpleNamespace
+    class GuestReached(Exception):
         pass
-    def bootstrap(*args):
-        raise BootstrapReached()
-    monkeypatch.setattr(pool, '_native_bootstrap', bootstrap)
-    with pytest.raises(BootstrapReached):
-        pool._explore_conda_abi(candidate, 'b'*64, {}, {}, {})
-    counts = [row['completed'] for row in snapshots if row['stage'] == 'Conda archives size discovery']
-    assert counts == list(range(len(lock['artifacts']) + 1))
-    expected = [] if cached else [next(iter(lock['artifacts'].values()))['url']]
+    requested = [next(iter(lock['artifacts']))]
+    def run(argv, runtime, **kwargs):
+        assert not measured and not transferred and not candidate.links
+        assert runtime['_conda_archive_resolver'](requested) == requested
+        assert runtime['_conda_archive_resolver'](requested) == requested
+        raise GuestReached()
+    runtime = {'root': tmp_path / 'native'}
+    runtime['root'].mkdir()
+    identities = {tx['key']: hashlib.sha256(json.dumps(tx, sort_keys=True).encode()).hexdigest()
+                  for env in lock['environments'].values() for tx in env['transactions']}
+    monkeypatch.setattr(pool, '_conda_abi_context', lambda *args: ({'budget': 3}, identities))
+    monkeypatch.setattr(pool, '_native_bootstrap', lambda *args: None)
+    monkeypatch.setattr(pool, '_ensure_metadata_apt', lambda *args: None)
+    candidate.checkpoint_sources = ()
+    candidate.native_guest = SimpleNamespace(run=run)
+    with pytest.raises(GuestReached):
+        pool._explore_conda_abi(candidate, 'b'*64, {}, {}, runtime)
+    counts = [row['completed'] for row in snapshots if row['stage'] == 'Conda probe archives size discovery']
+    assert counts == [0, 1]
+    expected = [] if cached else [lock['artifacts'][requested[0]]['url']]
     assert measured == transferred == expected
-    assert set(candidate.links) == set(lock['artifacts'])
-    manifest = json.loads((stage / 'metadata/conda-volume.json').read_bytes())
-    assert manifest['sizes'] == {sha: len(payloads[row['url']]) for sha, row in lock['artifacts'].items()}
+    assert set(candidate.links) == set(requested)
+
+
+def test_discover_conda_records_missing_archives_without_fetching(tmp_path, monkeypatch):
+    import superbench_pool as pool
+    lock, *_ = exploration_fixture()
+    stage = tmp_path / 'stage'
+    (stage / 'downloads').mkdir(parents=True)
+    (stage / 'metadata').mkdir()
+    candidate = pool.Pool(stage)
+    sizes = {row['url']: len('-'.join(row[key] for key in ('name', 'version', 'build')).encode())
+             for row in lock['artifacts'].values()}
+    monkeypatch.setattr(pool, '_archive_content_length', sizes.__getitem__)
+    monkeypatch.setattr(pool, 'fetch', lambda *args, **kwargs: pytest.fail('archive body acquired during discovery'))
+    plans, _ = pool.discover_locked_conda(candidate, lock)
+    assert plans == {env: [tx['key'] for tx in row['transactions']] for env, row in lock['environments'].items()}
+    assert not candidate.links
+    planned = json.loads((stage / 'metadata/conda-acquisition.json').read_bytes())
+    projected = pool.project_conda_inventory({'objects': {}, 'files': [], 'url_index': {}, 'provenance': {}}, planned)
+    assert set(projected['objects']) == set(lock['artifacts'])
+    assert projected['provenance']['conda'] == {tx['key']: sorted(tx['packages'])
+            for row in lock['environments'].values() for tx in row['transactions']}
+    assert all(row['size'] == sizes[lock['artifacts'][sha]['url']] for sha, row in projected['objects'].items())
+
+
+def test_complete_abi_receipts_do_not_acquire_historical_archives(tmp_path, monkeypatch):
+    import superbench_pool as pool
+    from types import SimpleNamespace
+    lock, *_ = exploration_fixture()
+    stage = tmp_path / 'stage'
+    (stage / 'metadata').mkdir(parents=True)
+    candidate = pool.Pool(stage)
+    candidate.conda_lock = lock
+    retained = tmp_path / 'retained'
+    receipts = retained / 'metadata/conda-abi-checkpoints'
+    receipts.mkdir(parents=True)
+    result = result_for(lock)
+    identities = {key: hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+                  for key, row in result['transactions'].items()}
+    for key, identity in identities.items():
+        (receipts / (identity + '.json')).write_text(json.dumps({'identity': identity, 'receipt': result['transactions'][key]}))
+    candidate.checkpoint_sources = (retained,)
+    runtime = {'root': tmp_path / 'native', 'prefixes': {}}
+    runtime['root'].mkdir()
+    monkeypatch.setattr(pool, '_conda_abi_context', lambda *args: ({'budget': 3}, identities))
+    monkeypatch.setattr(pool, '_native_bootstrap', lambda *args: None)
+    monkeypatch.setattr(pool, '_ensure_metadata_apt', lambda *args: None)
+    monkeypatch.setattr(pool, '_locked_conda_volume', lambda *args: pytest.fail('historical archive acquisition with complete receipts'))
+    def run(paths, *_args, **_kwargs):
+        assert json.loads(paths[0].read_bytes())['completed'] == result['transactions']
+        return json.dumps({'result': result, 'materialized': []})
+    candidate.native_guest = SimpleNamespace(run=run)
+    (stage / 'metadata/apt-closure.json').write_text('{}')
+    assert pool._explore_conda_abi(candidate, 'b'*64, {}, {}, runtime) == abi.effective_lock(lock, result)
+    assert not candidate.links

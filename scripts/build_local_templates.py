@@ -1621,16 +1621,21 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
             progress(stage, completed, total, unit, details)
     if os.geteuid() != 0:
         raise RuntimeError("local preparation requires the execution host root execution broker")
-    from workstation_broker.preparation import (verify_worker_claim, _candidate_inventory,
-                                                NativeResolutionRequired)
+    from workstation_broker.preparation import (verify_worker_claim, _read_locked_acquisition,
+                                                verify_published_inventory, NativeResolutionRequired)
     job = verify_worker_claim(args.operation_id)
     pool_compatibility = job["compatibility"]
-    candidate = job.get("exploration_build")
-    if (not isinstance(candidate, dict) or job.get("exploration_proof") is not None
-            or job.get("acquisition_plan") is not None):
-        raise RuntimeError("template construction requires an active exploration assignment")
-    dependency_pool, pool_record = _candidate_inventory(BASE.parent / "dependency-pool", job, candidate)
-    publication = candidate["proof"]
+    publication = job.get("publication_verified")
+    if (job.get("acquisition_plan") is None or not isinstance(publication, dict)
+            or publication.get('runtime_integrated') != 'pending'):
+        raise RuntimeError("template construction requires a published locked acquisition")
+    from types import SimpleNamespace
+    plan = _read_locked_acquisition(SimpleNamespace(root=BASE.parent / 'preparations'), job)
+    if (recipe_options != plan['recipes'] or any(len(rows) != 1 for rows in recipe_options.values())
+            or publication['manifest_sha256'] != plan['candidate']['proof']['manifest_sha256']):
+        raise RuntimeError('template construction differs from selected locked recipes')
+    dependency_pool = BASE.parent / 'dependency-pool' / 'ready'
+    pool_record = verify_published_inventory(dependency_pool, job, publication)
     archives = PublishedPoolArchives(dependency_pool, pool_record)
     closure_relative = "metadata/apt-closure.json"
     rows = archives.metadata(closure_relative)
@@ -1720,13 +1725,13 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
                 # An interrupted seal/atomic rename is recoverable without any
                 # rebuild. Validate every immutable byte before publication.
                 from gpt_trace_transport.local_templates import verify_manifest, verify_local_validation
-                from workstation_broker.preparation import _check_explored_generation
+                from workstation_broker.preparation import _check_materialized_generation
                 from types import SimpleNamespace
                 manifest = verify_manifest(staged, job["compatibility"], source_root=ROOT)
                 verify_local_validation(staged, manifest, expected=job["compatibility"])
                 manager = SimpleNamespace(base=BASE, template_root=TEMPLATES, source_root=ROOT)
                 return install_generation(staged, target_root, manifest,
-                    lambda final, generation: _check_explored_generation(
+                    lambda final, generation: _check_materialized_generation(
                         manager, generation, publication, args.operation_id))
             print("resuming verified host preparation " + args.operation_id, flush=True)
         else:
@@ -2890,8 +2895,8 @@ PY_APT_VALIDATE
             from gpt_trace_transport.local_templates import canonical
             prepared_proofs, vcs_provenance, task_inventories = {}, {}, {}
             recipe_proofs = {task: {} for task in inputs["tasks"]}
-            if set(recipe_options) != set(recipe_proofs) or any(not rows for rows in recipe_options.values()):
-                raise RuntimeError("exploration wheelhouses differ from the pinned task contract")
+            if set(recipe_options) != set(recipe_proofs) or any(len(rows) != 1 for rows in recipe_options.values()):
+                raise RuntimeError("locked wheelhouses differ from the pinned task contract")
             witnesses = {task: next(iter(rows)) for task, rows in recipe_options.items()}
 
             def record_recipe(logical, scope, done, downloads):
@@ -2911,13 +2916,6 @@ PY_APT_VALIDATE
                         from gpt_trace_transport.local_templates import sync_directory
                         sync_directory(audit)
 
-            blocked = job.get("exploration_observations", {})
-            native_demands = {}
-            for requirements in blocked.values():
-                for key, paths in requirements.items():
-                    if key in native_demands and native_demands[key] != paths:
-                        raise RuntimeError("conflicting persisted native observations")
-                    native_demands[key] = paths
             incoming = scratch_root / "swe-gym-task"
             scratch_tasks_root = scratch_root / "tasks"
             scratch_tasks_root.mkdir(mode=0o700, exist_ok=True)
@@ -2925,17 +2923,13 @@ PY_APT_VALIDATE
             work = ((logical, item, scope, files) for logical, item in task_order
                     for scope, files in recipe_options[logical].items())
             recipe_count = sum(len(rows) for rows in recipe_options.values())
-            largest_task, largest_options = max(recipe_options.items(), key=lambda row: (len(row[1]), row[0]))
-            print(f"recipe exploration: tasks={len(recipe_options)} scopes={recipe_count} "
-                  f"largest_task={largest_task} largest_scope_count={len(largest_options)}", flush=True)
+            print(f"locked recipe materialization: tasks={len(recipe_options)} scopes={recipe_count}", flush=True)
             cache_volumes = set()
             for task_index, (logical, item, scope, files) in enumerate(work):
                 if hashlib.sha256(canonical(files) + b"\n").hexdigest() != scope:
-                    raise RuntimeError("exploration wheelhouse identity differs")
+                    raise RuntimeError("locked wheelhouse identity differs")
                 variant_key = mapping[logical]["setup_cache"] + "-" + scope
-                if variant_key in blocked:
-                    continue
-                report("Préparation des recettes", task_index, recipe_count, "recettes", logical)
+                report("Matérialisation des recettes sélectionnées", task_index, recipe_count, "recettes", logical)
                 free_space(staged, margin)
                 task_scratch = scratch_tasks_root / ("task-" + quote(logical, safe="-_.")) / scope
                 warm_path = task_scratch / "warm.qcow2"
@@ -3090,11 +3084,7 @@ PY_APT_VALIDATE
                 except NativeResolutionRequired as demand:
                     requested = native_tools.native_requirement_paths(demand.requirements)
                     observe_native(variant_key, requested)
-                    for key, paths in requested.items():
-                        if key in native_demands and native_demands[key] != paths:
-                            raise RuntimeError("conflicting target native observations") from demand
-                        native_demands[key] = paths
-                    continue
+                    raise
                 proof = guest_json(warm, "/opt/swe-gym-task/cache-proof.json")
                 wheels = import_wheel_cas(warm, logical, proof)
                 archive = cache_folder / (variant_key + ".tar.gz")
@@ -3138,11 +3128,9 @@ PY_APT_VALIDATE
                 _discard(incoming)
             print(f"recipe cache volumes used={len(cache_volumes)} "
                   f"physical_bytes={physical_bytes(cache_volumes)}", flush=True)
-            if native_demands:
-                raise NativeResolutionRequired(native_demands)
             if any(proofs.keys() != recipe_options[logical].keys() for logical, proofs in recipe_proofs.items()):
                 raise RuntimeError("scoped recipe proof coverage differs")
-            report("Préparation des recettes", recipe_count, recipe_count, "recettes")
+            report("Matérialisation des recettes sélectionnées", recipe_count, recipe_count, "recettes")
             atomic_json(audit / "recipe-proofs.json", recipe_proofs)
             atomic_json(audit / "task-inventories.json", task_inventories)
             atomic_json(audit / "vcs-provenance.json", vcs_provenance)

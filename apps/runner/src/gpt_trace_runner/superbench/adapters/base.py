@@ -3,6 +3,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import os
+import hashlib
+import json
 from pathlib import Path
 
 from ..models import EvaluationResult, TaskSpec
@@ -33,6 +35,34 @@ class BenchmarkAdapter(ABC):
     def fetch(self) -> None:
         """Fetch/pin upstream source material required by this adapter, if any."""
         return None
+
+    def run_source_fetch(self, revision, *, discover, validate, acquire, verify):
+        """Discovery -> immutable source plan -> acquisition -> verification.
+
+        Source metadata indispensable to discovery is admitted by discover.
+        On retry, no resolver or metadata lookup may change the frozen plan.
+        The execution host separately owns any environment preparation.
+        """
+        from gpt_trace_transport.local_templates import atomic_json, canonical, safe
+        from gpt_trace_transport.object_store import ObjectStore
+        root = self.source_root
+        root.mkdir(parents=True, exist_ok=True)
+        safe(root, directory=True, owner=os.geteuid())
+        identity = {'schema': 1, 'adapter': self.adapter_id, 'revision': revision}
+        key = hashlib.sha256(canonical(identity)).hexdigest()
+        plan_path = root / ('source-plan-' + key + '.json')
+        with ObjectStore(root.parent).acquisition(key, scope='source-plan'):
+            if plan_path.exists() or plan_path.is_symlink():
+                plan = json.loads(safe(plan_path, immutable=True, owner=os.geteuid()).read_bytes())
+                if set(plan) != {'identity', 'inputs'} or plan['identity'] != identity:
+                    raise RuntimeError('source fetch plan identity differs')
+                validate(plan['inputs'])
+            else:
+                plan = {'identity': identity, 'inputs': discover()}
+                validate(plan['inputs'])
+                atomic_json(plan_path, plan)
+            acquire(plan['inputs'])
+            verify(plan['inputs'])
 
     @abstractmethod
     def discover_tasks(self) -> list[TaskSpec]: ...

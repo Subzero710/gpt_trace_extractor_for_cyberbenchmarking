@@ -114,8 +114,35 @@ def _stored_blob(store, client, url, headers, token, size, partial):
     return store.publish(partial, sha, size=size, seal_owned=True)
 
 
-def fetch_artifact(storage, destination, *, url, revision, client, authorization):
+def discover_artifact(storage, *, url, revision, client, authorization):
+    """Authenticate the remote identity and length without transferring the body."""
+    origin = hashlib.sha256(url.encode()).hexdigest()
+    receipt = storage / 'hub-receipts' / (origin + '.json')
+    if receipt.exists() or receipt.is_symlink():
+        record = json.loads(safe(receipt, immutable=True, owner=os.geteuid()).read_bytes())
+        if record['url'] != url or record['revision'] != revision:
+            raise ValueError('stored Hub receipt belongs to a different source')
+        token, size = record['etag'], record['size']
+    else:
+        token, size = _identity(client, url, revision,
+                                {'Authorization': authorization(), 'Accept-Encoding': 'identity'})
+    locked = {'url': url, 'revision': revision, 'etag': token, 'size': size}
+    validate_artifact_identity(locked, url=url, revision=revision)
+    return locked
+
+
+def validate_artifact_identity(locked, *, url, revision):
+    if (set(locked) != {'url', 'revision', 'etag', 'size'} or locked['url'] != url
+            or locked['revision'] != revision
+            or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', str(locked['etag']))
+            or type(locked['size']) is not int or locked['size'] < 0):
+        raise ValueError('invalid locked Hub source identity')
+
+
+def fetch_artifact(storage, destination, *, url, revision, client, authorization, locked=None):
     """Use a durable source receipt or authenticate the pinned remote blob."""
+    if locked is not None:
+        validate_artifact_identity(locked, url=url, revision=revision)
     destination.parent.mkdir(parents=True, exist_ok=True)
     safe(destination.parent, directory=True, owner=os.geteuid())
     store = ObjectStore(storage)
@@ -130,6 +157,8 @@ def fetch_artifact(storage, destination, *, url, revision, client, authorization
             record = json.loads(safe(receipt, immutable=True, owner=os.geteuid()).read_bytes())
             if record['url'] != url or record['revision'] != revision:
                 raise ValueError('stored Hub receipt belongs to a different source')
+            if locked is not None and any(record[key] != value for key, value in locked.items()):
+                raise ValueError('stored Hub receipt differs from locked plan')
             if destination.exists() or destination.is_symlink():
                 store.publish(destination, record['sha256'], size=record['size'], seal_owned=True)
             else:
@@ -141,7 +170,8 @@ def fetch_artifact(storage, destination, *, url, revision, client, authorization
             return destination
 
         headers = {'Authorization': authorization(), 'Accept-Encoding': 'identity'}
-        token, size = _identity(client, url, revision, headers)
+        token, size = (_identity(client, url, revision, headers) if locked is None
+                       else (locked['etag'], locked['size']))
         if destination.exists() or destination.is_symlink():
             sha = _source_sha(destination, token, size)
             store.publish(destination, sha, size=size, seal_owned=True)

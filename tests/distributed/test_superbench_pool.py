@@ -2992,7 +2992,8 @@ class TestContractClosureRegressionV4(unittest.TestCase):
             self.assertEqual(len(lock['environments'][env]['transactions']),2)
         source=(ROOT/'scripts/superbench_pool.py').read_text()
         self.assertIn("base_target_by_env[env]=transaction_targets[row['transactions'][0]['key']]",source)
-        self.assertIn('acquire_locked_conda(pool,conda_lock)',source)
+        self.assertIn('discover_locked_conda(pool,conda_lock)',source)
+        self.assertNotIn('acquire_locked_conda(pool,conda_lock)',source)
         self.assertIn("bucket='environment'",source)
 
     def test_poetry_isort_optional_dependencies_do_not_become_invalid_pip_specs(self):
@@ -3123,7 +3124,7 @@ def run_setup():
             with patch.object(pool,'git_files_named',return_value=['package.json']), \
                  patch.object(pool,'git_file',side_effect=git_source), \
                  patch.object(pool,'_run_pinned_npm',side_effect=run), \
-                 patch.object(candidate,'download',return_value='a'*64), \
+                 patch.object(candidate,'download',side_effect=AssertionError('premature npm acquisition')), \
                  patch.object(pool,'_pinned_npm_version',return_value='10.9.9'):
                 artifacts=pool.npm_package_json_closure(
                     candidate,'mirror','b'*40,'owner/repo','identity')
@@ -3172,7 +3173,7 @@ def run_setup():
             with self.subTest(function=function.__name__):
                 self.assertNotIn('sched_getaffinity',inspect.getsource(function))
         self.assertNotIn("CONDA_LOCK_WORKERS",source)
-        self.assertIn("_download_sri_closure(pool,npm_urls,'npm')",source)
+        self.assertIn("plan_sri_closure(pool,npm_urls,'npm')",source)
         self.assertIn("_acquire_git_mirrors(stage,submodule_commits,label='git-extra')",source)
         self.assertNotIn("pip_closure_workers",source)
         self.assertNotIn("pip_metadata_workers",source)

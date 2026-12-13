@@ -79,7 +79,24 @@ class SWEGymLiteAdapter(BenchmarkAdapter):
         return True
 
     def fetch(self):
-        source.fetch(self.source_root)
+        # Acer needs the pinned task metadata for discovery, not dependency archives.
+        expected = {'metadata_sha256': source.PINS['parquet_sha256'], 'files': {}}
+
+        def discover():
+            source.fetch(self.source_root)
+            return expected
+
+        def validate(plan):
+            if plan != expected:
+                raise RuntimeError('SWE-Gym source plan differs from pinned task metadata')
+            source.read_rows(self.source_root)
+
+        def acquire(plan):
+            if plan['files']:
+                raise RuntimeError('SWE-Gym source plan contains unexpected control-host payloads')
+
+        self.run_source_fetch(source.PINS['dataset_revision'], discover=discover, validate=validate,
+                              acquire=acquire, verify=validate)
 
     def rows(self):
         if self._rows is None:

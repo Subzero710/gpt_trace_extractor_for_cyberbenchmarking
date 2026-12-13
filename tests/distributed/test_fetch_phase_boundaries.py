@@ -304,6 +304,7 @@ def test_signed_apt_candidate_reuses_exact_unchanged_transaction(tmp_path):
     for name, payload in (
         ('metadata/apt-exploration-inputs.json', json.dumps(evidence).encode()),
         ('metadata/apt-closure.json', json.dumps({'resolved': [{'sha256': sha}]}).encode()),
+        ('metadata/apt-acquisition.json', json.dumps({}).encode()),
         ('apt/archives/fixture.deb', archive),
     ):
         pool.write_new(before / name, payload)

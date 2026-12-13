@@ -4543,6 +4543,95 @@ def acquire_locked_conda(pool,lock):
     return plans,base_python
 
 
+def discover_locked_conda(pool, lock):
+    """Record selected immutable Conda inputs without downloading their bodies."""
+    artifacts = lock['artifacts']
+    references = defaultdict(set)
+    plans, base_python = {}, {}
+    for env, row in sorted(lock['environments'].items()):
+        keys = []
+        for transaction in row['transactions']:
+            key = transaction['key']
+            keys.append(key)
+            solution = [artifacts[sha] for sha in transaction['packages']]
+            write_new(pool.stage / 'metadata' / ('conda-' + key + '.json'), _planned_json(solution))
+            for sha in transaction['packages']:
+                references[sha].add(key)
+        plans[env] = keys
+        base_python[env] = row['transactions'][0]['python']
+    entries = {sha: (artifacts[sha]['url'], pool.stage / 'downloads' / ('conda-' + sha))
+               for sha in references}
+    # HEAD requests measure absent archives. Only previously acquired bytes
+    # are admitted into the physical discovery inventory.
+    volume = _sha_archive_plan(pool, entries, 'Conda plan')
+    planned = {}
+    for sha, row in sorted(volume.items()):
+        size = row['size']
+        if type(size) is not int or size < 0:
+            raise RuntimeError('Conda archive lacks a verified size: ' + sha)
+        url = artifacts[sha]['url']
+        planned[sha] = {'size': size, 'url': url, 'transactions': sorted(references[sha])}
+        if row['cached']:
+            for key in sorted(references[sha]):
+                pool.reference(sha, 'conda', key, size)
+            if pool.by_url.setdefault(url, sha) != sha:
+                raise RuntimeError('conflicting Conda archive origin')
+    pool._planned_conda = planned
+    write_new(pool.stage / 'metadata/conda-acquisition.json', _planned_json(planned))
+    return plans, base_python
+
+
+def project_conda_inventory(inventory, planned):
+    """Expand measured Conda inputs into the prospective acquisition inventory."""
+    objects = dict(inventory['objects'])
+    files = {row['path']: row for row in inventory['files']}
+    origins = dict(inventory['url_index'])
+    provenance = {category: dict(entries) for category, entries in inventory['provenance'].items()}
+    transactions = {}
+    for sha, record in sorted(planned.items()):
+        if (not SHA.fullmatch(sha) or set(record) != {'size', 'url', 'transactions'}
+                or type(record['size']) is not int or record['size'] < 0
+                or not record['transactions'] or len(set(record['transactions'])) != len(record['transactions'])):
+            raise RuntimeError('invalid discovered Conda archive identity')
+        _validate_https_endpoint(record['url'])
+        path = f'objects/sha256/{sha[:2]}/{sha}'
+        row = {'path': path, 'size': record['size'], 'sha256': sha}
+        if objects.setdefault(sha, row) != row or files.setdefault(path, row) != row:
+            raise RuntimeError('Conda archive differs from discovery inventory')
+        if origins.setdefault(record['url'], sha) != sha:
+            raise RuntimeError('conflicting Conda archive origin')
+        for key in record['transactions']:
+            transactions.setdefault(key, []).append(sha)
+    for key, shas in provenance.get('conda', {}).items():
+        if not set(shas) <= set(transactions.get(key, ())):
+            raise RuntimeError('acquired Conda archive is outside discovered transactions')
+    provenance['conda'] = transactions
+    return {**inventory, 'objects': objects, 'files': [row for _, row in sorted(files.items())],
+            'url_index': origins, 'provenance': provenance}
+
+
+def project_bootstrap_inventory(inventory, record):
+    policy = tomllib.loads((Path(__file__).resolve().parents[1] / 'config/preparation.toml').read_text())['bootstrap']
+    if (set(record) != {'sha256', 'url', 'size'}
+            or record['sha256'] != policy['miniconda_sha256']
+            or record['url'] != 'https://repo.anaconda.com/miniconda/' + policy['miniconda_archive']
+            or type(record['size']) is not int or record['size'] < 0):
+        raise RuntimeError('Miniconda discovery identity differs from pinned bootstrap')
+    sha = record['sha256']
+    path = f'objects/sha256/{sha[:2]}/{sha}'
+    entry = {'path': path, 'sha256': sha, 'size': record['size']}
+    objects = dict(inventory['objects'])
+    files = {row['path']: row for row in inventory['files']}
+    origins = dict(inventory['url_index'])
+    provenance = {category: dict(groups) for category, groups in inventory['provenance'].items()}
+    if (objects.setdefault(sha, entry) != entry or files.setdefault(path, entry) != entry
+            or origins.setdefault(record['url'], sha) != sha
+            or provenance.setdefault('bootstrap', {}).setdefault('miniconda-installer', [sha]) != [sha]):
+        raise RuntimeError('Miniconda acquisition identity differs from retained inventory')
+    return {**inventory, 'objects': objects, 'files': [row for _, row in sorted(files.items())],
+            'url_index': origins, 'provenance': provenance}
+
+
 def conda_solution_python(resolved):
     """Return the major.minor Python actually selected by one Conda transaction."""
     rows=[row for row in resolved if _normalized_package_name(row.get('name',''))=='python']
@@ -5200,7 +5289,144 @@ def _acquire_private_native(pool, apt, opts, providers, deb_arch):
     return records
 
 
-def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None, native_optional=()):
+def _signed_apt_transaction(apt, opts, packages, deb_arch, *, private_packages=()):
+    """Resolve archive identities from the signed index, not downloaded .deb bodies."""
+    selected = _apt_simulate(opts, packages)
+    overlap = {name.split(':')[0] for name in selected} & set(private_packages)
+    if overlap:
+        raise RuntimeError('APT system transaction includes isolated ELF packages: ' + ', '.join(sorted(overlap)))
+    installed = _native_requirements_module().installed_packages((apt/'status').read_bytes())
+    if not set(packages) <= {name.split(':')[0] for name in selected} | set(selected) | installed:
+        raise RuntimeError('APT transaction omitted requested roots')
+    cache = apt / 'measurement-archives'
+    cache.mkdir(exist_ok=True)
+    command = ['apt-get', *opts, '-o', 'Dir::Cache::Archives=' + str(cache),
+               '-o', 'Acquire::ForceHash=SHA256', '--print-uris', '--download-only',
+               '--reinstall', '-y', '--no-remove', 'install', *sorted(packages)]
+    with _registered_operation('signed APT archive identities'):
+        output = subprocess.check_output(command, text=True, env={**os.environ, 'LC_ALL':'C'}, timeout=_operation_timeout())
+    archives = {}
+    filenames = set()
+    for line in output.splitlines():
+        if not line.startswith("'"):
+            continue
+        parts = shlex.split(line)
+        if (len(parts) != 4 or not re.fullmatch(r'[A-Za-z0-9+._:%~\-]+\.deb', parts[1])
+                or not parts[2].isdecimal() or not re.fullmatch(r'SHA256:[0-9a-f]{64}', parts[3])):
+            raise RuntimeError('invalid signed APT archive identity: ' + line)
+        url, filename, length, checksum = parts
+        _validate_https_endpoint(url)
+        sha = checksum.split(':', 1)[1]
+        if sha in archives or filename in filenames:
+            raise RuntimeError('duplicate signed APT archive identity')
+        archives[sha] = {'url':url, 'size':int(length), 'filename':filename}
+        filenames.add(filename)
+    if not selected:
+        if archives:
+            raise RuntimeError('APT archives outside simulated transaction')
+        return {}
+    with _registered_operation('signed APT package metadata'):
+        raw = subprocess.check_output(['apt-cache', *opts, 'show',
+            *[name + '=' + version for name, version in sorted(selected.items())]],
+            text=True, env={**os.environ, 'LC_ALL':'C'}, timeout=_operation_timeout())
+    matched = {}
+    for paragraph in re.split(r'\n\s*\n', raw):
+        fields = {key: value for line in paragraph.splitlines() if not line.startswith((' ', '\t'))
+                  for key, separator, value in [line.partition(': ')] if separator}
+        sha = fields.get('SHA256')
+        if sha not in archives:
+            continue
+        if (fields.get('Size') != str(archives[sha]['size'])
+                or not fields.get('Package') or not fields.get('Version')
+                or fields.get('Architecture') not in ('all', deb_arch)):
+            raise RuntimeError('signed APT index disagrees with archive selection')
+        record = {key.lower():fields[key] for key in ('Package','Version','Architecture')}
+        if matched.setdefault(sha, record) != record:
+            raise RuntimeError('conflicting signed APT package metadata')
+    if set(matched) != set(archives) or {(row['package'], row['version']) for row in matched.values()} != {
+            (name.split(':')[0],version) for name,version in selected.items()} or len(matched) != len(selected):
+        raise RuntimeError('signed APT metadata differs from simulated transaction')
+    return {sha: {**row, **matched[sha]} for sha, row in sorted(archives.items())}
+
+
+def _acquire_planned_apt(pool, planned, identities):
+    """Admit only archives demanded by an actual native discovery operation."""
+    if not set(identities) <= planned.keys():
+        raise RuntimeError('APT probe archive outside signed transaction')
+    for sha in sorted(identities):
+        row = planned[sha]
+        destination = pool.stage / 'apt/archives' / row['filename']
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _reuse_signed_apt_artifact(pool, sha, row['size'], pool.objects/sha[:2]/sha,
+                                   archive_name=row['filename'])
+        if pool.available(sha):
+            pool.reference(sha, 'apt', 'signed-apt-closure', row['size'])
+            if pool.by_url.setdefault(row['url'], sha) != sha:
+                raise RuntimeError('conflicting signed APT origin')
+        else:
+            if getattr(pool, 'download_budget', None) is not None:
+                pool.download_budget(row['size'])
+            pool.download(row['url'], 'apt', 'signed-apt-closure', sha=sha)
+        if pool.verify_object(sha) != row['size']:
+            raise RuntimeError('signed APT archive size differs')
+        pool.link_verified_object(sha, destination)
+    return [dict(sha256=sha, **{key: planned[sha][key] for key in ('package','version','architecture')})
+            for sha in sorted(identities)]
+
+
+def _discover_apt_transaction(pool, apt, opts, packages, deb_arch, providers, *, private_packages=()):
+    planned = _signed_apt_transaction(apt, opts, packages, deb_arch, private_packages=private_packages)
+    required = {sha for sha, row in planned.items() if any(provider['package'] == row['package'] for provider in providers.values())}
+    _acquire_planned_apt(pool, planned, required)
+    for key, provider in providers.items():
+        matches = [sha for sha in required if planned[sha]['package'] == provider['package']]
+        if len(matches) != 1:
+            raise RuntimeError('native provider lacks unique signed APT archive: ' + key)
+        sha, = matches
+        path = pool.objects / sha[:2] / sha
+        module = _native_requirements_module()
+        entries = module.header_entries_from_index(_native_deb_index(pool, sha, path), set(provider['paths']))
+        if not entries:
+            raise RuntimeError('signed native provider does not own required path: ' + key)
+        provider.update(paths=sorted(entries), archive_entries=entries, archive_sha256=sha)
+    pool._planned_apt = planned
+    write_new(pool.stage/'metadata/apt-acquisition.json', _planned_json(planned))
+    return [dict(sha256=sha, **{key: row[key] for key in ('package','version','architecture')})
+            for sha, row in planned.items()]
+
+
+def project_apt_inventory(inventory, planned, closure):
+    expected = {row['sha256']: row for row in closure['resolved'] if 'private_libraries' not in row}
+    if (set(planned) != set(expected) or any(
+            any(row[key] != expected[sha][key] for key in ('package', 'version', 'architecture'))
+            for sha, row in planned.items())):
+        raise RuntimeError('signed APT acquisition plan differs from resolved closure')
+    objects = dict(inventory['objects'])
+    files = {row['path']: row for row in inventory['files']}
+    origins = dict(inventory['url_index'])
+    provenance = {category: {key:list(shas) for key, shas in groups.items()}
+                  for category, groups in inventory['provenance'].items()}
+    for sha, row in sorted(planned.items()):
+        if (not SHA.fullmatch(sha) or set(row) != {'url','size','filename','package','version','architecture'}
+                or type(row['size']) is not int or row['size'] < 0
+                or not re.fullmatch(r'[A-Za-z0-9+._:%~\-]+\.deb', row['filename'])
+                or any(not isinstance(row[key], str) or not row[key] for key in ('package','version','architecture'))):
+            raise RuntimeError('invalid signed APT acquisition identity')
+        _validate_https_endpoint(row['url'])
+        path = f'objects/sha256/{sha[:2]}/{sha}'
+        entry = {'path':path,'size':row['size'],'sha256':sha}
+        alias = {**entry, 'path':'apt/archives/' + row['filename']}
+        if (objects.setdefault(sha, entry) != entry or files.setdefault(path, entry) != entry
+                or files.setdefault(alias['path'], alias) != alias or origins.setdefault(row['url'], sha) != sha):
+            raise RuntimeError('signed APT archive differs from discovery inventory')
+        hashes = provenance.setdefault('apt', {}).setdefault('signed-apt-closure', [])
+        if sha not in hashes:
+            hashes.append(sha)
+    return {**inventory, 'objects':objects,'files':[row for _,row in sorted(files.items())],
+            'url_index':origins,'provenance':provenance}
+
+
+def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_roots=(), native_requests=None, native_optional=(), discovery=False):
     """One authenticated APT source policy and an iterative native header closure.
 
     Uses an isolated APT state/list/archive directory and only download-only
@@ -5332,9 +5558,12 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
         if absent:
             raise RuntimeError('configured APT sources lack requested roots: ' + ', '.join(sorted(absent)))
         _pool_progress('Signed APT dependency simulation')
-        meta = _download_apt_transaction(pool, apt, opts, packages, deb_arch,
-                                         {key: row for key, row in providers.items() if key not in private},
-                                         private_packages={row['package'] for row in private.values()})
+        transaction = _discover_apt_transaction if discovery else _download_apt_transaction
+        if discovery and native_probe is not None:
+            raise RuntimeError('signed metadata planning cannot execute a live native probe')
+        meta = transaction(pool, apt, opts, packages, deb_arch,
+                           {key: row for key, row in providers.items() if key not in private},
+                           private_packages={row['package'] for row in private.values()})
         if private:
             if not target_requests or native_probe is not None:
                 raise RuntimeError('private ELF provider requires an actual target observation')
@@ -6553,7 +6782,7 @@ def _native_pool_runtime(pool):
                   '_pip_byte_progress': _NativePipByteProgress(_conda_progress_interval()),
                   'prefixes': {}, 'bootstrapped': False,
                   'submodule_lock': threading.RLock(),
-                  'conda_install_lock': _OwnedLock()}
+                  'conda_install_lock': _OwnedLock(), 'apt_install_lock': _OwnedLock()}
         pool._native_runtime = native
         return native
 
@@ -7963,6 +8192,35 @@ def _native_metadata_command(argv, runtime, directory):
         return _native_build_requirements(temporary)
 
 
+def _ensure_metadata_apt(pool, runtime):
+    """Materialize the signed OS plan only when an actual probe requires it."""
+    closure = getattr(pool, '_metadata_apt_closure', None)
+    if closure is None:
+        raise RuntimeError('target metadata requires a signed OS discovery plan')
+    with runtime['apt_install_lock']:
+        if runtime.get('apt_installed'):
+            return
+        _acquire_planned_apt(pool, pool._planned_apt, pool._planned_apt.keys())
+        _pool_progress('Target metadata guest APT installation')
+        apt_input = runtime['root'] / 'apt-input'
+        apt_input.mkdir()
+        resolved = {row['sha256']: row for row in closure['resolved']}
+        records = {}
+        for archive in sorted(path for folder in ('archives', 'isolated') for path in (pool.stage/'apt'/folder).glob('*.deb')):
+            sha = digest(archive)
+            record = resolved[sha]
+            if archive.name in records:
+                raise RuntimeError('duplicate system/private APT archive filename')
+            records[archive.name] = {**record, 'size': archive.stat().st_size}
+            pool.link_verified_object(sha, apt_input/archive.name)
+        if {row['sha256'] for row in records.values()} != set(resolved):
+            raise RuntimeError('target metadata guest APT input differs from signed closure')
+        write_new(apt_input/'acquired.json', json.dumps({'requested':closure['requested'],
+            'artifacts':records, 'native_headers':closure.get('native_discovery',{}).get('providers',{})}, sort_keys=True))
+        pool.native_guest.run([apt_input], runtime, install_apt=True)
+        runtime['apt_installed'] = True
+
+
 def _native_bootstrap(pool, runtime):
     if runtime['bootstrapped']:
         return Path(runtime.get('guest_local', runtime['root'])) / 'conda' / 'bin' / 'conda'
@@ -8125,20 +8383,6 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
         if (record.get('sha256') != sha or not SHA.fullmatch(sha)
                 or _validate_conda_lock_url(record['url'], record['name'], record['version'], record['build']) != record['url']):
             raise RuntimeError('invalid historical Conda archive identity')
-    # All historical bytes are available to the isolated solver. They are
-    # retained as exploration provenance, not installed into the common image.
-    references = {sha: ['historical'] for sha in artifacts}
-    entries = {sha: (record['url'], pool.stage / 'downloads' / ('conda-' + sha)) for sha, record in artifacts.items()}
-    pool.conda_volume = _locked_conda_volume(pool, entries)
-    _acquire_conda_archives(pool, artifacts, references, category='conda-exploration',
-                            volume=pool.conda_volume)
-    conda = _native_bootstrap(pool, runtime)
-    archive_root = runtime['root'] / 'archives'
-    archive_root.mkdir(exist_ok=True)
-    for sha, record in sorted(artifacts.items()):
-        path = _conda_archive_path(archive_root, record)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pool.link_verified_object(sha, path)
     context, identities = _conda_abi_context(pool, lock_sha, closure)
     budget = context['budget']
     if type(budget) is not int or budget < 1:
@@ -8170,6 +8414,56 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
                 completed[key] = value['receipt']
                 write_new(pool.stage / relative, path.read_bytes())
                 break
+    # A sealed complete result with identical validator, target and transaction
+    # evidence does not require the metadata OS or Miniconda to be installed again.
+    if set(completed) == set(identities):
+        for origin in pool.checkpoint_sources:
+            path = origin / abi.ABI_RESULT
+            if path.is_symlink() or not path.resolve().is_relative_to(origin.resolve()):
+                raise RuntimeError('unsafe complete Conda ABI result')
+            if not path.is_file():
+                continue
+            receipt = json.loads(path.read_bytes())
+            if (receipt.get('source_lock_sha256') != lock_sha
+                    or receipt.get('apt_closure_sha256') != digest(pool.stage/'metadata/apt-closure.json')
+                    or receipt['result']['transactions'] != completed):
+                continue
+            target = receipt['result']['target']
+            source = Path(__file__).resolve().parents[1]
+            adapter = source/'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+            if any(target.get(key) != digest(file) for key, file in (
+                ('validator_sha256', source/'scripts/conda_abi_lock.py'),
+                ('runtime_sha256', adapter/'guest_runtime.py'),
+                ('os_packages_sha256', adapter/'os_packages.py'))):
+                continue
+            effective = abi.effective_lock(original, receipt['result'])
+            write_new(pool.stage / abi.ABI_RESULT, _planned_json(receipt))
+            write_new(pool.stage / abi.EFFECTIVE_LOCK, _planned_json(effective))
+            return effective
+    _ensure_metadata_apt(pool, runtime)
+    _native_bootstrap(pool, runtime)
+    archive_root = runtime['root'] / 'archives'
+    archive_root.mkdir(exist_ok=True)
+    provided = set()
+
+    def provide_archives(request):
+        if (not isinstance(request, list) or not request or len(request) != len(set(request))
+                or not all(isinstance(sha, str) and sha in artifacts for sha in request)):
+            raise RuntimeError('invalid Conda metadata archive demand')
+        missing = set(request) - provided
+        if missing:
+            references = {sha: ['target-abi-probe'] for sha in missing}
+            entries = {sha: (artifacts[sha]['url'], pool.stage / 'downloads' / ('conda-' + sha))
+                       for sha in missing}
+            volume = _sha_archive_plan(pool, entries, 'Conda probe archives')
+            _acquire_conda_archives(pool, artifacts, references, category='conda-exploration', volume=volume)
+            for sha in sorted(missing):
+                path = _conda_archive_path(archive_root, artifacts[sha])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                pool.link_verified_object(sha, path)
+            provided.update(missing)
+        return sorted(request)
+
     recipes = {key: row['original_script'] for key, row in environments.items()}
     request = {'lock': original, 'recipes': recipes,
                'post_specs': {key: conda_post_install_specs(script) for key, script in recipes.items()},
@@ -8178,7 +8472,8 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
     request_path = runtime['root'] / 'conda-abi-request.json'
     write_new(request_path, json.dumps(request, sort_keys=True))
     _pool_progress('Target Conda ABI exploration', 0, len(identities), 'transactions')
-    response = json.loads(pool.native_guest.run([request_path], runtime, conda_abi=True))
+    response = json.loads(pool.native_guest.run([request_path],
+        {**runtime, '_conda_archive_resolver': provide_archives}, conda_abi=True))
     result = response['result']
     effective = abi.effective_lock(original, result)
     # Only the selected, validated transactions supply the exact Python targets
@@ -8200,6 +8495,7 @@ def _native_locked_python(pool, target):
     """Materialize the exact transaction inside the offline target VM."""
     target = _coerce_target(target)
     runtime = _native_pool_runtime(pool)
+    _ensure_metadata_apt(pool, runtime)
     sha = target.python_artifact_sha256
     if sha is None:
         if target != _golden_target() or target.interpreter_sha256 is None:
@@ -10013,9 +10309,6 @@ def _explore_pip_selection(pool, target, key, group, preferences):
 
 def _native_pip_group_locked(pool,key,group,*,phase=None,selection=None,preferences_override=None):
     """Resolve metadata separately from publication; preserve single-group behavior."""
-    if phase is None and key in getattr(pool, '_metadata_only_pip', {}):
-        phase = 'publish'
-        selection = pool._metadata_only_pip[key]
     if phase not in (None, 'plan', 'sources', 'compile', 'publish'):
         raise ValueError('invalid native pip acquisition phase')
     if phase in ('sources', 'compile', 'publish') and not isinstance(selection, dict):
@@ -10629,8 +10922,33 @@ def pip_exploration_assignments(catalog, roots, frozen):
             yield indexes
 
 
-def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed, admissible=None, fixed_objects=()):
-    """Minimize new transfer bytes, then selected unique bytes, by coordinate search."""
+def _pip_compute_obligations(groups, reachable):
+    """Count distinct source build inputs, not downloads or arbitrary weights.
+
+    This is a structural CPU-work objective, not predicted CPU seconds.
+    Build contexts include the exact reachable build dependencies and target.
+    """
+    builds = set()
+    for key, choice in reachable.items():
+        for package in choice.get('packages', ()):
+            if package.get('kind') != 'sdist':
+                continue
+            target = _target_fingerprint(groups[key]['target'])
+            children = set(choice['build_groups'])
+            seen = set()
+            while children:
+                child = children.pop()
+                if child not in seen:
+                    seen.add(child)
+                    children.update(reachable[child]['build_groups'])
+            dependencies = tuple(sorted({row['sha256'] for child in seen
+                                         for row in reachable[child]['packages']}))
+            builds.add((target, package['sha256'], dependencies))
+    return len(builds)
+
+
+def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed, admissible=None, fixed_objects=(), groups=None):
+    """Lexicographic cost search over discovered choices, with no weighted tradeoff."""
     roots = tuple(roots)
     keys = sorted(candidates)
     fixed_objects = set(fixed_objects)
@@ -10657,8 +10975,10 @@ def _global_pip_choose(candidates, roots, artifacts, cached, frozen=(), *, seed,
         selected = {row['sha256'] for choice in reachable.values()
                     for row in choice.get('packages', ())} - fixed_objects
         missing = selected - cached
-        return (sum(artifacts[sha]['size'] for sha in missing),
-                sum(artifacts[sha]['size'] for sha in selected), len(missing), len(selected)), reachable
+        cpu = _pip_compute_obligations(groups, reachable)
+        return (sum(artifacts[sha]['size'] for sha in missing), cpu,
+                sum(artifacts[sha]['size'] for sha in selected),
+                len(missing), len(selected)), reachable
 
     def improve(indexes, result):
         while True:
@@ -10923,7 +11243,7 @@ def choose_certified_pip_assignment(catalog, roots, candidates, task_roots, froz
 
     choices = catalog['candidates']
     selected = _global_pip_choose(choices, roots, catalog['artifacts'], available, frozen,
-                                  seed=seed, fixed_objects=fixed_objects,
+                                  seed=seed, fixed_objects=fixed_objects, groups=catalog.get('groups'),
                                   admissible=lambda indexes: recipe_proofs(indexes) is not None)
     indexes = {key: choices[key].index(choice) for key, choice in selected.items()}
     proofs = recipe_proofs({**dict.fromkeys(choices, 0), **indexes})
@@ -10949,7 +11269,7 @@ def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen, *,
             children = set(choice['build_groups'])
             if set(_global_pip_child_groups(key, group, choice, resolver_runtime=runtime)) != children:
                 raise RuntimeError('Pip exploration build requirements differ from their verified closures')
-            if key in frozen:
+            if key in frozen and key in published_plans:
                 old = json.loads(published_plans[key])
                 if (set(old.get('build_plans', {})) != children or
                         any(child not in frozen or hashlib.sha256(published_plans[child]).hexdigest() != sha
@@ -10983,7 +11303,7 @@ def verify_pip_projection_inputs(inventory, catalog, published_plans, frozen, *,
 
 def _fixed_pip_provenance(inventory, groups, frozen):
     provenance = {category: dict(entries) for category, entries in inventory['provenance'].items()
-                  if category != 'python-exploration'}
+                  if category not in ('python-exploration', 'conda-exploration')}
     for category in ('python', 'python-source'):
         entries = provenance.setdefault(category, {})
         for key in groups.keys() - frozen:
@@ -11014,7 +11334,7 @@ def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
     for layer in layers:
         for key in layer:
             group, choice = groups[key], selected[key]
-            if key in frozen:
+            if key in frozen and key in published_plans:
                 proven[key] = hashlib.sha256(published_plans[key]).hexdigest()
                 continue
             packages = choice.get('packages', [])
@@ -11061,6 +11381,51 @@ def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
     return projected, generated
 
 
+def selected_pip_recipe_options(candidates, task_roots, indexes, proofs):
+    """Bind only selected wheelhouses to the locked graph, not unbuilt alternatives."""
+    if proofs.keys() != task_roots.keys():
+        raise RuntimeError('selected recipe coverage differs')
+    selected = {**dict.fromkeys(candidates, 0), **indexes}
+    result = {}
+    for task, roots in sorted(task_roots.items()):
+        files = _pip_recipe_wheelhouse(candidates, roots, selected)
+        if files is None or pip_assignment_identity(files) != proofs[task]:
+            raise RuntimeError('selected recipe differs from discovered scope: ' + task)
+        result[task] = {proofs[task]: files}
+    return result
+
+
+def verify_locked_pip_archives(root, inventory):
+    """Validate the actual acquired metadata of selected wheels, never resolve again."""
+    from gpt_trace_transport.local_templates import relative, safe
+    verified = {}
+    for receipt in inventory['files']:
+        name = relative(receipt['path'])
+        if name.parent != Path('metadata') or not name.match('pip-plan-*.json'):
+            continue
+        raw = safe(root / name, immutable=True).read_bytes()
+        if len(raw) != receipt['size'] or hashlib.sha256(raw).hexdigest() != receipt['sha256']:
+            raise RuntimeError('locked Pip plan changed: ' + str(name))
+        plan = json.loads(raw)
+        target = _coerce_target(plan['target'])
+        for row in plan['packages']:
+            sha = row['sha256']
+            entry = inventory['objects'][sha]
+            path = safe(root / relative(entry['path']), immutable=True)
+            if path.stat().st_size != entry['size']:
+                raise RuntimeError('locked Pip archive size differs: ' + row['filename'])
+            if row['kind'] != 'wheel':
+                continue
+            identity = (sha, _target_fingerprint(target), row['name'], row['version'])
+            if identity not in verified:
+                requirements, extras = _wheel_core_metadata(path, expected_name=row['name'],
+                                                            expected_version=row['version'], target=target)
+                verified[identity] = (sorted(normalize_legacy_source_requirement(req) for req in requirements),
+                                      sorted(set(extras)))
+            if verified[identity] != (sorted(row['requirements']), sorted(set(row['provides_extra']))):
+                raise RuntimeError('wheel metadata differs from locked plan: ' + row['filename'])
+
+
 def verify_recipe_archives(catalog, archives):
     """Check archive metadata for exactly the artifacts used to prove recipes."""
     verified = {}
@@ -11081,8 +11446,8 @@ def verify_recipe_archives(catalog, archives):
                     raise RuntimeError('wheel metadata differs from exploration: ' + row['filename'])
 
 
-def acquire_pip_groups(pool, groups, *, metadata_only=()):
-    """Prove the baseline and its independent alternatives before acquiring the recipe baseline."""
+def acquire_pip_groups(pool, groups):
+    """Discover closure graphs and necessary source metadata, without acquiring recipe wheels."""
     ordered = dict(sorted(groups.items()))
     if not ordered:
         if getattr(pool, 'operation_id', None) is not None:
@@ -11172,28 +11537,17 @@ def acquire_pip_groups(pool, groups, *, metadata_only=()):
                 for key in sorted(frontier):
                     edges[key] = set(_pip_build_groups(key, all_groups, planned[key], next_frontier))
                 frontier = next_frontier
-            layers = _global_pip_levels(all_groups, edges)
-            children = set().union(*edges.values())
-            deferred = {key: planned[key] for key in (set(metadata_only) & planned.keys()) - children
-                        if planned[key]['status'] == 'planned' and not edges[key]
-                        and all(row['kind'] == 'wheel' and type(row.get('download_size')) is int
-                                for row in planned[key]['packages'])}
-            pool._metadata_only_pip = deferred
-            _publish_pip_materialization_plan(pool, ordered, planned, all_groups, edges, checkpoint, deferred=deferred)
-            baseline_total = len(all_groups) - len(deferred)
+            _global_pip_levels(all_groups, edges)
+            if getattr(pool, 'operation_id', None) is not None:
+                write_new(checkpoint, json.dumps({'schema': 4, 'operation_id': pool.operation_id,
+                    'native_inputs': getattr(pool, 'native_inputs', None), 'initial': ordered,
+                    'planned': planned}, sort_keys=True, separators=(',', ':')))
             candidates = _discover_pip_alternatives(all_groups, planned, edges, batch, variants)
-            _compile_alternate_pip_sources(all_groups, planned, candidates, batch)
+            deferred = {key: choices[0] for key, choices in candidates.items()
+                        if not _pip_plan_path(pool.stage, key).is_file()}
+            pool._metadata_only_pip = deferred
             if getattr(pool, 'operation_id', None) is not None:
                 _write_pip_exploration(pool, ordered, all_groups, candidates, planned, deferred=deferred)
-            done = 0
-            for layer in layers:
-                layer = [key for key in layer if key not in deferred]
-                if not layer:
-                    continue
-                batch(layer, phase='publish', stage='Pip materialization',
-                      before=done, total=baseline_total,
-                      details='shared SHA-256 artifacts', choices=planned)
-                done += len(layer)
             if _POOL_PROGRESS is not None:
                 _POOL_PROGRESS.finish()
         finally:
@@ -11457,6 +11811,157 @@ def _download_sri_closure(pool, urls, category, identity=None):
     return results
 
 
+def plan_sri_closure(pool, urls, category, identity=None):
+    """Record registry identities without acquiring package bodies."""
+    planned = getattr(pool, '_sri_requests', None)
+    if planned is None:
+        planned = pool._sri_requests = {}
+    for url, integrity in sorted(urls.items()):
+        endpoint = _validate_https_endpoint(url, 'registry.npmjs.org')
+        checks = sri_parts(integrity)
+        if not checks:
+            raise RuntimeError('missing registry archive integrity')
+        canonical_integrity = ' '.join(algorithm + '-' + base64.b64encode(value).decode('ascii')
+                                       for algorithm, value in sorted(set(checks)))
+        row = planned.setdefault(url, {'integrity': canonical_integrity, 'references': {}})
+        if row['integrity'] != canonical_integrity:
+            raise RuntimeError('conflicting registry archive integrity: ' + url)
+        owners = row['references'].setdefault(category, [])
+        owner = url if identity is None else identity
+        if owner not in owners:
+            owners.append(owner)
+    return [{'url': url, 'integrity': planned[url]['integrity']} for url in sorted(urls)]
+
+
+def sri_plan_identity(integrity):
+    checks = sri_parts(integrity)
+    if not checks:
+        raise RuntimeError('missing locked SRI identity')
+    canonical_integrity = ' '.join(algorithm + '-' + base64.b64encode(value).decode('ascii')
+                                   for algorithm, value in sorted(set(checks)))
+    if canonical_integrity != integrity:
+        raise RuntimeError('noncanonical locked SRI identity')
+    return hashlib.sha256(integrity.encode('ascii')).hexdigest()
+
+
+def validate_sri_plan(plan):
+    origins = set()
+    for identity, row in plan.items():
+        if (set(row) != {'integrity', 'size', 'sources'}
+                or sri_plan_identity(row['integrity']) != identity
+                or type(row['size']) is not int or row['size'] < 0
+                or not isinstance(row['sources'], dict) or not row['sources']):
+            raise RuntimeError('invalid locked SRI archive')
+        for url, refs in row['sources'].items():
+            _validate_https_endpoint(url, 'registry.npmjs.org')
+            if url in origins or not refs:
+                raise RuntimeError('duplicate or unreferenced SRI origin')
+            origins.add(url)
+            if any(not category.startswith('npm') or not isinstance(owners, list)
+                   or not owners or len(owners) != len(set(owners))
+                   or any(not isinstance(owner, str) or not owner for owner in owners)
+                   for category, owners in refs.items()):
+                raise RuntimeError('invalid locked SRI provenance')
+    return plan
+
+
+def seal_sri_discovery(pool):
+    """Bind cached bytes and measure only missing registry blobs by HEAD."""
+    requests = getattr(pool, '_sri_requests', {})
+    groups = {}
+    for url, row in sorted(requests.items()):
+        identity = sri_plan_identity(row['integrity'])
+        group = groups.setdefault(identity, {'integrity': row['integrity'], 'sources': {}})
+        group['sources'][url] = {key: sorted(owners) for key, owners in row['references'].items()}
+    pending = {}
+    for identity, row in sorted(groups.items()):
+        checks = sri_parts(row['integrity'])
+        sha = pool.lookup_sri(checks)
+        if sha is not None:
+            path = pool.objects / sha[:2] / sha
+            size = pool.verify_object(sha)
+            matched = verify_sri(path, row['integrity'])
+            pool.sri_verified.update((sha, check) for check in matched)
+            for url, refs in row['sources'].items():
+                if pool.by_url.setdefault(url, sha) != sha:
+                    raise RuntimeError('conflicting cached registry archive')
+                for category, owners in refs.items():
+                    for owner in owners:
+                        pool.reference(sha, category, owner, size)
+        else:
+            url = min(row['sources'])
+            size = _archive_content_length(url)
+            if type(size) is not int or size < 0:
+                raise RuntimeError('registry archive lacks exact length: ' + url)
+            pending[identity] = {**row, 'size': size}
+    validate_sri_plan(pending)
+    pool._planned_sri = pending
+    write_new(pool.stage / 'metadata/npm-acquisition.json', _planned_json(pending))
+    return pending
+
+
+def acquire_sri_archives(plan, stage, satisfied, *, transfer):
+    """Transfer only the authenticated SRI objects in the frozen manifest."""
+    validate_sri_plan(plan)
+    if not set(satisfied) <= plan.keys():
+        raise RuntimeError('SRI satisfaction outside locked plan')
+    for identity, row in sorted(plan.items()):
+        if identity in satisfied:
+            continue
+        target = Path(stage) / 'sri' / identity
+        target.parent.mkdir(mode=0o700, exist_ok=True)
+        if target.parent.is_symlink() or target.is_symlink():
+            raise RuntimeError('unsafe locked SRI path')
+        if not target.exists():
+            partial = target.with_suffix('.part')
+            transfer(min(row['sources']), partial, sri=row['integrity'], limit=row['size'])
+            if partial.stat().st_size != row['size']:
+                raise RuntimeError('locked SRI archive size differs')
+            verify_sri(partial, row['integrity'])
+            os.rename(partial, target)
+            _sync_directory(target.parent)
+        if target.stat().st_size != row['size']:
+            raise RuntimeError('retained SRI archive size differs')
+        verify_sri(target, row['integrity'])
+
+
+def project_sri_inventory(inventory, plan, resolved):
+    """Derive canonical SHA-256 locations from verified SRI acquisition evidence."""
+    validate_sri_plan(plan)
+    if resolved.keys() != plan.keys():
+        raise RuntimeError('incomplete locked SRI acquisition')
+    objects = dict(inventory['objects'])
+    files = {row['path']: row for row in inventory['files']}
+    origins = dict(inventory['url_index'])
+    provenance = {category: {key: list(shas) for key, shas in groups.items()}
+                  for category, groups in inventory['provenance'].items()}
+    checksums = {tuple(row) for row in inventory.get('integrity_checksums', ())}
+    for identity, record in sorted(resolved.items()):
+        row = plan[identity]
+        sha = record['sha256']
+        checks = {(algorithm, value.hex()) for algorithm, value in sri_parts(row['integrity'])}
+        matched = {tuple(value) for value in record['checksums']}
+        if (not SHA.fullmatch(sha) or record['size'] != row['size']
+                or not matched or not matched <= checks):
+            raise RuntimeError('SRI acquisition evidence differs from plan')
+        path = f'objects/sha256/{sha[:2]}/{sha}'
+        entry = {'path': path, 'size': row['size'], 'sha256': sha}
+        if objects.setdefault(sha, entry) != entry or files.setdefault(path, entry) != entry:
+            raise RuntimeError('conflicting canonical SRI object')
+        checksums.update((sha, algorithm, value) for algorithm, value in matched if algorithm != 'sha256')
+        for url, refs in row['sources'].items():
+            if origins.setdefault(url, sha) != sha:
+                raise RuntimeError('conflicting SRI acquisition origin')
+            for category, owners in refs.items():
+                for owner in owners:
+                    values = provenance.setdefault(category, {}).setdefault(owner, [])
+                    if sha not in values:
+                        values.append(sha)
+    return {**inventory, 'objects': objects, 'files': [row for _, row in sorted(files.items())],
+            'url_index': origins, 'provenance': provenance,
+            'integrity_checksums': [list(row) for row in sorted(checksums)]}
+
+
 def npm_package_json_closure(pool, mirror, commit, repo_ref, identity):
     """Resolve pinned VCS package metadata with pinned npm; never run package scripts."""
     candidates=[]
@@ -11491,9 +11996,7 @@ def npm_package_json_closure(pool, mirror, commit, repo_ref, identity):
     if lock_path.is_symlink() or not lock_path.is_file():raise RuntimeError('npm resolver produced no lockfile')
     lock=json.loads(lock_path.read_bytes());urls=npm_lock_urls(lock,repo_ref)
     if not urls:raise RuntimeError('npm resolver produced empty archive closure: '+repo_ref)
-    downloaded=_download_sri_closure(pool,urls,'npm-vcs',identity)
-    artifacts=[{'url':url,'integrity':sri,'sha256':downloaded[url]}
-               for url,sri in sorted(urls.items())]
+    artifacts=plan_sri_closure(pool,urls,'npm-vcs',identity)
     write_new(pool.stage/'metadata'/('npm-vcs-'+key+'.json'),json.dumps({
         'repo':repo_ref,'commit':commit,'identity':identity,
         'resolver_npm':_pinned_npm_version(),
@@ -11505,11 +12008,11 @@ def npm_package_json_closure(pool, mirror, commit, repo_ref, identity):
 
 def npm_global_bootstrap(pool):
     """Freeze the exact npm CLI used by the benchmark's global npm upgrade."""
-    sha,meta=npm_cli_artifact(pool,'npm-global-cli','npm')
-    path=pool.stage/'metadata'/'npm-global.json'
-    if not path.exists():
-        write_new(path,json.dumps({'version':meta['version'],'url':meta['url'],
-                                   'sha256':sha,'integrity':meta['integrity']},sort_keys=True))
+    meta_path=pool.stage/'metadata/npm-cli.json'
+    meta=json.loads(meta_path.read_bytes()) if meta_path.is_file() else _npm_cli_metadata()
+    plan_sri_closure(pool,{meta['url']:meta['integrity']},'npm-global-cli','npm')
+    write_new(pool.stage/'metadata/npm-global.json',_planned_json(
+        {key:meta[key] for key in ('version','url','integrity')}))
 
 def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tasks=None,
                     conda_transactions=None,conda_lock_sha256=None):
@@ -11547,8 +12050,8 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
     if len(task_plan)!=expected_tasks or len(envplan)!=expected_envs or len(gitplan)!=expected_repos:
         reject('contract','dependency coverage does not match the pinned contract')
     for kind in ('conda','git','apt'):
-        if not pool.provenance.get(kind):
-            reject('provenance','no acquired '+kind+' artifacts')
+        if not pool.provenance.get(kind) and not (kind == 'conda' and getattr(pool, '_planned_conda', {})) and not (kind == 'apt' and getattr(pool, '_planned_apt', {})):
+            reject('provenance','no identified '+kind+' artifacts')
     for sha,row in pool.links.items():
         if not SHA.fullmatch(sha) or row.get('sha256')!=sha:
             reject('CAS','invalid object identity '+str(sha));continue
@@ -11572,6 +12075,13 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
     def validate_pip(logical,key,*,optional):
         try:
             metadata = _pip_plan_path(stage, key)
+            if not metadata.exists() and not metadata.is_symlink():
+                choice = getattr(pool, '_metadata_only_pip', {}).get(key)
+                if choice is None or choice['status'] not in ('planned', 'reused', 'optional-failed'):
+                    raise ValueError('missing discovered pip closure')
+                if choice['status'] == 'optional-failed' and not optional:
+                    raise ValueError('failure marker on required closure')
+                return
             if metadata.is_symlink() or not metadata.is_file():
                 raise ValueError('missing or unsafe pip closure')
             closure=json.loads(metadata.read_bytes())
@@ -11614,8 +12124,7 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
             reject(logical,'primary pip closure is not referenced by pip_steps')
         for key in plan.get('pip_steps',[]):validate_pip(logical,key,optional=False)
         for key in plan.get('environment_pip_steps',[]):
-            if key not in getattr(pool, '_metadata_only_pip', {}) or _pip_plan_path(stage, key).exists():
-                validate_pip(logical,key,optional=False)
+            validate_pip(logical,key,optional=False)
         for key in plan.get('pip_optional_steps',[]):validate_pip(logical,key,optional=True)
         for key in plan.get('pip_build_steps',[]):validate_pip(logical,key,optional=False)
         for key in plan.get('vcs_pip_steps',[]):validate_pip(logical,key,optional=True)
@@ -11646,7 +12155,7 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
             if not isinstance(solution,list) or not solution:
                 raise ValueError('empty Conda package list')
             for artifact in solution:
-                if artifact.get('sha256') not in pool.links or not artifact.get('url'):
+                if (artifact.get('sha256') not in pool.links and artifact.get('sha256') not in getattr(pool, '_planned_conda', {})) or not artifact.get('url'):
                     raise ValueError('Conda archive not acquired')
         except (ValueError,TypeError,AttributeError) as exc:
             reject(key,'invalid Conda solution: '+str(exc))
@@ -11709,7 +12218,7 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
                    for row in providers.values()):
                 raise ValueError('native header provider absent from signed archive plan')
         for item in apt['resolved']:
-            if (item.get('sha256') not in pool.links or not item.get('package')
+            if (item.get('sha256') not in pool.links and item.get('sha256') not in getattr(pool, '_planned_apt', {}) or not item.get('package')
                     or not item.get('version') or item.get('architecture') not in ('all',_target_debian_architecture())):
                 raise ValueError('incomplete/bad APT archive metadata')
     except (OSError,ValueError,TypeError,AttributeError,KeyError) as exc:
@@ -11768,6 +12277,8 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
         if not isinstance(npm_required,list) or not all(isinstance(ref,str) for ref in npm_required):
             raise ValueError('VCS npm requirement manifest is invalid')
         acquired=set((pool.provenance.get('npm-vcs') or {}).keys())
+        acquired.update(owner for row in getattr(pool, '_planned_sri', {}).values()
+                        for refs in row['sources'].values() for owner in refs.get('npm-vcs', ()))
         for ref in npm_required:
             if ref not in acquired:reject('npm-vcs','JavaScript build closure missing for '+ref)
     except (OSError,ValueError,TypeError) as exc:
@@ -11779,7 +12290,7 @@ def audit_inventory(pool,task_plan,envplan,gitplan,operation_id, *, contract_tas
             reject('URL-index','unregistered URL-to-CAS artifact')
     issues=sorted(set(pool.issues))
     if progress_path is not None:
-        _pool_progress('Dependency acquisition complete' if not issues else 'Dependency acquisition rejected',force=True)
+        _pool_progress('Exploration inventory complete' if not issues else 'Exploration inventory rejected',force=True)
         # The broker verifies this file like every other pool entry. Freeze it
         # before hashing; further console messages must not rewrite the inode.
         _POOL_PROGRESS.progress_path = None
@@ -11854,6 +12365,11 @@ def _restore_explored_apt(pool, donor, evidence):
     if json.loads(metadata(identity_name)) != evidence:
         return False
     closure_name = 'metadata/apt-closure.json'
+    plan_name = 'metadata/apt-acquisition.json'
+    if plan_name not in files:
+        return False
+    planned_raw = metadata(plan_name)
+    planned = json.loads(planned_raw)
     closure_raw = metadata(closure_name)
     closure = json.loads(closure_raw)
     expected = {row['sha256'] for row in closure['resolved']}
@@ -11871,8 +12387,10 @@ def _restore_explored_apt(pool, donor, evidence):
         with _registered_operation('restore verified APT archive'):
             pool.link_verified_object(sha, destination)
         observed.add(sha)
-    if observed != expected:
-        raise RuntimeError('sealed APT transaction lacks its archive inventory')
+    if not observed <= expected or not set(planned) <= expected or observed | set(planned) != expected:
+        raise RuntimeError('sealed APT transaction lacks its archive identities')
+    pool._planned_apt = planned
+    write_new(pool.stage / plan_name, planned_raw)
     apt_shas = set()
     for identity, hashes in inventory['provenance']['apt'].items():
         for sha in hashes:
@@ -12350,31 +12868,15 @@ def main(argv=None):
                   'status_sha256': digest(repo_root / 'golden-dpkg-status')}
     _pool_progress('Signed Kali APT resolution', details=f'{len(early_roots)} declared packages')
     if args.reuse_sealed_from is None or not _restore_explored_apt(pool, args.reuse_sealed_from, apt_inputs):
-        apt_closure(pool, early_roots, native_requests=native_requests, native_optional=native_optional, base_roots=base_roots-direct_roots)
+        apt_closure(pool, early_roots, native_requests=native_requests, native_optional=native_optional, base_roots=base_roots-direct_roots, discovery=True)
     write_new(stage / 'metadata/apt-exploration-inputs.json', json.dumps(apt_inputs, sort_keys=True))
     closure = json.loads((stage/'metadata/apt-closure.json').read_bytes())
     pool.native_unavailable = _native_requirement_paths(closure.get('native_discovery', {}).get('unavailable', {}))
     if (not pool.native_unavailable.keys() <= set(native_optional)
             or any(native_requests.get(key) != paths for key, paths in pool.native_unavailable.items())):
         raise RuntimeError('signed APT lookup rejected a mandatory requirement')
-    _pool_progress('Target metadata guest APT installation')
+    pool._metadata_apt_closure = closure
     runtime = _native_pool_runtime(pool)
-    apt_input = runtime['root'] / 'apt-input'
-    apt_input.mkdir()
-    resolved = {row['sha256']: row for row in closure['resolved']}
-    records = {}
-    for archive in sorted(path for folder in ('archives', 'isolated') for path in (stage/'apt'/folder).glob('*.deb')):
-        sha = digest(archive)
-        record = resolved[sha]
-        if archive.name in records:
-            raise RuntimeError('duplicate system/private APT archive filename')
-        records[archive.name] = {**record, 'size': archive.stat().st_size}
-        pool.link_verified_object(sha, apt_input/archive.name)
-    if {row['sha256'] for row in records.values()} != set(resolved):
-        raise RuntimeError('target metadata guest APT input differs from signed closure')
-    write_new(apt_input/'acquired.json', json.dumps({'requested':closure['requested'],
-        'artifacts':records, 'native_headers':closure.get('native_discovery',{}).get('providers',{})}, sort_keys=True))
-    pool.native_guest.run([apt_input], runtime, install_apt=True)
     conda_lock = pool.conda_lock = _explore_conda_abi(pool, conda_lock_sha256, closure, environments, runtime)
     transaction_targets = _target_environment_module().locked_conda_targets(conda_lock,base_target=golden_target)
     base_target_by_env={};final_target_by_env={}
@@ -12454,16 +12956,9 @@ def main(argv=None):
             or not observations and (apt_requested | environment_roots != direct_roots
                                      or apt_upgrade_tasks != early_suppressed)):
         raise RuntimeError('native metadata changed the authenticated static APT policy')
-    try:
-        environment = {key for plan in task_plan.values() for key in plan['environment_pip_steps']}
-        recipe = {key for plan in task_plan.values()
-                  for field in ('pip_steps', 'pip_optional_steps', 'pip_build_steps') for key in plan[field]}
-        acquire_pip_groups(pool, groups, metadata_only=environment - recipe)
-    except _native_guest_module().NativeGuestRequired as demand:
-        _persist_native_observation(pool, 'pip:closure-batch', demand, observations, required_native)
     # Pin VCS inputs, resolve metadata from pyproject/setup.cfg/setup.py, and
     # propagate nested VCS references only to tasks that depend on them.
-    vcs_frozen={};vcs_optional_failures={};vcs_npm_required=set()
+    vcs_frozen={};vcs_optional_failures={};vcs_npm_required=set();vcs_groups=defaultdict(set)
     vcs_required_tasks=defaultdict(set);vcs_optional_tasks=defaultdict(set)
     for logical,plan in task_plan.items():
         for value in plan['vcs']:vcs_required_tasks[value].add(logical)
@@ -12549,7 +13044,7 @@ def main(argv=None):
             for fingerprint,target in sorted(relevant.items()):
                 build_steps = set()
                 try:
-                    deps, nested = _native_local_metadata(pool, target, folder, pinned, [], (), build_roots=build_steps)
+                    deps, nested = _native_local_metadata(pool, target, folder, pinned, [], (), defer_build_closures=True, build_roots=build_steps)
                 except _native_guest_module().NativeGuestRequired as demand:
                     _persist_native_observation(pool, 'vcs:' + value + ':' + fingerprint, demand, observations, required_native)
                     blocked = True
@@ -12586,13 +13081,17 @@ def main(argv=None):
                               if fingerprint in ref_targets(task, value)}
                 if deps:
                     key=pip_group_key(target,deps)
-                    outcome=acquire_pip_group(pool,key,{
-                        'target':target.as_dict(),'requirements':sorted(deps),'constraints':[],
-                        'no_deps':False,'required':bool(required_dependants & dependants),
-                        'tasks':sorted(dependants),'steps':['VCS '+value]})
+                    group = groups.setdefault(key, {'target':target.as_dict(), 'requirements':sorted(set(deps)),
+                        'constraints':[], 'preferred_versions':{}, 'no_deps':False, 'required':False,
+                        'tasks':[], 'steps':[]})
+                    if (group['target'] != target.as_dict() or group['requirements'] != sorted(set(deps))
+                            or group['constraints'] or group['no_deps'] or group.get('preferred_versions')):
+                        raise RuntimeError('inconsistent VCS Pip group identity')
+                    group['required'] |= bool(required_dependants & dependants)
+                    group['tasks'] = sorted(set(group['tasks']) | dependants)
+                    group['steps'].append('VCS '+value)
+                    vcs_groups[key].add(value)
                     build_steps.add(key)
-                    if outcome=='optional-failed':
-                        vcs_optional_failures[value]='optional VCS transitive solve unavailable'
                 for task in dependants:
                     plan = task_plan[task]
                     plan['vcs_pip_steps'] = sorted(set(plan['vcs_pip_steps']) | build_steps)
@@ -12614,6 +13113,19 @@ def main(argv=None):
             vcs_frozen.pop(value,None)
             vcs_failure('VCS fetch/closure failed: '+str(exc))
     _pool_progress('VCS dependency resolution',visited_vcs,visited_vcs,'sources visited','0 queued')
+    _merge_deferred_build_groups(pool, groups)
+    try:
+        acquire_pip_groups(pool, groups)
+    except _native_guest_module().NativeGuestRequired as demand:
+        _persist_native_observation(pool, 'pip:closure-batch', demand, observations, required_native)
+    for key, refs in vcs_groups.items():
+        choice = getattr(pool, '_metadata_only_pip', {}).get(key)
+        plan_path = _pip_plan_path(stage, key)
+        failed = ((choice is not None and choice['status'] == 'optional-failed') or
+                  (plan_path.is_file() and json.loads(plan_path.read_bytes()).get('optional_failed')))
+        if failed:
+            for ref in refs:
+                vcs_optional_failures[ref] = 'optional VCS transitive solve unavailable'
     write_new(stage/'metadata'/'vcs-optional-failures.json',
               json.dumps(vcs_optional_failures,sort_keys=True,indent=2)+'\n')
     write_new(stage/'metadata'/'vcs-npm-required.json',json.dumps(sorted(vcs_npm_required),indent=2)+'\n')
@@ -12652,7 +13164,7 @@ def main(argv=None):
                     npm_urls[url]=integ
             npm_done+=1
             _pool_progress('NPM lock analysis',npm_done,npm_total,'commits')
-    _download_sri_closure(pool,npm_urls,'npm')
+    plan_sri_closure(pool,npm_urls,'npm')
     # A pinned recipe may request a global npm CLI update outside its lockfile.
     # Freeze that CLI as an immutable SRI-verified dependency as well.
     if any('npm install --location=global npm' in cmd
@@ -12660,10 +13172,11 @@ def main(argv=None):
         try: npm_global_bootstrap(pool)
         except (RuntimeError,OSError,ValueError) as exc:
             raise RuntimeError('required npm CLI acquisition failed: '+str(exc)) from exc
-    _pool_progress('Conda archive acquisition')
-    acquired_transactions,_locked_base_python=acquire_locked_conda(pool,conda_lock)
+    seal_sri_discovery(pool)
+    _pool_progress('Conda archive planning')
+    acquired_transactions,_locked_base_python=discover_locked_conda(pool,conda_lock)
     if acquired_transactions!=conda_transaction_plan:
-        raise RuntimeError('acquired Conda transaction identities differ from prevalidated lock')
+        raise RuntimeError('planned Conda transaction identities differ from prevalidated lock')
     if observations:
         raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
     _native_close(pool)
@@ -12672,10 +13185,16 @@ def main(argv=None):
     bootstrap_url='https://repo.anaconda.com/miniconda/' + bootstrap['miniconda_archive']
     bootstrap_sha=bootstrap['miniconda_sha256']
     bootstrap_raw=pool.stage/'downloads'/hashlib.sha256(bootstrap_url.encode()).hexdigest()
-    if _POOL_PROGRESS is not None:
-        volume=_sha_archive_plan(pool,{bootstrap_sha:(bootstrap_url,bootstrap_raw)},'Miniconda bootstrap archive')
-        _begin_download_phase(pool,'Miniconda bootstrap archive',volume)
-    pool.download(bootstrap_url,'bootstrap','miniconda-installer',sha=bootstrap_sha)
+    volume=_sha_archive_plan(pool,{bootstrap_sha:(bootstrap_url,bootstrap_raw)},'Miniconda bootstrap plan')
+    size=volume[bootstrap_sha]['size']
+    if type(size) is not int or size < 0:
+        raise RuntimeError('Miniconda bootstrap lacks exact archive size')
+    if volume[bootstrap_sha]['cached']:
+        pool.reference(bootstrap_sha,'bootstrap','miniconda-installer',size)
+        if pool.by_url.setdefault(bootstrap_url,bootstrap_sha) != bootstrap_sha:
+            raise RuntimeError('Miniconda bootstrap origin differs')
+    write_new(pool.stage/'metadata/bootstrap-acquisition.json', _planned_json({
+        'sha256':bootstrap_sha,'url':bootstrap_url,'size':size}))
     if _POOL_PROGRESS is not None:
         _POOL_PROGRESS.close_volume(pool.links)
     # Only the current verified plan is published. Removing candidate aliases
@@ -12697,6 +13216,7 @@ def execute_locked_acquisition(argv):
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--stage', required=True, type=Path)
     parser.add_argument('--satisfied-fd', type=int)
+    parser.add_argument('--sri-only', action='store_true')
     parser.add_argument('--operation-events-fd', required=True, type=int)
     args = parser.parse_args(argv)
     if os.geteuid() == 0:
@@ -12718,7 +13238,7 @@ def execute_locked_acquisition(argv):
             or args.stage.stat().st_uid != os.geteuid() or args.stage.stat().st_mode & 0o077):
         raise RuntimeError('locked acquisition lacks a broker-admitted transfer stage')
     plan = json.loads(raw)
-    if plan.get('schema') != 2:
+    if plan.get('schema') != 3:
         raise RuntimeError('unsupported locked acquisition schema')
     satisfied = ()
     if args.satisfied_fd is not None:
@@ -12740,7 +13260,10 @@ def execute_locked_acquisition(argv):
         _validate_https_endpoint(url)
         return fetch(url, path, sha=sha, limit=limit)
 
-    module['acquire_locked_objects'](plan, args.stage, transfer, satisfied=satisfied)
+    if args.sri_only:
+        acquire_sri_archives(plan['sri_transfers'], args.stage, satisfied, transfer=fetch)
+    else:
+        module['acquire_locked_objects'](plan, args.stage, transfer, satisfied=satisfied)
 
 def _pool_cli_entry():
     try:

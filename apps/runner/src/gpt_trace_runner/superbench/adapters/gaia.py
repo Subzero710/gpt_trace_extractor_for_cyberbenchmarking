@@ -14,7 +14,7 @@ import pyarrow.parquet as pq
 
 from ...models import CapturedConversation
 from ..models import EvaluationResult, TaskSpec
-from ._hub_artifacts import fetch_artifact
+from ._hub_artifacts import discover_artifact, fetch_artifact, validate_artifact_identity, _source_sha
 from .base import BenchmarkAdapter, PreparedBenchmarkContext
 
 
@@ -189,7 +189,8 @@ class GAIAAdapter(BenchmarkAdapter):
         return self.source_root / GAIA_REVISION
 
     def _local_path(self, filename: str) -> Path:
-        candidate = self.revision_root / filename
+        from gpt_trace_transport.local_templates import relative
+        candidate = self.revision_root / relative(filename)
         resolved_root = self.revision_root.resolve()
         resolved = candidate.resolve()
         if resolved != resolved_root and resolved_root not in resolved.parents:
@@ -230,16 +231,50 @@ class GAIAAdapter(BenchmarkAdapter):
             )
         return path
 
+    def _attachment_names(self, metadata):
+        names = {str(row['file_path']).strip() for row in pq.read_table(metadata).to_pylist()
+                 if row.get('file_path') is not None and str(row['file_path']).strip()}
+        if GAIA_METADATA_FILE in names:
+            raise ValueError('GAIA attachment conflicts with discovery metadata')
+        for name in names:
+            self._local_path(name)
+        return sorted(names)
+
     def fetch(self) -> None:
-        metadata = self._fetch_file(GAIA_METADATA_FILE)
-        rows = pq.read_table(metadata).to_pylist()
-        for row in rows:
-            value = row.get("file_path")
-            if value is None:
-                continue
-            file_path = str(value).strip()
-            if file_path:
-                self._fetch_file(file_path)
+        def authorization():
+            return f'Bearer {self._source_token()}'
+
+        def discover():
+            metadata = self._fetch_file(GAIA_METADATA_FILE)
+            with httpx.Client(timeout=120.0) as client:
+                files = {name: discover_artifact(self.source_root.parent, url=self._remote_url(name),
+                            revision=GAIA_REVISION, client=client, authorization=authorization)
+                         for name in self._attachment_names(metadata)}
+            return {'metadata_sha256': _sha256_file(metadata), 'files': files}
+
+        def validate(plan):
+            metadata = self._require_file(GAIA_METADATA_FILE)
+            if (set(plan) != {'metadata_sha256', 'files'}
+                    or _sha256_file(metadata) != plan['metadata_sha256']
+                    or set(plan['files']) != set(self._attachment_names(metadata))):
+                raise RuntimeError('GAIA discovery metadata differs from locked plan')
+            for name, row in plan['files'].items():
+                validate_artifact_identity(row, url=self._remote_url(name), revision=GAIA_REVISION)
+
+        def acquire(plan):
+            with httpx.Client(timeout=120.0) as client:
+                for name, row in sorted(plan['files'].items()):
+                    fetch_artifact(self.source_root.parent, self._local_path(name),
+                        url=row['url'], revision=row['revision'], client=client,
+                        authorization=authorization, locked=row)
+
+        def verify(plan):
+            validate(plan)
+            for name, row in plan['files'].items():
+                _source_sha(self._require_file(name), row['etag'], row['size'])
+
+        self.run_source_fetch(GAIA_REVISION, discover=discover, validate=validate,
+                              acquire=acquire, verify=verify)
 
     def discover_tasks(self) -> list[TaskSpec]:
         rows = pq.read_table(self._require_file(GAIA_METADATA_FILE)).to_pylist()

@@ -796,11 +796,29 @@ def explore_guest(request, runtime_module, pool, runtime):
             if exc.requirements:
                 return exc.requirements
             raise
+    provided = set()
+    def ensure_archives(packages):
+        missing = sorted(set(packages) - provided)
+        if missing:
+            if runtime['_conda_archive_resolver'](missing) != missing:
+                raise RuntimeError('Conda archive demand was not satisfied exactly')
+            for sha in missing:
+                path = archive_path(root, artifacts[sha])
+                if path.is_symlink() or not path.is_file():
+                    raise RuntimeError('missing demanded Conda archive: ' + sha)
+            provided.update(missing)
+
+    def catalogue():
+        # Only a demonstrated relocation conflict enters historical solving.
+        ensure_archives(artifacts)
+        return catalog({'artifacts': artifacts}, root, observe=observe)
+
     def validate(env_hash, tx, candidate):
         packages = tx['packages'] if set(candidate) == set(tx['packages']) else sorted(candidate, key=lambda sha: artifacts[sha]['name'])
         identity = pool._conda_transaction_identity(packages)
         prefix = pool._metadata_prefix(runtime['guest_local'], identity)
         python_sha = python_archive(artifacts, packages)
+        ensure_archives(packages)
         if identity not in runtime['prefixes']:
             runtime['prefixes'][identity] = pool._create_metadata_prefix(runtime, conda, packages, artifacts,
                                                                            artifacts[python_sha]['version'])
@@ -838,7 +856,7 @@ def explore_guest(request, runtime_module, pool, runtime):
         manifest = runtime['guest_local'] / 'os-artifacts/manifest.json'
         manifest_sha = pool.digest(manifest)
     receipts = explore_transactions(lock, request['recipes'], request['post_specs'], validate=validate,
-        catalogue=lambda: catalog({'artifacts': artifacts}, root, observe=observe), budget=context['budget'],
+        catalogue=catalogue, budget=context['budget'],
         completed=request['completed'], checkpoint=checkpoint, observe=observe)
     result = {'schema': 1, 'transactions': receipts, 'conda_version': 'conda ' + conda_version,
               'target': {'os_manifest_sha256': manifest_sha,

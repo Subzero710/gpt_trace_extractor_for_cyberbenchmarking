@@ -156,6 +156,7 @@ class NativeGuestClient:
                        'timeout': timeout, 'metadata_build': metadata_build, 'install_apt': install_apt,
                        'capture_build_requirements': capture_build_requirements, 'conda_abi': conda_abi,
                        'has_input': input is not None, 'build_resolver': callable(runtime.get('_native_build_resolver')),
+                       'conda_archive_resolver': callable(runtime.get('_conda_archive_resolver')),
                        'context': runtime.get('_native_source_context'), 'local': str(self.local),
                        'git_clone_evidence': runtime.get('_native_git_clone_evidence')}
             if input is not None:
@@ -172,6 +173,7 @@ class NativeGuestClient:
             buffered = b''
             last = time.monotonic()
             sequence = 0
+            archive_sequence = 0
             pid = None
             reaped = False
             result_path = job / 'result.json'
@@ -221,6 +223,16 @@ class NativeGuestClient:
                         paths = resolve(payload)
                         atomic_json(job / ('reply-' + str(sequence) + '.json'), paths)
                         sequence += 1
+                        last = time.monotonic()
+                    archive_request = job / ('conda-archives-' + str(archive_sequence) + '.json')
+                    if archive_request.exists() and not active:
+                        resolve_archives = runtime.get('_conda_archive_resolver')
+                        if not conda_abi or not callable(resolve_archives):
+                            raise RuntimeError('unexpected Conda archive demand')
+                        payload = json.loads(archive_request.read_bytes())
+                        admitted = resolve_archives(payload)
+                        atomic_json(job / ('conda-reply-' + str(archive_sequence) + '.json'), admitted)
+                        archive_sequence += 1
                         last = time.monotonic()
                     if result_path.exists() or (not active and time.monotonic() - last >= self.limit):
                         status = self.agent.status(pid)
@@ -326,6 +338,20 @@ def execute(job):
         return result
     if request['build_resolver']:
         runtime['_native_build_resolver'] = resolve
+    if request.get('conda_archive_resolver'):
+        if not request['conda_abi']:
+            raise RuntimeError('Conda archive resolver requires ABI probe mode')
+        archive_sequence = 0
+        def resolve_archives(packages):
+            nonlocal archive_sequence
+            atomic_json(job / ('conda-archives-' + str(archive_sequence) + '.json'), packages)
+            reply = job / ('conda-reply-' + str(archive_sequence) + '.json')
+            while not reply.exists():
+                time.sleep(min(pool._conda_progress_interval(), 0.1))
+            result = json.loads(reply.read_bytes())
+            archive_sequence += 1
+            return result
+        runtime['_conda_archive_resolver'] = resolve_archives
     result = {'ok': False}
     def canceled(_signum, _frame):
         raise InterruptedError('target metadata command canceled')
