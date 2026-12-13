@@ -24,7 +24,7 @@ runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 
 
-def fixture_wheel(directory):
+def fixture_wheel(directory, *, precompiled=False):
     info = 'fixture_dependency-1.0.dist-info/'
     entries = {
         info + 'METADATA': b'Metadata-Version: 2.1\nName: fixture-dependency\nVersion: 1.0\n',
@@ -32,6 +32,15 @@ def fixture_wheel(directory):
         info + 'entry_points.txt': b'[console_scripts]\nfixture-cli = fixture_dependency:main\nfixture-other = fixture_dependency:main\n',
         'fixture_dependency/__init__.py': b'def main():\n    print("fixture")\n',
     }
+    if precompiled:
+        import py_compile
+        del entries[info + 'entry_points.txt']
+        module = 'fixture_dependency/__init__.py'
+        source = directory / 'archive-source.py'
+        source.write_bytes(entries[module])
+        cache = directory / 'archive-cache.pyc'
+        py_compile.compile(str(source), cfile=str(cache), dfile=module, doraise=True)
+        entries[importlib.util.cache_from_source(module)] = cache.read_bytes()
     record = io.StringIO(newline='')
     writer = csv.writer(record)
     for name, contents in entries.items():
@@ -273,3 +282,133 @@ def test_frozen_provenance_binds_exported_wheel_identity(real_install, tmp_path,
 def test_observer_source_is_compatible_with_oldest_supported_python():
     import ast
     ast.parse(runtime._PIP_INSTALL_CAPTURE, feature_version=(3, 8))
+
+
+@pytest.fixture(scope='module', params=['timestamp', 'hash'])
+def real_precompiled_install(tmp_path_factory, request):
+    folder = tmp_path_factory.mktemp('precompiled-wheel-installation')
+    prefix = folder / 'prefix'
+    venv.EnvBuilder(with_pip=True).create(prefix)
+    archive = fixture_wheel(folder, precompiled=True)
+    capture = folder / 'capture'
+    install_env = subprocess_env()
+    install_env.pop('SOURCE_DATE_EPOCH', None)
+    if request.param == 'hash':
+        install_env['SOURCE_DATE_EPOCH'] = '1'
+    with runtime._capture_pip_installations(prefix, capture, install_env) as env:
+        execute(prefix, '-m', 'pip', 'install', '--compile', '--no-deps', str(archive), env=env)
+    receipt_path = capture / 'receipts/fixture-dependency.json'
+    receipt = json.loads(receipt_path.read_bytes())
+    record = prefix / receipt['record']
+    rows = list(csv.reader(io.StringIO(record.read_text())))
+    cache = importlib.util.cache_from_source('fixture_dependency/__init__.py')
+    claims = [row[1:] for row in rows if row[0] == cache]
+    assert len(claims) == 2 and ['', ''] in claims
+    payload = (record.parent.parent / cache).read_bytes()
+    assert int.from_bytes(payload[4:8], 'little') == (3 if request.param == 'hash' else 0)
+    with zipfile.ZipFile(archive) as wheel:
+        assert payload != wheel.read(cache)
+    return prefix, archive, capture, receipt_path, receipt, record, cache
+
+
+def test_pip_recompiled_archive_bytecode(real_precompiled_install):
+    prefix, archive, capture, _, receipt, record, _ = real_precompiled_install
+    before = record.read_bytes()
+    assert check(prefix, capture)[1].read_bytes() == archive.read_bytes()
+    assert hashlib.sha256(before).hexdigest() == receipt['record_sha256']
+    assert record.read_bytes() == before
+    evidence = runtime._installed_wheel_evidence(prefix, {'fixture-dependency': None}, subprocess_env())
+    assert runtime._matches_installed_wheel(archive, archive.name, Requirement('fixture-dependency==1.0'),
+                                           evidence['distributions']['fixture-dependency'], set(evidence['tags']))
+
+
+@pytest.mark.parametrize('mutation', ['bytecode', 'code-object', 'header', 'source', 'record', 'conflicting-hash',
+                                      'non-bytecode', 'third-claim', 'unarchived-cache'])
+def test_recompiled_bytecode_still_requires_exact_evidence(real_precompiled_install, mutation):
+    prefix, _, capture, receipt_path, receipt, record, cache = real_precompiled_install
+    raw = record.read_bytes()
+    receipt_raw = receipt_path.read_bytes()
+    module = record.parent.parent / 'fixture_dependency/__init__.py'
+    target = record.parent.parent / cache
+    backups = {path: (path.read_bytes(), path.stat()) for path in (module, target)}
+    try:
+        if mutation == 'bytecode':
+            target.write_bytes(backups[target][0] + b'changed')
+        elif mutation == 'code-object':
+            import marshal
+            target.write_bytes(backups[target][0][:16] + marshal.dumps(
+                compile('raise RuntimeError("unexpected code")', str(module), 'exec')))
+        elif mutation == 'header':
+            header = bytearray(backups[target][0])
+            header[8] ^= 1
+            target.write_bytes(header)
+        elif mutation == 'source':
+            module.write_bytes(backups[module][0] + b'changed')
+        elif mutation == 'record':
+            record.write_bytes(raw + b'\n')
+        else:
+            rows = list(csv.reader(io.StringIO(raw.decode())))
+            if mutation == 'conflicting-hash':
+                row = next(row for row in rows if row[0] == cache and row[1])
+                row[1] = 'sha256=' + 'A' * 43
+            elif mutation == 'non-bytecode':
+                rows.append(['fixture_dependency/__init__.py', '', ''])
+            elif mutation == 'third-claim':
+                rows.append([cache, '', ''])
+            elif mutation == 'unarchived-cache':
+                other = importlib.util.cache_from_source('fixture_dependency/missing.py')
+                rows.extend([[other, '', ''], [other, 'sha256=' + 'A' * 43, '1']])
+            buffer = io.StringIO(newline='')
+            csv.writer(buffer).writerows(rows)
+            record.write_bytes(buffer.getvalue().encode())
+            receipt_path.write_text(json.dumps({**receipt, 'record_sha256': runtime.stream_digest(record)}))
+        with pytest.raises(RuntimeError):
+            check(prefix, capture)
+    finally:
+        for path, (data, info) in backups.items():
+            if path.read_bytes() != data:
+                path.write_bytes(data)
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        # Timestamp-mode bytecode is tied to the source mtime. Restore the
+        # original source metadata in the fixture after mutation.
+        record.write_bytes(raw)
+        receipt_path.write_bytes(receipt_raw)
+
+
+def test_precompiled_wheel_independent_replay(real_precompiled_install, tmp_path, monkeypatch):
+    prefix, archive, capture, _, receipt, _, _ = real_precompiled_install
+    replay_prefix = tmp_path / 'prefix'
+    replay = tmp_path / 'capture'
+    venv.EnvBuilder(with_pip=True).create(replay_prefix)
+    with runtime._capture_pip_installations(replay_prefix, replay, subprocess_env()) as env:
+        execute(replay_prefix, '-m', 'pip', 'install', '--compile', '--no-deps', str(archive), env=env)
+    item = {'instance_id': 'fixture'}
+    root = tmp_path / 'root'
+    (root / 'task-provenance').mkdir(parents=True)
+    monkeypatch.setattr(runtime, 'ROOT', root)
+    runtime._durable_json(runtime._wheel_provenance_path(item),
+                          {'schema': 1, 'receipts': {receipt['name']: receipt}})
+    runtime._verify_replayed_wheels(item, replay_prefix, replay)
+    wheelhouse = root / 'wheelhouse' / item['instance_id']
+    wheelhouse.mkdir(parents=True)
+    shutil.copyfile(archive, wheelhouse / archive.name)
+    runtime._verify_frozen_wheel_payloads(item, prefix)
+
+
+def test_generated_bytecode_marshal_representation_is_not_identity(real_precompiled_install):
+    import marshal
+    prefix, _, capture, _, _, record, cache = real_precompiled_install
+    target = record.parent.parent / cache
+    original = target.read_bytes()
+    try:
+        encoded = original[:16] + marshal.dumps(marshal.loads(original[16:]), 2)
+        assert encoded != original
+        target.write_bytes(encoded)
+        assert check(prefix, capture) is not None
+    finally:
+        target.write_bytes(original)
+
+
+def test_generated_bytecode_verifier_supports_oldest_target_syntax():
+    import ast
+    ast.parse(runtime._VERIFY_GENERATED_BYTECODE, feature_version=(3, 8))
