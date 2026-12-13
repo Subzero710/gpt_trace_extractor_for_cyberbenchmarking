@@ -106,14 +106,31 @@ def host_native_pool(native_pool):
 
 @pytest.mark.parametrize('minor,environment,transaction', transaction_matrix(),
                          ids=[row[0] for row in transaction_matrix()])
-def test_locked_interpreter_and_native_build_metadata(host_native_pool, tmp_path, minor, environment, transaction):
+def test_locked_interpreter_and_native_build_metadata(host_native_pool, tmp_path, minor, environment, transaction,
+                                                     monkeypatch):
+    runtime = pool._native_pool_runtime(host_native_pool)
+    # This contract runs Conda and Pip in a disposable host prefix, not the
+    # broker's metadata guest. Keep guest APT provisioning outside its scope.
+    # Verify the real production boundary before isolating it for this test.
+    with pytest.raises(RuntimeError, match='requires a signed OS discovery plan'):
+        pool._ensure_metadata_apt(host_native_pool, runtime)
+    apt_calls = []
+
+    def host_apt_boundary(candidate, actual_runtime):
+        assert candidate is host_native_pool and actual_runtime is runtime
+        assert 'guest_client' not in actual_runtime
+        assert actual_runtime['root'].is_relative_to(candidate.stage)
+        apt_calls.append(actual_runtime)
+
+    monkeypatch.setattr(pool, '_ensure_metadata_apt', host_apt_boundary)
     module = pool._target_environment_module()
     target = module.locked_transaction_target(
         LOCK, environment, transaction, base_target=module.capture_current())
     assert target.python_version == minor
     python = pool._native_locked_python(host_native_pool, target)
-    runtime = pool._native_pool_runtime(host_native_pool)
+    assert pool._native_pool_runtime(host_native_pool) is runtime
     assert pool._native_locked_python(host_native_pool, target) == python
+    assert len(apt_calls) == 2
     assert pool._native_bootstrap(host_native_pool, runtime).is_file()
     names, project, index = metadata_project(tmp_path)
     report = tmp_path/'metadata.json'
