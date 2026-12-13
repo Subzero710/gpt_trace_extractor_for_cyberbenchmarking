@@ -157,7 +157,8 @@ def test_locked_conda_downloads_overlap_but_prefix_mutations_do_not(tmp_path, re
     root = tmp_path / 'native'
     root.mkdir()
     runtime = {'root': root, 'guest_local': root, 'env': {}, 'prefixes': {},
-               'conda_install_lock': threading.RLock(), 'bootstrapped': False}
+               'conda_install_lock': threading.RLock(), 'bootstrapped': False,
+               'apt_install_lock': pool._OwnedLock(), 'apt_installed': True}
     # Exercise the real CAS API: native provisioning now links through
     # Pool.link_verified_object rather than using raw os.link/digest.
     candidate = pool.Pool(tmp_path)
@@ -186,6 +187,7 @@ def test_locked_conda_downloads_overlap_but_prefix_mutations_do_not(tmp_path, re
         sha: {'transactions': [{'key': sha, 'packages': [sha, shared_sha]}]}
         for sha, version in target_rows}}
     candidate.conda_lock = lock
+    candidate._metadata_apt_closure = {'resolved': [], 'requested': []}
     identities = {hashlib.sha256(json.dumps([sha, shared_sha], separators=(',', ':')).encode()).hexdigest(): version
                   for sha, version in target_rows}
     downloader_barrier = threading.Barrier(len(target_rows), timeout=5)
@@ -279,7 +281,8 @@ def conda_transaction_inputs(tmp_path, monkeypatch):
     root = tmp_path / 'native'
     root.mkdir()
     runtime = {'root': root, 'guest_local': root, 'prefixes': {},
-               'conda_install_lock': pool._OwnedLock()}
+               'conda_install_lock': pool._OwnedLock(),
+               'apt_install_lock': pool._OwnedLock(), 'apt_installed': True}
     artifacts = {}
     for name in ('python', 'pip', 'native-dependency'):
         content = name.encode()
@@ -294,6 +297,7 @@ def conda_transaction_inputs(tmp_path, monkeypatch):
     candidate.conda_lock = {'artifacts': artifacts, 'environments': {
         name: {'transactions': [{'key': name, 'packages': packages}]}
         for name, packages in transactions.items()}}
+    candidate._metadata_apt_closure = {'resolved': [], 'requested': []}
     downloads = []
     def download(url, category, key, sha):
         downloads.append((key, sha))

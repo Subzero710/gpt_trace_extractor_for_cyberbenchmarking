@@ -100,12 +100,7 @@ def test_pip_trial_progress_tracks_distinct_passes_and_recursive_closures(tmp_pa
     def acquire(_pool, key, info, *, phase, selection, preferences_override):
         with lock:
             calls.append((key, phase, preferences_override is not None))
-        if phase == 'publish':
-            for row in selection['packages']:
-                identity = object()
-                view.network_start(identity, row['filename'], row['download_size'], sha=row['sha256'])
-                view.network_advance(identity, row['download_size'])
-                view.network_end(identity)
+        assert phase in {'plan', 'sources'}, 'discovery must not publish or acquire wheels'
         if phase != 'plan':
             return selection
         name = 'build-helper' if key == child else 'demo'
@@ -138,15 +133,16 @@ def test_pip_trial_progress_tracks_distinct_passes_and_recursive_closures(tmp_pa
         assert records[-1]['completed'] == records[-1]['total']
     assert by_stage['Pip planning'][-1]['completed'] == expected
     assert by_stage['Pip source evidence'][-1]['completed'] == expected
-    assert by_stage['Pip materialization'][-1]['unit'] == 'bytes'
-    assert by_stage['Pip materialization'][-1]['completed'] == expected * 1024
+    assert 'Pip materialization' not in by_stage
+    assert all(row['network_bytes'] == 0 for row in snapshots)
+    assert set(candidate._metadata_only_pip) == {*groups, child}
     assert ('Pip alternatives' in by_stage) == (variant != 0)
     if variant:
         assert by_stage['Pip alternatives'][-1]['completed'] == len(groups)
     assert sum(phase == 'plan' and not alternative for _, phase, alternative in calls) == expected
     assert sum(alternative for _, _, alternative in calls) == (len(groups) if variant else 0)
     assert sum(phase == 'sources' for _, phase, _ in calls) == expected
-    assert sum(phase == 'publish' for _, phase, _ in calls) == expected
+    assert not any(phase == 'publish' for _, phase, _ in calls)
 
 
 def test_phase_bytes_are_deduplicated_and_resumed_without_counting_old_traffic():

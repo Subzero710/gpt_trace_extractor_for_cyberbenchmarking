@@ -116,8 +116,10 @@ def test_parallel_conda_targets_share_verified_cas_archive_without_failure(tmp_p
                 'key': sha, 'packages': (sha_common, sha_pip, sha)
             }]} for sha in (sha_a, sha_b)},
         }
+        instance._metadata_apt_closure = {'resolved': [], 'requested': []}
         runtime = {'root': root, 'guest_local': root, 'env': {}, 'prefixes': {}, 'bootstrapped': True,
-                   'conda_install_lock': threading.RLock()}
+                   'conda_install_lock': threading.RLock(),
+                   'apt_install_lock': pool_module._OwnedLock(), 'apt_installed': True}
         monkeypatch.setattr(pool_module, '_native_pool_runtime', lambda _instance: runtime)
         monkeypatch.setattr(pool_module, '_coerce_target', lambda target: target)
         monkeypatch.setattr(instance, 'download', lambda url, category, key, *, sha: sha)

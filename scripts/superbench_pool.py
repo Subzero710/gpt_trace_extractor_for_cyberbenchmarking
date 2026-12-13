@@ -8494,12 +8494,16 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
 def _native_locked_python(pool, target):
     """Materialize the exact transaction inside the offline target VM."""
     target = _coerce_target(target)
-    runtime = _native_pool_runtime(pool)
-    _ensure_metadata_apt(pool, runtime)
     sha = target.python_artifact_sha256
     if sha is None:
         if target != _golden_target() or target.interpreter_sha256 is None:
             raise RuntimeError('metadata requires a verified system target interpreter')
+    else:
+        key, packages, identity = _locked_metadata_transaction(pool, target)
+    # Reject a mismatched target before starting the VM or acquiring OS archives.
+    runtime = _native_pool_runtime(pool)
+    _ensure_metadata_apt(pool, runtime)
+    if sha is None:
         with _bounded_lock(_NATIVE_POOL_LOCK):
             cached = runtime.get('system_python')
             if cached is not None:
@@ -8517,7 +8521,6 @@ def _native_locked_python(pool, target):
         with _bounded_lock(_NATIVE_POOL_LOCK):
             runtime['system_python'] = python
         return python
-    key, packages, identity = _locked_metadata_transaction(pool, target)
     with _bounded_lock(_NATIVE_POOL_LOCK):
         cached = runtime['prefixes'].get(identity)
         if cached is not None:

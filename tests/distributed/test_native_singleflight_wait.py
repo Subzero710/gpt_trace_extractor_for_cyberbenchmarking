@@ -41,7 +41,7 @@ def test_waiter_survives_an_owner_longer_than_one_operation(tmp_path):
     calls = []
     entered = threading.Event()
     release = threading.Event()
-    candidate = SimpleNamespace(conda_lock=lock)
+    candidate = SimpleNamespace(conda_lock=lock, _metadata_apt_closure={'resolved': [], 'requested': []})
     candidate.download = lambda _url, _category, _key, sha: calls.append(sha)
     def link(package_sha, dest):
         os.link({sha: object_path, pip_sha: pip_object}[package_sha], dest)
@@ -50,6 +50,7 @@ def test_waiter_survives_an_owner_longer_than_one_operation(tmp_path):
     runtime = {
         'root': root, 'guest_local': root, 'env': {}, 'prefixes': {},
         'conda_install_lock': threading.RLock(),
+        'apt_install_lock': pool._OwnedLock(), 'apt_installed': True,
         'bootstrapped': True,
     }
     conda = root / 'conda' / 'bin' / 'conda'

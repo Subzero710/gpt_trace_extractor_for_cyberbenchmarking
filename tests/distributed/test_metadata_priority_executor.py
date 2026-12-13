@@ -293,9 +293,6 @@ def test_shared_closure_pool_installs_and_removes_priority_hooks(monkeypatch, tm
         elif phase == 'sources':
             assert selection == {'status': 'reused', 'packages': []}
             result = selection
-        elif phase == 'publish':
-            assert selection == {'status': 'reused', 'packages': []}
-            result = 'reused'
         else:
             raise AssertionError('unexpected global Pip planning phase: ' + str(phase))
         checked.append((phase, key))
@@ -310,9 +307,9 @@ def test_shared_closure_pool_installs_and_removes_priority_hooks(monkeypatch, tm
     finally:
         candidate._pip_cache_context.cleanup()
     assert set(checked) == {(phase, key)
-                            for phase in ('plan', 'sources', 'publish')
+                            for phase in ('plan', 'sources')
                             for key in ('first', 'second')}
-    assert len(checked) == 6
+    assert len(checked) == 4
     assert 'metadata_executor' not in cache
     assert 'metadata_speculative_submit' not in cache
     assert 'metadata_promote' not in cache

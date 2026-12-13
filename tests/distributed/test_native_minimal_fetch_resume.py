@@ -110,7 +110,7 @@ def test_native_target_rejects_python_from_a_different_transaction():
                              'two': {'transactions': [{'key': 'second', 'packages': [second]}]}}}
     candidate = types.SimpleNamespace(conda_lock=lock)
     target = types.SimpleNamespace(source='locked-conda:one:first', python_artifact_sha256=second)
-    with patch.object(pool, '_native_pool_runtime', return_value={}), \
+    with patch.object(pool, '_native_pool_runtime', side_effect=AssertionError('invalid target started guest')), \
          patch.object(pool, '_coerce_target', side_effect=lambda value: value):
         with pytest.raises(RuntimeError, match='differs from locked Conda transaction'):
             pool._native_locked_python(candidate, target)

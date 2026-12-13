@@ -170,3 +170,53 @@ def test_hub_discovery_and_locked_acquisition_do_not_repeat_head(tmp_path):
         assert methods == ['HEAD', 'GET'] and destination.read_bytes() == body
         with pytest.raises(ValueError, match='differs from locked plan'):
             hub.fetch_artifact(tmp_path, destination, **params, locked={**locked, 'size': len(body) + 1})
+
+
+def test_metadata_apt_requires_signed_plan_and_installs_it_once(tmp_path, monkeypatch):
+    import concurrent.futures
+    from types import SimpleNamespace
+
+    stage = tmp_path / 'stage'
+    candidate = pool.Pool(stage)
+    root = tmp_path / 'native'
+    root.mkdir()
+    runtime = {'root': root, 'apt_install_lock': pool._OwnedLock()}
+    body = b'signed fixture package bytes'
+    sha = hashlib.sha256(body).hexdigest()
+    row = {'package': 'fixture', 'version': '1', 'architecture': 'amd64', 'sha256': sha}
+    url = 'https://example.invalid/pool/fixture.deb'
+    filename = 'fixture_1_amd64.deb'
+    transfers, installs = [], []
+
+    def download(uri, category, key, *, sha):
+        assert (uri, category, key, sha) == (url, 'apt', 'signed-apt-closure', row['sha256'])
+        transfers.append(sha)
+        target = candidate.objects / sha[:2] / sha
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(body)
+        return candidate.reference(sha, category, key, len(body))
+
+    def install(argv, observed_runtime, *, install_apt):
+        assert install_apt and observed_runtime is runtime
+        folder, = argv
+        assert (folder / filename).samefile(candidate.objects / sha[:2] / sha)
+        assert json.loads((folder / 'acquired.json').read_bytes()) == {
+            'requested': ['fixture'], 'artifacts': {filename: {**row, 'size': len(body)}},
+            'native_headers': {}}
+        installs.append(folder)
+
+    monkeypatch.setattr(candidate, 'download', download)
+    candidate.native_guest = SimpleNamespace(run=install)
+    try:
+        with pytest.raises(RuntimeError, match='requires a signed OS discovery plan'):
+            pool._ensure_metadata_apt(candidate, runtime)
+        assert not transfers and not installs and not list(root.iterdir())
+        candidate._metadata_apt_closure = {'requested': ['fixture'], 'resolved': [row]}
+        candidate._planned_apt = {sha: {**row, 'url': url, 'filename': filename, 'size': len(body)}}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            list(executor.map(lambda _: pool._ensure_metadata_apt(candidate, runtime), range(2)))
+        assert transfers == [sha]
+        assert installs == [root / 'apt-input']
+        assert runtime['apt_installed'] is True
+    finally:
+        candidate._pip_cache_context.cleanup()
