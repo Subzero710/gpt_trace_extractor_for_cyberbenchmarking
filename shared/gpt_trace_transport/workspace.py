@@ -87,6 +87,22 @@ class Workspace:
         sync_directory(self.journal.parent)
         return None
 
+    def active_backing(self, *, validate_image):
+        """Resolve an existing lease against its own immutable parent, not a new job's parent."""
+        row = self.reconcile(validate_image=validate_image)
+        if row is None:
+            return None
+        backing = Path(row['backing'])
+        if (not backing.is_absolute() or '..' in backing.parts
+                or not backing.is_relative_to(self.storage)):
+            raise RuntimeError('workspace backing escapes its storage: ' + str(backing))
+        if not backing.is_file():
+            raise RuntimeError('recorded workspace backing is missing; retained: '
+                               + str(self.image) + ' -> ' + str(backing))
+        backing = safe(backing, immutable=True)
+        validate_image(self.image, backing)
+        return backing
+
     def allocate(self, backing, *, create, validate_image):
         self.image.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         safe(self.image.parent, directory=True)
@@ -111,11 +127,13 @@ class Workspace:
         backing = safe(backing, immutable=True).absolute()
         if self.journal.exists() or self.journal.is_symlink():
             row = self._read()
-            if row['backing'] != str(backing):
+            recorded = safe(Path(row['backing']), immutable=True)
+            if not recorded.samefile(backing):
                 raise RuntimeError('completed workspace ownership differs')
             row = self.reconcile(validate_image=validate_image)
             if row is None:
                 return False
+            validate_image(self.image, recorded)
         validate_image(self.image, backing)
         inode = _inode(self.image)
         if not self.journal.exists():
@@ -128,6 +146,7 @@ class Workspace:
         row = self._read()
         if row is None or row['phase'] != 'active' or _inode(self.image) != row['inode']:
             raise RuntimeError('workspace retirement requires its active ownership record')
+        validate_image(self.image, Path(row['backing']))
         proof = durable_file(safe(proof, immutable=True)).absolute()
         if not proof.is_relative_to(self.storage):
             raise ValueError('workspace retirement proof escapes storage')

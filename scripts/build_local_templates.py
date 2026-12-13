@@ -849,6 +849,88 @@ def compatible_task_native_inputs(previous, current, env_hash, native):
                                and '#' in key and key.rsplit('#', 1)[1] != scope for key in added)
 
 
+def validate_workspace_backing(image, backing, *, base, image_info):
+    """Verify the recorded parent and the ancestry of any hardlinked alias."""
+    from gpt_trace_transport.local_templates import safe
+    image, base = safe(image), Path(base).absolute()
+    info = image_info(image)
+    name = info.get('backing-filename')
+    if (info.get('format') != 'qcow2' or not isinstance(name, str) or not name
+            or info.get('backing-filename-format') != 'qcow2'
+            or info.get('format-specific', {}).get('data', {}).get('data-file')):
+        raise RuntimeError('invalid workspace image format/backing: ' + str(image))
+    actual = Path(os.path.abspath(image.parent / name))
+    reported = info.get('full-backing-filename')
+    if (reported is not None and Path(os.path.abspath(image.parent / reported)) != actual):
+        raise RuntimeError('workspace backing names disagree: ' + str(image))
+    expected = safe(backing, immutable=True)
+    if (not actual.is_relative_to(base.parent) or not expected.is_relative_to(base.parent)
+            or not actual.is_file() or not safe(actual, immutable=True).samefile(expected)):
+        raise RuntimeError('workspace backing identity changed; retained: ' + str(image)
+                           + '; actual=' + str(actual) + '; recorded=' + str(expected))
+    if actual != expected and expected != base:
+        actual_chain, expected_chain = (_common_chain(path, base, image_info)
+                                        for path in (actual, expected))
+        if (len(actual_chain) != len(expected_chain)
+                or not all(a.samefile(b) for a, b in zip(actual_chain, expected_chain))):
+            raise RuntimeError('workspace parent aliases have different ancestry; retained: ' + str(image))
+
+
+def task_workspace_common_compatible(backing, common, historical_stages, identity, item,
+                                     os_manifest, common_cache, environment_inventory, *,
+                                     base, image_info, completion_matches, guest_json, native):
+    """Admit an owned scratch on its original common using the existing donor contract.
+
+    Never change its QCOW2 parent. A change of host path or allocation is not
+    itself a change of recipe inputs. The completed common's guest proofs and
+    exact environment/native inputs, not its inode alone, govern reuse.
+    """
+    from gpt_trace_transport.local_templates import safe
+    backing = safe(backing, immutable=True)
+    common = safe(common, immutable=True)
+    if backing == common:
+        return True
+    old_chain = _common_chain(backing, base, image_info)
+    current_chain = _common_chain(common, base, image_info)
+    if (len(old_chain) == len(current_chain)
+            and all(a.samefile(b) for a, b in zip(old_chain, current_chain))):
+        return True
+    stage = next((Path(path).absolute() for path in historical_stages
+                  if Path(path).absolute() / 'common.qcow2' == backing), None)
+    if stage is None:
+        raise RuntimeError('workspace parent has no admitted historical common identity; retained: '
+                           + str(backing) + '; current=' + str(common))
+    prior = json.loads(safe(stage / 'build-identity.json', immutable=True).read_bytes())
+    if (not _compatibility_matches(prior.get('compatibility'), identity['compatibility'])
+            or any(not SHA.fullmatch(str(prior.get(key))) for key in
+                   ('pool_inputs_sha256', 'apt_inputs_sha256'))):
+        raise RuntimeError('workspace historical common identity is invalid; retained: ' + str(backing))
+    marker = {'schema': 3, 'kind': 'common',
+              'template_abi': prior['compatibility']['template_abi'],
+              'source_fingerprint': prior['compatibility']['source_fingerprint'],
+              'pool_inputs_sha256': prior['pool_inputs_sha256']}
+    if (not completion_matches(backing, COMMON_COMPLETION, marker)
+            or guest_json(backing, COMMON_INPUTS_COMPLETION) !=
+                {**marker, 'kind': 'common-inputs', 'apt_inputs_sha256': prior['apt_inputs_sha256']}):
+        raise RuntimeError('workspace historical common completion proof differs; retained: ' + str(backing))
+    previous_os = json.loads(safe(stage / 'os/swe-gym-os/manifest.json', immutable=True).read_bytes())
+    installed_os = guest_json(backing, '/opt/swe-gym-lite/os-manifest.json')
+    if os_replay_identity(installed_os) != os_replay_identity(previous_os):
+        raise RuntimeError('workspace historical installed OS proof differs; retained: ' + str(backing))
+    if prior['pool_inputs_sha256'] != identity['pool_inputs_sha256']:
+        if (prior.get('recipe_inputs_sha256') != identity['recipe_inputs_sha256']
+                or not compatible_task_native_inputs(installed_os, os_manifest, item['env_hash'], native)):
+            return False
+    elif os_replay_identity(previous_os) != os_replay_identity(os_manifest):
+        raise RuntimeError('identical workspace inputs have different installed OS inventories; retained: '
+                           + str(backing))
+    if (guest_json(backing, '/opt/swe-gym-lite/environment-cache-provenance.json') != common_cache
+            or guest_json(backing, '/opt/swe-gym-lite/environments/' + item['env_hash'] + '.json')
+                != environment_inventory):
+        raise RuntimeError('compatible workspace environment/archive proof differs; retained: ' + str(backing))
+    return True
+
+
 def published_apt_archives(archives, closure):
     identities = {row["sha256"]: row for row in closure["resolved"]}
     if len(identities) != len(closure["resolved"]):
@@ -1717,15 +1799,8 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
         from gpt_trace_transport.workspace import Workspace, durable_file
 
         def validate_workspace_image(image, backing):
-            # The builder owns the private leaf exclusively under build.lock;
-            # qemu-img also rejects an image still opened for writing by QEMU.
-            info = json.loads(capture('qemu-img', 'info', '--output=json', str(image)))
-            name = info.get('full-backing-filename') or info.get('backing-filename')
-            if (info.get('format') != 'qcow2' or not name
-                    or info.get('backing-filename-format') != 'qcow2'
-                    or info.get('format-specific', {}).get('data', {}).get('data-file')
-                    or not (image.parent / name).samefile(backing)):
-                raise RuntimeError('workspace backing identity changed: ' + str(image))
+            validate_workspace_backing(image, backing, base=BASE,
+                image_info=lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))))
 
         def reset_scratch_overlay(workspace, backing):
             return workspace.allocate(backing, create=overlay, validate_image=validate_workspace_image)
@@ -2649,7 +2724,11 @@ PY_APT_VALIDATE
                 if not backing_name:
                     return False
                 backing_path = Path(backing_name) if Path(backing_name).is_absolute() else image.parent / backing_name
-                return info.get("format") == "qcow2" and backing_path.is_file() and backing_path.samefile(common)
+                if info.get("format") != "qcow2" or not backing_path.is_file() or not backing_path.samefile(common):
+                    return False
+                validate_workspace_backing(image, common, base=BASE,
+                    image_info=lambda path: info if path == image else json.loads(capture('qemu-img', 'info', '--output=json', str(path))))
+                return True
 
             def ensure_warm_cache_volume(task_slot):
                 context = hashlib.sha256((identity['pool_inputs_sha256'] + task_slot).encode()).hexdigest()
@@ -2862,8 +2941,9 @@ PY_APT_VALIDATE
                 warm_path = task_scratch / "warm.qcow2"
                 workspace = Workspace(BASE.parent, warm_path.with_name('warm.active.qcow2'),
                                       {'task': logical, 'scope': scope})
+                active_backing = None
                 if task_scratch.exists():
-                    workspace.reconcile(validate_image=validate_workspace_image)
+                    active_backing = workspace.active_backing(validate_image=validate_workspace_image)
                     for journal in task_scratch.glob('*.qcow2.lease.json'):
                         image = journal.with_name(journal.name.removesuffix('.lease.json'))
                         if image == workspace.image:
@@ -2874,6 +2954,53 @@ PY_APT_VALIDATE
                             raise RuntimeError('unclassified task workspace lease: ' + str(journal))
                         Workspace(BASE.parent, image, {'task': logical, 'scope': scope}).reconcile(
                             validate_image=validate_workspace_image)
+                active_item = None
+                active_task_entries = set()
+                active_compatible = False
+                if active_backing is not None:
+                    # Distinguish an interrupted allocation with no task payload
+                    # from a present but unreadable/invalid task identity.
+                    task_directory = '/opt/swe-gym-task'
+                    if 'swe-gym-task' in capture('virt-ls', '-a', str(workspace.image), '/opt').decode().splitlines():
+                        active_task_entries = set(capture('virt-ls', '-a', str(workspace.image), task_directory).decode().splitlines())
+                        if 'item.json' in active_task_entries:
+                            active_item = guest_json(workspace.image, task_directory + '/item.json')
+                            if not isinstance(active_item, dict):
+                                raise RuntimeError('invalid workspace task identity; retained: ' + str(workspace.image))
+                    if active_item is not None and active_item != item:
+                        raise RuntimeError('existing workspace task identity differs; retained: ' + str(workspace.image))
+                    active_compatible = task_workspace_common_compatible(
+                        active_backing, common, historical_stages, identity, item, os_manifest,
+                        common_cache, environments[item['env_hash']], base=BASE,
+                        image_info=lambda path: json.loads(capture('qemu-img', 'info', '--output=json', str(path))),
+                        completion_matches=completion_matches, guest_json=guest_json, native=native_tools)
+                    if active_backing != common:
+                        print('historical task workspace parent: ' + str(active_backing) +
+                              '; current=' + str(common) + '; compatible=' + str(active_compatible), flush=True)
+
+                def matches_task_scratch(image):
+                    if image == workspace.image:
+                        return active_compatible and active_item == item
+                    return (scratch_uses_common(image) and
+                            guest_json_optional(image, "/opt/swe-gym-task/item.json") == item)
+
+                def retire_unselected_workspace(reason):
+                    # No rebasing and no destruction of unknown resources. The
+                    # original lease authorizes this exact private image only.
+                    if active_backing is None or not workspace.image.exists():
+                        return
+                    if Path(TASK_COMPLETION).name in active_task_entries or 'cache-proof.json' in active_task_entries:
+                        raise RuntimeError('unexported completed workspace requires its own historical proof; retained: '
+                                           + str(workspace.image))
+                    evidence = task_scratch / ('retained-' + uuid.uuid4().hex)
+                    exported = preserve_rejected_workspace(workspace.image, logical, scope, evidence)
+                    proof = exported.with_name('disposition.json')
+                    atomic_json(proof, {'schema': 1, 'reason': reason, 'task': logical, 'scope': scope,
+                        'original_backing': str(active_backing), 'current_backing': str(common),
+                        'current_pool_inputs_sha256': identity['pool_inputs_sha256'],
+                        'evidence': exported.name, 'evidence_sha256': digest(exported)})
+                    workspace.retire(proof, validate_image=validate_workspace_image)
+
                 source_record = artifacts[mapping[logical]["task_source"]]
                 ckpt_name = "task-v" + str(TASK_RUNTIME_SCHEMA) + "-" + variant_key + ".json"
                 downloads = variant_downloads / (variant_key + ".json")
@@ -2897,8 +3024,7 @@ PY_APT_VALIDATE
                     for candidate in task_scratch_attempts(warm_path):
                         if not candidate.exists():
                             continue
-                        if (scratch_uses_common(candidate)
-                                and guest_json_optional(candidate, "/opt/swe-gym-task/item.json") == item
+                        if (matches_task_scratch(candidate)
                                 and completion_matches(candidate, TASK_COMPLETION, warm_completion)):
                             proof = guest_json(candidate, "/opt/swe-gym-task/cache-proof.json")
                             if (proof['sha256'] != cache_record['sha256'] or proof['size'] != cache_record['size']
@@ -2906,8 +3032,10 @@ PY_APT_VALIDATE
                                     or proof['files'] != json.loads(safe(downloads, immutable=True).read_bytes())):
                                 continue
                             owned = Workspace(BASE.parent, candidate, {'task': logical, 'scope': scope})
-                            if owned.adopt_completed(common, validate_image=validate_workspace_image):
+                            backing = active_backing if candidate == workspace.image else common
+                            if owned.adopt_completed(backing, validate_image=validate_workspace_image):
                                 owned.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
+                    retire_unselected_workspace('verified recipe checkpoint already published')
                     print("reused verified recipe: " + logical, flush=True)
                     continue
 
@@ -2916,8 +3044,7 @@ PY_APT_VALIDATE
                 warm_boot, warm_completion = task_boot(item, source_record, scope, mode="warm")
                 warm, warm_ready = select_task_scratch(
                     warm_path,
-                    matches=lambda image: (scratch_uses_common(image) and
-                        guest_json_optional(image, "/opt/swe-gym-task/item.json") == item),
+                    matches=matches_task_scratch,
                     completed=lambda image: completion_matches(image, TASK_COMPLETION, warm_completion))
                 warm_serial = audit / ("task-" + variant_key + ".warm.serial.log")
                 try:
@@ -2926,29 +3053,18 @@ PY_APT_VALIDATE
                     elif warm is not None:
                         recovery_boot, _ = task_boot(item, source_record, scope, mode="warm-recover")
                         print("recovering completed work from interrupted task warm scratch: " + logical, flush=True)
-                        if warm == workspace.image:
-                            evidence = task_scratch / ('retained-' + uuid.uuid4().hex)
-                            rejected_proof = preserve_rejected_workspace(warm, logical, scope, evidence)
                         provision(warm, recovery_boot, serial_log=warm_serial.with_name(warm_serial.stem + '-recovery-' + uuid.uuid4().hex + '.log'), refresh_runtime=True)
                         recovery = guest_json_optional(warm, "/opt/swe-gym-task/recovery.json")
                         warm_ready = (recovery == {"reusable": True} and
                                       completion_matches(warm, TASK_COMPLETION, warm_completion))
                     if not warm_ready:
-                        if warm is None and workspace.image.exists():
-                            if not scratch_uses_common(workspace.image):
-                                raise RuntimeError('existing workspace has a different common image; retained')
-                            if guest_json_optional(workspace.image, "/opt/swe-gym-task/item.json") is not None:
-                                raise RuntimeError('existing workspace task identity differs; retained')
-                            evidence = task_scratch / ('retained-' + uuid.uuid4().hex)
-                            rejected = preserve_rejected_workspace(workspace.image, logical, scope, evidence)
-                            workspace.retire(rejected, validate_image=validate_workspace_image)
+                        if warm != workspace.image:
+                            retire_unselected_workspace('historical common is incompatible with current recipe inputs'
+                                if not active_compatible else 'workspace has no reusable task state')
                         if warm == workspace.image:
                             if recovery != {"reusable": False}:
                                 raise RuntimeError('workspace recovery outcome is indeterminate')
-                            rejection = rejected_proof.with_name('rejected.json')
-                            atomic_json(rejection, {'schema': 1, 'recovery': recovery,
-                                'evidence_sha256': digest(rejected_proof), 'evidence': rejected_proof.name})
-                            workspace.retire(rejection, validate_image=validate_workspace_image)
+                            retire_unselected_workspace('verified warm recovery rejected incomplete task state')
                         _discard(incoming)
                         incoming.mkdir(mode=0o700)
                         (incoming / "item.json").write_text(json.dumps(item))
@@ -3014,8 +3130,11 @@ PY_APT_VALIDATE
                     durable_file(warm_serial)
                 completed_workspace = workspace if warm == workspace.image else Workspace(
                     BASE.parent, warm, {'task': logical, 'scope': scope})
-                if completed_workspace.adopt_completed(common, validate_image=validate_workspace_image):
+                backing = (active_backing if warm == workspace.image and active_backing is not None
+                           and warm_ready else common)
+                if completed_workspace.adopt_completed(backing, validate_image=validate_workspace_image):
                     completed_workspace.retire(checkpoints / ckpt_name, validate_image=validate_workspace_image)
+                retire_unselected_workspace('verified recipe checkpoint already published')
                 _discard(incoming)
             print(f"recipe cache volumes used={len(cache_volumes)} "
                   f"physical_bytes={physical_bytes(cache_volumes)}", flush=True)
