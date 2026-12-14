@@ -3080,15 +3080,16 @@ for dist in importlib.metadata.distributions():
     name = canonicalize_name(dist.metadata['Name'])
     if wanted is not None and name not in wanted:
         continue
-    if name in roots:
-        raise RuntimeError('ambiguous ELF distribution inventory: ' + name)
+    # A canonical name identifies a requirement, not a physical installation.
+    # The loader needs every recorded file, including independently visible
+    # vendored distributions. Do not select one distribution by path precedence.
+    paths = roots.setdefault(name, set())
     files = dist.files
     if files is not None:
-        roots[name] = [str(dist.locate_file(path).absolute()) for path in files]
-    else:
-        roots[name] = []
+        paths.update(str(dist.locate_file(path).absolute()) for path in files)
 print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
-                  'env': dict(os.environ), 'distributions': roots,
+                  'env': dict(os.environ),
+                  'distributions': {name: sorted(paths) for name, paths in roots.items()},
                   'extension_suffixes': importlib.machinery.EXTENSION_SUFFIXES}))
 '''
     env = build_limits()

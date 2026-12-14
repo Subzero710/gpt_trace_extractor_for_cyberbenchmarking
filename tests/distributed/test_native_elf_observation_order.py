@@ -64,3 +64,54 @@ def test_real_loader_keeps_missing_transitive_sonames_after_relocation_error(tmp
     assert key.startswith('soname:'+leaf.name+'@') and key.endswith('#'+scope)
     assert all(path.endswith('/'+leaf.name) for path in requests[key])
     assert native['native_requirement_paths'](requests) == requests
+
+
+@pytest.mark.parametrize('selected', [None, {'fixture-package'}])
+def test_elf_inventory_retains_all_physical_distributions(tmp_path, monkeypatch, selected):
+    runtime = runpy.run_path(str(ADAPTER/'guest_runtime.py'))
+    inventory = runtime['_target_elf_inventory']
+    namespace = inventory.__globals__
+    site = tmp_path/'site-packages'
+    embedded = site/'provider'/'embedded'
+    alternate = tmp_path/'alternate'
+
+    def distribution(root, name, version, files):
+        info = root/(name.replace('-', '_')+'-'+version+'.dist-info')
+        info.mkdir(parents=True)
+        (info/'METADATA').write_text('Name: '+name+'\nVersion: '+version+'\n')
+        if files is not None:
+            (info/'RECORD').write_text(''.join(path+',,\n' for path in files))
+            for path in files:
+                target = root/path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+
+    distribution(site, 'fixture-package', '2.0', ['fixture_package/standalone.so'])
+    distribution(embedded, 'fixture_package', '1.0', ['fixture_package/embedded.so'])
+    distribution(alternate, 'fixture-package', '3.0', None)
+    distribution(site, 'provider', '1.0', ['provider/embedded/fixture_package/embedded.so'])
+    distribution(site, 'unrelated-fixture', '1.0', ['unrelated.so'])
+    prefix = Path(sys.prefix)
+    activation = (str(namespace['CONDA']), 'run', '--prefix', str(prefix), '--no-capture-output')
+
+    def run_target(*args, env):
+        assert args[:len(activation)] == activation
+        python, isolated, flag, code, wanted = args[len(activation):]
+        assert (python, isolated, flag) == (str(prefix/'bin/python'), '-I', '-c')
+        # Reproduce the activated search path while running the real target
+        # inventory and real importlib.metadata in an isolated subprocess.
+        paths = [str(site), str(embedded), str(alternate), str(site)]
+        return subprocess.check_output([python, isolated, flag,
+            'import sys; sys.path[:0] = '+repr(paths)+'\n'+code, wanted], env=env)
+
+    monkeypatch.setitem(namespace, 'run', run_target)
+    result = inventory(prefix, selected)['distributions']
+    assert result['fixture-package'] == sorted([
+        str(site/'fixture_package/standalone.so'),
+        str(embedded/'fixture_package/embedded.so'),
+    ])
+    if selected is None:
+        assert result['provider'] == [str(embedded/'fixture_package/embedded.so')]
+        assert result['unrelated-fixture'] == [str(site/'unrelated.so')]
+    else:
+        assert set(result) == selected
