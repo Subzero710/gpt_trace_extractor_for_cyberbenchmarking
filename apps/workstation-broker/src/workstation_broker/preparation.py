@@ -1287,6 +1287,17 @@ def _retain_authenticated_objects(storage, stage, inventory):
         results.publish('conda-abi', identity, path, row['sha256'], size=row['size'])
 
 
+def _retain_predecessor_objects(storage, stage, inventory):
+    # Historical Pip projections could retain checksum receipts for retired
+    # objects. A verified predecessor authorizes only its declared objects.
+    # Project the receipts without changing the sealed predecessor or importing
+    # any bytes not named by its authenticated inventory.
+    checksums = [[sha, algorithm, value]
+                 for sha, algorithm, value in inventory.get('integrity_checksums', ())
+                 if sha in inventory['objects']]
+    _retain_authenticated_objects(storage, stage, {**inventory, 'integrity_checksums': checksums})
+
+
 def _retired_pool(root, operation_id):
     return root / ('retired-'+identifier(operation_id))
 
@@ -2247,6 +2258,8 @@ def _publish_acquisition_plan(manager, state, root, account):
 
 def _verify_acquired_inventory(folder, inventory):
     """Check every declared file before allowing a builder to consume the pool."""
+    if any(sha not in inventory['objects'] for sha, _, _ in inventory.get('integrity_checksums', ())):
+        raise RuntimeError('checksum proof has no sealed object')
     seen = {}
     expected = set()
     for row in inventory['files']:
@@ -2470,7 +2483,7 @@ def _prepare(manager, state):
             raise RuntimeError('published pool is incompatible with the admitted preparation')
         if migration is not None:
             predecessor, _, previous_inventory = migration
-            _retain_authenticated_objects(manager.base.parent, predecessor, previous_inventory)
+            _retain_predecessor_objects(manager.base.parent, predecessor, previous_inventory)
         if state.get('exploration_proof') is None:
             state = _explore_preparation(manager, state, root, account, migration)
         state = _lock_acquisition_plan(manager, state, root, migration)

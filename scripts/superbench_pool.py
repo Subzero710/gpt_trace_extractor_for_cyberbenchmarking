@@ -11467,6 +11467,11 @@ def project_pip_inventory(inventory, catalog, published_plans, indexes, frozen):
                  'provenance': {category: entries for category, entries in provenance.items() if entries},
                  'files': [row for name, row in sorted(files.items())
                            if not (name.startswith('downloads/') and row['sha256'] in retired)]}
+    if 'integrity_checksums' in inventory:
+        checksums = inventory['integrity_checksums']
+        if any(sha not in inventory['objects'] for sha, _, _ in checksums):
+            raise RuntimeError('checksum proof has no sealed object')
+        projected['integrity_checksums'] = [row for row in checksums if row[0] in objects]
     if projected == inventory:
         return inventory, {}
     return projected, generated

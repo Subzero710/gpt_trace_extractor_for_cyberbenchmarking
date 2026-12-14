@@ -220,3 +220,66 @@ def test_metadata_apt_requires_signed_plan_and_installs_it_once(tmp_path, monkey
         assert runtime['apt_installed'] is True
     finally:
         candidate._pip_cache_context.cleanup()
+
+
+def _checksum_inventory(stage, retained, retired):
+    value = inventory()
+    for payload, category in ((retained, 'npm'), (retired, 'python-exploration')):
+        sha = hashlib.sha256(payload).hexdigest()
+        relative = f'objects/sha256/{sha[:2]}/{sha}'
+        path = stage / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        path.chmod(0o444)
+        entry = {'path': relative, 'sha256': sha, 'size': len(payload)}
+        value['objects'][sha] = entry
+        value['files'].append(entry)
+        value['url_index']['https://example.invalid/' + sha] = sha
+        value['provenance'][category] = {'owner': [sha]}
+        value.setdefault('integrity_checksums', []).append([sha, 'sha512', hashlib.sha512(payload).hexdigest()])
+    return value
+
+
+def test_pip_projection_retires_checksums_with_unselected_objects(tmp_path):
+    discovered = _checksum_inventory(tmp_path, b'retained', b'exploration only')
+    kept, retired = discovered['objects']
+    catalog = {'groups': {}, 'candidates': {}, 'artifacts': {}}
+    projected, generated = pool.project_pip_inventory(discovered, catalog, {}, {}, set())
+    assert not generated
+    assert set(projected['objects']) == {kept}
+    assert projected['integrity_checksums'] == [discovered['integrity_checksums'][0]]
+    assert len(discovered['integrity_checksums']) == 2
+    assert (tmp_path / discovered['objects'][retired]['path']).is_file()
+    final = pool.project_sri_inventory(projected, {}, {})
+    assert final['integrity_checksums'] == projected['integrity_checksums']
+    inconsistent = {**projected, 'integrity_checksums': discovered['integrity_checksums']}
+    with pytest.raises(RuntimeError, match='checksum proof has no sealed object'):
+        pool.project_pip_inventory(inconsistent, catalog, {}, {}, set())
+
+
+def test_predecessor_retains_only_sealed_objects_and_verified_checksums(tmp_path):
+    from gpt_trace_transport.object_store import ObjectStore
+    storage, stage = tmp_path / 'storage', tmp_path / 'stage'
+    storage.mkdir()
+    old = _checksum_inventory(stage, b'retained', b'exploration only')
+    kept, retired = old['objects']
+    removed = old['objects'].pop(retired)
+    old['files'].remove(removed)
+    (stage / removed['path']).unlink()
+    old['url_index'] = {url: sha for url, sha in old['url_index'].items() if sha != retired}
+    old['provenance'].pop('python-exploration')
+    before = json.dumps(old, sort_keys=True)
+    with pytest.raises(RuntimeError, match='checksum proof has no sealed object'):
+        broker._retain_authenticated_objects(storage, stage, old)
+    with pytest.raises(RuntimeError, match='checksum proof has no sealed object'):
+        broker._verify_acquired_inventory(stage, old)
+    broker._retain_predecessor_objects(storage, stage, old)
+    store = ObjectStore(storage)
+    assert store.find(kept).samefile(stage / old['objects'][kept]['path'])
+    assert store.find_checksum('sha512', old['integrity_checksums'][0][2]).samefile(store.find(kept))
+    assert store.find(retired) is None
+    assert store.find_checksum('sha512', old['integrity_checksums'][1][2]) is None
+    assert json.dumps(old, sort_keys=True) == before
+    old['integrity_checksums'][0][2] = hashlib.sha512(b'wrong').hexdigest()
+    with pytest.raises(ValueError, match='object differs from its authenticated identity'):
+        broker._retain_predecessor_objects(storage, stage, old)
