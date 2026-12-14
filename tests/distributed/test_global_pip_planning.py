@@ -614,7 +614,8 @@ def test_source_compilation_rejection_is_bound_to_exact_inputs(candidate, monkey
     row = {**record('extension', '1'), 'kind': 'sdist'}
     rejected = pool._native_guest_module().NativeSourceCompilationRejected
     def reject(*args):
-        raise rejected(diagnostic, 'fixture build failed')
+        raise rejected(diagnostic, 'fixture build failed',
+                       context=pool._native_source_build_context(env, row))
     monkeypatch.setattr(pool, '_native_source_wheel', reject)
     assert pool._prove_pip_source_compilation(candidate, env, row) == diagnostic
     def forbid(*args):
@@ -644,6 +645,8 @@ def test_source_compilation_rejection_is_bound_to_exact_inputs(candidate, monkey
     "incompatible types when returning type ‘struct example’ but ‘int’ was expected",
     "too few arguments to function ‘fixture’",
     "‘fixture’ undeclared (first use in this function)",
+    "implicit declaration of function ‘Py_SET_REFCNT’; did you mean ‘Py_REFCNT’? [-Wimplicit-function-declaration]",
+    "implicit declaration of function 'fixture' [-Werror=implicit-function-declaration]",
 ])
 def test_source_compilation_language_diagnostics(message):
     assert pool._source_compilation_error('  src/fixture.h:11:15: error: ' + message)
@@ -728,3 +731,147 @@ def test_mandatory_native_observation_overrides_exploratory_lookup(candidate):
     pool._persist_native_observation(candidate, 'alternative-again',
         transport.NativeGuestRequired(requirements, optional=requirements), aggregate, mandatory)
     assert aggregate.keys() - mandatory == set()
+
+
+@pytest.mark.parametrize('versions,requires,needed', [
+    (['3.11', '3.12'], None, True),
+    (['3.11', '3.9'], None, False),
+    (['3.10', '3.11'], None, False),
+    (['3.8'], None, False),
+    ([], None, False),
+    (['3'], None, False),
+    (['3.11'], '>=3.8', False),
+    (['2.7', '3.11'], None, True),
+])
+def test_source_classifier_gap_is_only_a_probe_trigger(versions, requires, needed):
+    classifiers = ['Programming Language :: Python :: ' + version for version in versions]
+    assert pool._source_python_classifier_gap(classifiers, requires, target()) is needed
+
+
+def test_source_compilation_cannot_reject_another_build_dependency(candidate, monkeypatch):
+    env = target()
+    candidate.operation_id = 'a' * 64
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'fixture': 'sealed'})
+    monkeypatch.setattr(pool, '_native_pool_runtime', lambda _: {})
+    row = {**record('extension', '1'), 'kind': 'sdist'}
+    dependency = {**record('dependency', '1'), 'kind': 'sdist'}
+    context = pool._native_source_build_context(env, dependency)
+    rejected = pool._native_guest_module().NativeSourceCompilationRejected
+    def reject(*args):
+        raise rejected("src/fixture.c:1:2: error: implicit declaration of function 'absent'",
+                       'nested build failed', context=context)
+    monkeypatch.setattr(pool, '_native_source_wheel', reject)
+    with pytest.raises(rejected, match='nested build failed'):
+        pool._require_source_compilation(candidate, env, row)
+    assert not list((candidate.stage / 'metadata/source-compilations').glob('*.json'))
+
+
+def _source_support_fixture(candidate, *, requires=None, classifiers=(), broken=False):
+    import io
+    import tarfile
+    import textwrap
+    name = 'fixture-native'
+    version = '1.0'
+    filename = name + '-' + version + '.tar.gz'
+    info = 'fixture_native-' + version + '.dist-info'
+    metadata = ('Metadata-Version: 2.2\nName: ' + name + '\nVersion: ' + version + '\n'
+                + ''.join('Classifier: Programming Language :: Python :: ' + value + '\n' for value in classifiers)
+                + ('Requires-Python: ' + requires + '\n' if requires is not None else '') + '\n')
+    wheel = 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n'
+    source = ('int fixture(void) { return fixture_missing_api(); }\n' if broken else
+              'int fixture(void) { return 1; }\n')
+    backend = textwrap.dedent(f'''\
+        from pathlib import Path
+        import subprocess
+        import zipfile
+
+        def get_requires_for_build_wheel(config_settings=None):
+            return []
+
+        def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+            root = Path(metadata_directory) / {info!r}
+            root.mkdir()
+            (root / 'METADATA').write_text({metadata!r})
+            (root / 'WHEEL').write_text({wheel!r})
+            return root.name
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            subprocess.run(['gcc', '-Werror=implicit-function-declaration',
+                            '-fsyntax-only', 'fixture.c'], check=True)
+            filename = 'fixture_native-{version}-py3-none-any.whl'
+            with zipfile.ZipFile(Path(wheel_directory) / filename, 'w') as archive:
+                archive.writestr({(info + '/METADATA')!r}, {metadata!r})
+                archive.writestr({(info + '/WHEEL')!r}, {wheel!r})
+                archive.writestr({(info + '/RECORD')!r}, '')
+            return filename
+        ''')
+    files = {'PKG-INFO': metadata, 'pyproject.toml': '[build-system]\nrequires=[]\nbuild-backend="fixture_backend"\nbackend-path=["."]\n',
+             'fixture_backend.py': backend, 'fixture.c': source}
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode='w:gz') as archive:
+        for path, content in files.items():
+            raw = content.encode()
+            item = tarfile.TarInfo(name + '-' + version + '/' + path)
+            item.size = len(raw)
+            archive.addfile(item, io.BytesIO(raw))
+    raw = data.getvalue()
+    sha = hashlib.sha256(raw).hexdigest()
+    obj = candidate.objects / sha[:2] / sha
+    obj.parent.mkdir(exist_ok=True)
+    obj.write_bytes(raw)
+    return {'kind': 'sdist', 'name': name, 'version': version, 'filename': filename,
+            'item': {'url': 'https://files.pythonhosted.org/' + filename, 'digests': {'sha256': sha}}}
+
+
+@pytest.mark.parametrize('gap,broken', [(True, True), (True, False), (False, True)])
+def test_target_source_compatibility_probe_executes_real_pip_only_when_justified(candidate, monkeypatch, gap, broken):
+    import os
+    import sys
+    import shutil
+    if shutil.which('gcc') is None:
+        pytest.skip('real compiler required for source compatibility integration')
+    env = pool._target_environment_module().capture_current()
+    major, minor = map(int, env.python_version.split('.'))
+    classifiers = [f'{major}.{minor + 1}'] if gap else [env.python_version]
+    source = _source_support_fixture(candidate, classifiers=classifiers, broken=broken)
+    candidate.operation_id = 'a' * 64
+    root = candidate.stage / 'native-fixture'
+    root.mkdir()
+    runtime = {'root': root, 'env': {
+        'PATH': os.environ['PATH'], 'HOME': str(root), 'LANG': 'C', 'LC_ALL': 'C',
+        'PIP_CONFIG_FILE': '/dev/null', 'PIP_DISABLE_PIP_VERSION_CHECK': '1',
+        'PIP_NO_INPUT': '1', 'PYTHONDONTWRITEBYTECODE': '1'},
+        '_pip_byte_progress': pool._NativePipByteProgress(1)}
+    monkeypatch.setattr(pool, '_native_pool_runtime', lambda _: runtime)
+    monkeypatch.setattr(pool, '_native_locked_python', lambda *_: Path(sys.executable))
+    monkeypatch.setattr(pool, '_native_interpreter_has_stdlib_distutils', lambda *_: False)
+    monkeypatch.setattr(pool, '_resolver_runtime_identity', lambda: {'fixture': 'sealed'})
+    monkeypatch.setattr(pool, 'fetch', lambda *args, **kwargs: pytest.fail('network used for authenticated fixture'))
+    actual = pool._native_metadata_command
+    calls = []
+    def command(argv, *args):
+        calls.append(argv[3])
+        return actual(argv, *args)
+    monkeypatch.setattr(pool, '_native_metadata_command', command)
+    try:
+        graph = pool._native_sdist_graph_metadata(candidate, source, 'closure', env)
+        assert (graph is None) is gap
+        assert not calls
+        if gap and broken:
+            for _ in range(2):
+                with pytest.raises(pool._IncompatibleSourceCandidate, match='fixture_missing_api'):
+                    pool._native_source_candidate_metadata(candidate, source, 'closure', env)
+            assert calls == ['install', 'wheel']
+            proof, = (candidate.stage / 'metadata/source-compilations').glob('*.json')
+            result = json.loads(proof.read_bytes())
+            assert 'implicit declaration of function' in result['compiler_rejection']
+            assert result['inputs']['source']['sha256'] == source['item']['digests']['sha256']
+            assert result['inputs']['target'] == env.as_dict()
+        else:
+            first = pool._native_source_candidate_metadata(candidate, source, 'closure', env)
+            second = pool._native_source_candidate_metadata(candidate, source, 'closure', env)
+            assert first == second
+            assert calls == (['install', 'wheel'] if gap else ['install'])
+            assert len(list((candidate.stage / 'metadata/source-compilations').glob('*.json'))) == int(gap)
+    finally:
+        runtime['_pip_byte_progress'].close()

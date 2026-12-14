@@ -131,9 +131,10 @@ class NativeGuestRequired(BaseException):
 
 
 class NativeSourceCompilationRejected(RuntimeError):
-    def __init__(self, diagnostic, detail):
+    def __init__(self, diagnostic, detail, *, context):
         super().__init__(detail)
         self.diagnostic = diagnostic
+        self.context = context
 
 
 class NativeGuestClient:
@@ -256,7 +257,10 @@ class NativeGuestClient:
                                 diagnostic = result['compiler_rejection']
                                 if not isinstance(diagnostic, str) or not diagnostic:
                                     raise RuntimeError('invalid target compilation rejection evidence')
-                                raise NativeSourceCompilationRejected(diagnostic, detail)
+                                context = result.get('compiler_context')
+                                if context != request['context']:
+                                    raise RuntimeError('target compilation rejection belongs to another request')
+                                raise NativeSourceCompilationRejected(diagnostic, detail, context=context)
                             raise RuntimeError(detail)
                         if not active and time.monotonic() - last >= self.limit:
                             raise TimeoutError('target metadata orchestration stalled outside an elementary operation')
@@ -434,6 +438,7 @@ def execute(job):
             result['requirements'] = exc.requirements
         if isinstance(exc, pool._native_guest_module().NativeSourceCompilationRejected):
             result['compiler_rejection'] = exc.diagnostic
+            result['compiler_context'] = exc.context
         if request['metadata_build'] and request['interpreter'] is not None:
             if getattr(exc, 'header_failures', ()):
                 result['header_failures'] = exc.header_failures

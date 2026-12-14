@@ -7528,6 +7528,8 @@ def _prove_pip_source_compilation(pool, target, record):
         exc.optional = frozenset(exc.requirements)
         raise
     except _native_guest_module().NativeSourceCompilationRejected as exc:
+        if exc.context != _native_source_build_context(target, record):
+            raise
         if not _source_compilation_error(exc.diagnostic):
             raise RuntimeError('invalid source compilation rejection evidence') from exc
         if operation is not None:
@@ -7556,6 +7558,9 @@ def _source_compilation_error(line):
         r"incompatible types when .+",
         r"too (?:few|many) arguments to function .+",
         r"['‘].+['’] undeclared \(first use in this function\)",
+        r"implicit declaration of function ['‘][A-Za-z_][A-Za-z0-9_]*['’]"
+        r"(?:; did you mean ['‘][A-Za-z_][A-Za-z0-9_]*['’]\?)?"
+        r"(?: \[-W(?:error=)?implicit-function-declaration\])?",
     ))
 
 
@@ -7811,7 +7816,8 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                       + (compiler_rejection + '\n' if compiler_rejection else '')
                       + tail[-5000:].decode(errors='replace'))
             if process.returncode == 1 and wheel_failed and compiler_rejection and not observations:
-                raise _native_guest_module().NativeSourceCompilationRejected(compiler_rejection, detail)
+                raise _native_guest_module().NativeSourceCompilationRejected(compiler_rejection, detail,
+                                                                          context=source_context)
             error = RuntimeError(detail)
             error.native_observations = observations
             if process.returncode == 1 and wheel_failed:
@@ -8683,6 +8689,47 @@ class _IncompatibleSourceIdentity(_IncompatibleSourceCandidate):
     """Verified sdist's target metadata names a different distribution or release."""
 
 
+class _IncompatibleSourceCompilation(_IncompatibleSourceCandidate):
+    """A targeted build of this exact source/target pair failed conclusively."""
+
+
+def _source_python_classifier_gap(classifiers, requires_python, target):
+    """Classifiers are a probe trigger, never a compatibility constraint."""
+    if (not isinstance(classifiers, list)
+            or not all(isinstance(value, str) for value in classifiers)):
+        raise RuntimeError('invalid source Python classifiers')
+    if requires_python is not None and not isinstance(requires_python, str):
+        raise RuntimeError('invalid source Requires-Python metadata')
+    if requires_python:
+        return False
+    major, minor = map(int, target.python_version.split('.'))
+    declared = set()
+    for value in classifiers:
+        match = re.fullmatch(r'Programming Language :: Python :: (\d+)\.(\d+)', value)
+        if match is not None and int(match[1]) == major:
+            declared.add(int(match[2]))
+    return bool(declared) and minor < min(declared)
+
+
+def _source_core_python_gap(raw, target):
+    if raw is None:
+        return False
+    from email.parser import Parser
+    metadata = Parser().parsestr(raw.decode('utf-8'), headersonly=True)
+    if metadata.defects:
+        raise RuntimeError('malformed source core metadata')
+    return _source_python_classifier_gap(metadata.get_all('Classifier', []),
+                                         metadata.get('Requires-Python'), target)
+
+
+def _require_source_compilation(pool, target, record):
+    diagnostic = _prove_pip_source_compilation(pool, target, record)
+    if diagnostic is not None:
+        raise _IncompatibleSourceCompilation(
+            f"verified source {record['filename']} (sha256={record['sha256']}, "
+            f"Python {target.python_full_version}) rejected by target compiler: {diagnostic}")
+
+
 @_supervised_operation
 def _legacy_setup_entries(archive):
     archive = Path(archive)
@@ -8801,6 +8848,12 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
     actual = pool.download(url, 'python-source', key, sha=sha)
     if actual != sha:
         raise RuntimeError('native source artifact identity differs')
+    # Use artifact-specific metadata, not the current release's project-wide
+    # classifiers. A declared lower supported minor is only a reason to probe.
+    raw = _verified_pep658_bytes(candidate)
+    if raw is None:
+        raw = _source_archive_files(pool.objects / sha[:2] / sha, filename).get('PKG-INFO')
+    probe_required = _source_core_python_gap(raw, target)
     checkpoint = None
     if getattr(pool, 'operation_id', None) is not None:
         evidence = {'archive': sha, 'filename': filename, 'target': target.as_dict(),
@@ -8811,7 +8864,9 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
         if previous is not None:
             result = previous['metadata']
             Version = _packaging_symbols()[2]
-            if (previous['inputs'] != evidence or result['sha256'] != sha or result['url'] != url
+            if (previous['inputs'] != evidence or type(previous.get('compilation_probe')) is not bool
+                    or (probe_required and not previous['compilation_probe'])
+                    or result['sha256'] != sha or result['url'] != url
                     or result['kind'] != 'sdist' or result['filename'] != filename
                     or _normalized_package_name(result['name']) != _normalized_package_name(candidate['name'])
                     or Version(result['version']) != Version(candidate['version'])
@@ -8824,6 +8879,8 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
                     or {field: result[field] for field in ('yanked', 'yanked_reason') if field in result}
                     != _candidate_yank_provenance(candidate)):
                 raise RuntimeError('source build checkpoint differs from its authenticated inputs')
+            if previous['compilation_probe']:
+                _require_source_compilation(pool, target, result)
             if not (pool.stage / checkpoint).is_file():
                 write_new(pool.stage / checkpoint, json.dumps(previous, sort_keys=True))
             return result
@@ -8892,8 +8949,15 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
               'provides_extra': sorted(set(extras)),
               'build_requirements': observed_builds,
               **_candidate_yank_provenance(candidate)}
+    probe_required = probe_required or _source_python_classifier_gap(
+        metadata.get('classifier', []), metadata.get('requires_python'), target)
     if checkpoint is not None:
-        write_new(pool.stage / checkpoint, json.dumps({'inputs': evidence, 'metadata': result}, sort_keys=True))
+        # A metadata receipt is not a compilation receipt. Keep the former
+        # even if the required target proof fails or is interrupted.
+        write_new(pool.stage / checkpoint, json.dumps({'inputs': evidence, 'metadata': result,
+            'compilation_probe': probe_required}, sort_keys=True))
+    if probe_required:
+        _require_source_compilation(pool, target, result)
     return result
 
 
@@ -9817,7 +9881,9 @@ def _native_sdist_graph_metadata(pool, candidate, key, target):
     if raw is None:
         return None
     fields = _static_sdist_dependency_fields(raw, candidate, target)
-    if fields is None:
+    if fields is None or _source_core_python_gap(raw, target):
+        # The real backend supplies the exact build requirements for a targeted
+        # compilation witness before the solver may admit this candidate.
         return None
     # Candidate-level target syntax rejection is part of the search protocol,
     # not a materialization failure after Rust has committed to the solution.
