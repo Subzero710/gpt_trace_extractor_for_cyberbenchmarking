@@ -4144,15 +4144,9 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
     if reuse_plans:
         salvage_pip_plans(old, new, {value[0] for value in good.values()})
 
-    # APT will verify these archives again against the signed repository indexes.
-    # They are writable APT cache entries, so COPY instead of hardlinking them.
-    old_debs=old/'apt'/'archives'
-    if old_debs.is_dir():
-        for deb in old_debs.glob('*.deb'):
-            if (deb.stat().st_dev,deb.stat().st_ino) not in good:continue
-            dest=new/'apt'/'archives'/deb.name
-            dest.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copy2(deb,dest)
+    # The verified objects above retain the archive bytes. Archive filenames
+    # are transaction-local aliases, not identities: do not copy a previous
+    # transaction's aliases into a newly resolved signed APT closure.
     print('[pool] verified resume: '+str(count)+' CAS artifacts, '+str(conda_recovered)+' legacy Conda archives and retained Git mirrors',flush=True)
     return {value[0] for value in good.values()}
 
@@ -8200,21 +8194,49 @@ def _ensure_metadata_apt(pool, runtime):
     with runtime['apt_install_lock']:
         if runtime.get('apt_installed'):
             return
-        _acquire_planned_apt(pool, pool._planned_apt, pool._planned_apt.keys())
-        _pool_progress('Target metadata guest APT installation')
-        apt_input = runtime['root'] / 'apt-input'
-        apt_input.mkdir()
+        planned = pool._planned_apt
         resolved = {row['sha256']: row for row in closure['resolved']}
+        system = {sha: row for sha, row in resolved.items() if 'private_libraries' not in row}
+        if (len(resolved) != len(closure['resolved']) or set(planned) != set(system)
+                or any(any(row.get(key) != system[sha][key] for key in ('package', 'version', 'architecture'))
+                       for sha, row in planned.items())):
+            raise RuntimeError('target metadata guest signed APT plan differs from resolved closure')
+        aliases = {row['filename']: sha for sha, row in planned.items()}
+        if len(aliases) != len(planned):
+            raise RuntimeError('duplicate signed system APT archive filename')
+        # Only the current signed transaction may supply system archive aliases.
+        # A restored CAS object is not evidence that its old filename is active.
+        _acquire_planned_apt(pool, planned, planned.keys())
+        _pool_progress('Target metadata guest APT installation')
+        archives = {path.name: path for path in (pool.stage/'apt/archives').glob('*.deb')}
+        if archives.keys() != aliases.keys():
+            raise RuntimeError('target metadata guest APT archive aliases differ from signed plan: '
+                               + repr(sorted(archives.keys() ^ aliases.keys())))
         records = {}
-        for archive in sorted(path for folder in ('archives', 'isolated') for path in (pool.stage/'apt'/folder).glob('*.deb')):
+        for filename, sha in sorted(aliases.items()):
+            archive = archives[filename]
+            if archive.is_symlink() or not archive.is_file() or not archive.samefile(pool.objects/sha[:2]/sha):
+                raise RuntimeError('target metadata guest APT alias differs from signed object: ' + filename)
+            records[filename] = {**system[sha], 'size': pool.verify_object(sha)}
+        private = set(resolved) - set(system)
+        observed_private = set()
+        for archive in sorted((pool.stage/'apt/isolated').glob('*.deb')):
+            if archive.is_symlink() or not archive.is_file():
+                raise RuntimeError('unsafe private APT archive: ' + str(archive))
             sha = digest(archive)
-            record = resolved[sha]
+            if sha not in private or sha in observed_private:
+                raise RuntimeError('private APT archive outside unique signed closure: ' + archive.name + ' (' + sha + ')')
             if archive.name in records:
                 raise RuntimeError('duplicate system/private APT archive filename')
-            records[archive.name] = {**record, 'size': archive.stat().st_size}
-            pool.link_verified_object(sha, apt_input/archive.name)
-        if {row['sha256'] for row in records.values()} != set(resolved):
-            raise RuntimeError('target metadata guest APT input differs from signed closure')
+            observed_private.add(sha)
+            records[archive.name] = {**resolved[sha], 'size': pool.verify_object(sha)}
+        if observed_private != private:
+            raise RuntimeError('target metadata guest lacks signed private APT archives: '
+                               + repr(sorted(private - observed_private)))
+        apt_input = runtime['root'] / 'apt-input'
+        apt_input.mkdir()
+        for filename, record in sorted(records.items()):
+            pool.link_verified_object(record['sha256'], apt_input/filename)
         write_new(apt_input/'acquired.json', json.dumps({'requested':closure['requested'],
             'artifacts':records, 'native_headers':closure.get('native_discovery',{}).get('providers',{})}, sort_keys=True))
         pool.native_guest.run([apt_input], runtime, install_apt=True)
