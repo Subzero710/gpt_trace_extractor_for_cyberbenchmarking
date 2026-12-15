@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import venv
@@ -18,9 +19,17 @@ def replay_prefix(tmp_path):
     return prefix
 
 
-@pytest.mark.parametrize("missing_provenance", [False, True])
+@pytest.fixture
+def native_loading_plan():
+    wheelhouse = {}
+    scope = hashlib.sha256(task_sources.stable(wheelhouse) + b"\n").hexdigest()
+    return {"scope": scope, "status": "not-targeted", "uninspected": [],
+            "certificate": {"schema": 1, "roots": {}, "bindings": {}, "mapped": {}}}
+
+
+@pytest.mark.parametrize("missing", [None, "wheel-provenance", "native-loading"])
 def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_hidden(
-        history, tmp_path, monkeypatch, replay_prefix, missing_provenance):
+        history, tmp_path, monkeypatch, replay_prefix, native_loading_plan, missing):
     _, item, archive, record, *_ = history
     artifact = {**record,"path":str(archive)}
     teacher = tmp_path / "teacher"
@@ -34,8 +43,10 @@ def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_
     (root / "task-provenance").mkdir(parents=True)
     (root / "task-provenance" / (item["instance_id"] + ".json")).write_text("{}")
     monkeypatch.setattr(guest, "ROOT", root)
-    if not missing_provenance:
+    if missing != "wheel-provenance":
         guest._wheel_provenance_path(item).write_text(json.dumps({"schema": 1, "receipts": {}}))
+    if missing != "native-loading":
+        guest._native_loading_plan_path(item).write_text(json.dumps(native_loading_plan))
     monkeypatch.setattr(guest, "env_inventory", lambda prefix: {})
     monkeypatch.setattr(guest, "verify_os_packages", lambda: None)
     events = []
@@ -74,8 +85,10 @@ def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_
     arguments = dict(candidate_sha256=captured["sha256"], candidate_size=captured["size"],
         setup=["cat setup.py > " + shlex.quote(str(observed)), "printf 'OFFICIAL SETUP MUTATION\\n' > setup.py"],
         hidden=["printf 'hidden after candidate\\n' > hidden-test.txt"], test_command="native test command", folder=logs, destination=evaluator)
-    if missing_provenance:
-        with pytest.raises(RuntimeError, match="missing frozen installed wheel provenance"):
+    if missing is not None:
+        error = {"wheel-provenance": "missing frozen installed wheel provenance",
+                 "native-loading": "locked native loading plan is absent"}[missing]
+        with pytest.raises(RuntimeError, match=error):
             guest.evaluate_clean(item, artifact, patch, **arguments)
         assert events == ["base", "setup"]
         assert (logs / "installed-wheel-capture").is_dir()
@@ -89,7 +102,9 @@ def test_actual_candidate_setup_file_change_is_applied_after_clean_setup_before_
     assert proof == {"test_exit_status":1}
 
 
-def test_warming_freezes_repo_and_eval_install_inventories_separately(history, tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing_native_plan", [False, True])
+def test_warming_freezes_repo_and_eval_install_inventories_separately(
+        history, tmp_path, monkeypatch, replay_prefix, native_loading_plan, missing_native_plan):
     _, item, *_ = history
     item = {**item, "eval_setup_commands": ["official evaluation install"]}
     root = tmp_path / "runtime"
@@ -98,14 +113,19 @@ def test_warming_freezes_repo_and_eval_install_inventories_separately(history, t
     monkeypatch.setattr(guest, "ROOT", root)
     phase = {"inventory": {"pip_freeze": "repo-dependency==1"}}
     monkeypatch.setattr(guest, "pristine_stored_env", lambda item: tmp_path / "stored-environment")
-    prefix = tmp_path / "environment"
+    prefix = replay_prefix
     site = prefix / "site-packages"
     site.mkdir(parents=True)
     monkeypatch.setattr(guest, "TASK_INPUT_ROOT", tmp_path)
+    if not missing_native_plan:
+        (tmp_path / "native-loading.json").write_text(json.dumps(native_loading_plan))
     monkeypatch.setattr(guest, "prepare", lambda *args, **kwargs: prefix)
-    def verify_elf(target, *, scope):
+    verified = []
+    def verify_elf(target, *, scope, loading_certificate):
         assert target == prefix
         assert scope == guest._environment_native_scope(item["env_hash"])
+        assert loading_certificate == native_loading_plan["certificate"]
+        verified.append(loading_certificate)
         return {}
     monkeypatch.setattr(guest, "verify_native_elf", verify_elf)
     monkeypatch.setattr(guest, "env_inventory", lambda prefix: phase["inventory"])
@@ -129,7 +149,16 @@ def test_warming_freezes_repo_and_eval_install_inventories_separately(history, t
     monkeypatch.setattr(guest, "freeze_vcs_dependencies", lambda *args: None)
     monkeypatch.setattr(guest, "seed_pool_vcs", lambda *args: None)
     monkeypatch.setattr(guest, "_write_warm_state", lambda *args: None)
+    if missing_native_plan:
+        with pytest.raises(RuntimeError, match="missing selected native loading plan"):
+            guest.warm_task(item, {})
+        assert not verified
+        assert not guest._native_loading_plan_path(item).exists()
+        assert (tmp_path / "installed-wheel-capture").is_dir()
+        return
     guest.warm_task(item, {})
+    assert verified == [native_loading_plan["certificate"]]
+    assert json.loads(guest._native_loading_plan_path(item).read_text()) == native_loading_plan
     assert not list(site.glob('gpttrace-capture-*.pth'))
     records = root / "task-provenance"
     assert json.loads((records / (item["instance_id"] + ".setup.json")).read_text()) == {"pip_freeze": "repo-dependency==1"}
