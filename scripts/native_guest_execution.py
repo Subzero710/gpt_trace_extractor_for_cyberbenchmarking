@@ -148,7 +148,7 @@ class NativeGuestClient:
         self.script = self.source / 'scripts/native_guest_execution.py'
 
     def run(self, argv, runtime, *, timeout=None, interpreter=None, metadata_build=False,
-            input=None, install_apt=False, capture_build_requirements=False, conda_abi=False):
+            input=None, install_apt=False, capture_build_requirements=False, conda_abi=False, native_loading=False):
         root = Path(runtime['root'])
         with tempfile.TemporaryDirectory(prefix='guest-command-', dir=root) as temporary:
             job = Path(temporary)
@@ -156,6 +156,7 @@ class NativeGuestClient:
                        'root': str(root), 'env': runtime['env'], 'interpreter': str(interpreter) if interpreter is not None else None,
                        'timeout': timeout, 'metadata_build': metadata_build, 'install_apt': install_apt,
                        'capture_build_requirements': capture_build_requirements, 'conda_abi': conda_abi,
+                       'native_loading': native_loading,
                        'has_input': input is not None, 'build_resolver': callable(runtime.get('_native_build_resolver')),
                        'conda_archive_resolver': callable(runtime.get('_conda_archive_resolver')),
                        'context': runtime.get('_native_source_context'), 'local': str(self.local),
@@ -165,6 +166,9 @@ class NativeGuestClient:
             atomic_json(job / 'request.json', request)
             if conda_abi and (install_apt or metadata_build or capture_build_requirements or interpreter is not None or input is not None):
                 raise ValueError('Conda ABI exploration must use its isolated request mode')
+            if native_loading and (conda_abi or install_apt or metadata_build or capture_build_requirements
+                                   or interpreter is not None or input is not None):
+                raise ValueError('native loading exploration requires its isolated request mode')
             executable = str(self.local / 'conda/bin/python') if conda_abi else '/usr/bin/python3'
             command = [executable, '-I', '-B', str(self.script), '--execute', str(job)]
             if not install_apt:
@@ -405,6 +409,28 @@ def execute(job):
                                                      runtime_module, pool, runtime), sort_keys=True).encode()
             except abi.MissingNativeLibraries as exc:
                 raise pool._native_guest_module().NativeGuestRequired(exc.requirements) from exc
+        elif request['native_loading']:
+            if len(request['argv']) != 1:
+                raise RuntimeError('invalid native loading exploration request')
+            value = json.loads(Path(request['argv'][0]).read_bytes())
+            if set(value) != {'prefix', 'selected', 'scope', 'budget'}:
+                raise RuntimeError('invalid native loading exploration inputs')
+            prefix = Path(value['prefix'])
+            if (not prefix.is_absolute() or prefix.parent != local / 'envs'
+                    or not prefix.is_dir() or prefix.is_symlink()):
+                raise RuntimeError('native loading requires a disposable target prefix')
+            original_limits = runtime_module.build_limits
+            runtime_module.build_limits = lambda env=None: original_limits(runtime['env'] if env is None else env)
+            runtime_module._template_operation = pool._registered_operation
+            def run(*argv, cwd=None, env=None, input=None, elementary=False):
+                with pool._registered_operation('native loading ' + Path(argv[0]).name):
+                    return subprocess.run(argv, cwd=cwd, env=runtime['env'] if env is None else env,
+                        input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        check=True, timeout=pool._operation_timeout()).stdout
+            runtime_module.run = run
+            output = json.dumps(runtime_module.certify_native_loading(prefix,
+                selected=set(value['selected']), scope=value['scope'], budget=value['budget']),
+                sort_keys=True).encode()
         else:
             interpreter = request['interpreter']
             if interpreter is not None and Path(interpreter).is_relative_to(local / 'envs'):

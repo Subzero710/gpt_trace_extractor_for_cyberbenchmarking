@@ -350,6 +350,18 @@ def test_discover_lock_acquire_then_build_only_selected_recipes(tmp_path, monkey
         pool.acquire_pip_groups(experiment, groups)
         broker.atomic_json(folder / "metadata/conda-acquisition.json", {})
         broker.atomic_json(folder / "metadata/npm-acquisition.json", registry_plan)
+        task_plan = {'left': {'pip_steps': [left_key], 'environment_pip_steps': [env_key]},
+                     'right': {'pip_steps': [right_key], 'environment_pip_steps': []}}
+        catalog = json.loads((folder / 'metadata/pip-exploration.json').read_bytes())
+        plans = {path.stem.removeprefix('pip-plan-'): path.read_bytes()
+                 for path in (folder / 'metadata').glob('pip-plan-*.json')}
+        roots, frozen = pool.pip_exploration_roots({'operation_id': operation, 'task_plan': task_plan}, catalog, plans)
+        candidates, task_roots, frozen = pool.pip_recipe_scopes({'task_plan': task_plan}, catalog, plans, roots, frozen)
+        recipes = pool.pip_recipe_options(candidates, task_roots, frozen)
+        broker.atomic_json(folder / 'metadata/native-loading-options.json', {'schema': 1, 'options': {
+            task: {scope: {'coverage': 'targeted-cross-wheel-edges', 'uninspected': [],
+                           'status': 'not-targeted', 'certificates': []} for scope in rows}
+            for task, rows in recipes.items()}})
         expected = [file for file in sorted(folder.rglob('*')) if file.is_file()]
         inventory = {'kind': 'download-only-pool', 'complete': True, 'issues': [], 'operation_id': operation,
                      'objects': experiment.links, 'url_index': experiment.by_url, 'provenance': experiment.provenance,
@@ -466,6 +478,9 @@ def test_discover_lock_acquire_then_build_only_selected_recipes(tmp_path, monkey
     assert 'generation' not in proof
     assert proof['runtime_integrated'] == 'pending'
     assert set(json.loads((ready / 'inventory.json').read_bytes())['objects']) == expected_archives
+    loading = json.loads((ready / 'metadata/native-loading-plan.json').read_bytes())
+    assert {task: row['scope'] for task, row in loading['recipes'].items()} == manifest['recipe_proofs']
+    assert all(row['status'] == 'not-targeted' for row in loading['recipes'].values())
     if registry_plan:
         assert json.loads((ready / 'metadata/npm-acquisition-results.json').read_bytes())['plan'] == state['acquisition_plan']
     assert broker._publish_acquisition_plan(manager, state.copy(), root, account) == (ready, proof)

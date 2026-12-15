@@ -1822,6 +1822,9 @@ def _lock_acquisition_plan(manager, state, root, migration):
             fixed_objects=sources.pip_fixed_objects(inventory, catalog, frozen))
         system_inventory = _project_system_discovery(sources, donor, inventory)
         projected, generated = sources.project_pip_inventory(system_inventory, catalog, plans, indexes, frozen)
+        native_options = _discovery_metadata(donor, inventory, 'metadata/native-loading-options.json')
+        projected, native_generated = sources.project_native_loading_plan(projected, native_options, recipes)
+        generated.update(native_generated)
         candidate, stage, projected = _stage_pip_assignment(
             state, root, explored, donor, inventory, projected, generated)
         scopes = sources.selected_pip_recipe_options(candidates, task_roots, indexes, recipes)
@@ -2513,6 +2516,8 @@ def _seal_recipe_discovery(manager, state, root):
     sources.verify_pip_projection_inputs(inventory, catalog, plans, frozen,
                                          expected_runtime=_fetch_resolver_runtime(manager))
     recipes = sources.pip_recipe_options(candidates, task_roots, frozen)
+    native_options = _discovery_metadata(donor, inventory, 'metadata/native-loading-options.json')
+    recipes = sources.native_loading_admissible_options(recipes, native_options)
     seed = sources.certified_pip_seed(catalog, roots, candidates, task_roots, frozen, recipes)
     journal = _exploration_journal(manager, state)
     journal.mkdir(mode=0o700, exist_ok=True)

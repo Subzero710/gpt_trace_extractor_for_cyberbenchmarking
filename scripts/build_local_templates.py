@@ -736,7 +736,8 @@ def effective_pool_inputs(inventory, closure, pip_filenames):
              if row['path'].startswith(('git/', 'git-extra/'))
              or (Path(row['path']).parent == Path('metadata') and
                  (Path(row['path']).match('pip-plan-*.json') or row['path'] in
-                  ('metadata/vcs-frozen.json', 'metadata/conda-effective-lock.json')))}
+                  ('metadata/vcs-frozen.json', 'metadata/conda-effective-lock.json',
+                                         'metadata/native-loading-plan.json')))}
     inputs = {'schema': 1, 'objects': {sha: inventory['objects'][sha] for sha in sorted(shas)},
               'provenance': nonapt, 'files': files,
               'url_index': {url: sha for url, sha in inventory['url_index'].items() if sha in shas},
@@ -1637,6 +1638,10 @@ def build(args, *, progress, observe_native, recipe_options, recipe_archives):
     dependency_pool = BASE.parent / 'dependency-pool' / 'ready'
     pool_record = verify_published_inventory(dependency_pool, job, publication)
     archives = PublishedPoolArchives(dependency_pool, pool_record)
+    native_loading = archives.metadata('metadata/native-loading-plan.json')
+    if (native_loading.get('schema') != 1 or native_loading['recipes'].keys() != recipe_options.keys()
+            or any(set(recipe_options[task]) != {row['scope']} for task, row in native_loading['recipes'].items())):
+        raise RuntimeError('locked native loading plan differs from recipe selection')
     closure_relative = "metadata/apt-closure.json"
     rows = archives.metadata(closure_relative)
     payload_identity = effective_pool_inputs(pool_record, rows, {})
@@ -3074,6 +3079,7 @@ PY_APT_VALIDATE
                             os.link(archive, wheelhouse / filename)
                             injected[filename] = {"sha256": sha, "size": archive.stat().st_size}
                         atomic_json(incoming / "pip-inputs.json", injected)
+                        atomic_json(incoming / "native-loading.json", native_loading['recipes'][logical])
                         warm_cache = ensure_warm_cache_volume(variant_key)
                         cache_volumes.add(warm_cache)
                         warm = reset_scratch_overlay(workspace, common)

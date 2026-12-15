@@ -964,6 +964,7 @@ def _complete_evaluator_setup(item, artifact, setup, folder, prefix, *, destinat
         raise RuntimeError('missing evaluator installation capture')
     evaluation_setup(item, prefix, setup, folder, destination=destination,
                      wheel_capture=capture)
+    replay_native_loading(item, prefix)
     shutil.rmtree(capture)
     return {"base_commit": item["base_commit"], "env_hash": item["env_hash"], "source_sha256": artifact["sha256"]}
 
@@ -1020,7 +1021,7 @@ def _reset_task_warm_outputs(item):
         raise RuntimeError("untrusted task wheelhouse")
     if wheelhouse.exists():
         shutil.rmtree(wheelhouse)
-    for suffix in (".setup.json", ".json", ".vcs.json", ".wheel-provenance.json"):
+    for suffix in (".setup.json", ".json", ".vcs.json", ".wheel-provenance.json", ".native-loading.json"):
         path = ROOT / "task-provenance" / (instance + suffix)
         if path.is_symlink():
             raise RuntimeError("untrusted task provenance path")
@@ -1105,6 +1106,11 @@ def warm_task_ready(item):
         if not _validate_vcs_provenance(item):
             return False
         _verify_frozen_wheel_payloads(item, prefix)
+        incoming = TASK_INPUT_ROOT / 'native-loading.json'
+        if (incoming.is_symlink() or not incoming.is_file()
+                or json.loads(incoming.read_bytes()) != json.loads(_native_loading_plan_path(item).read_bytes())):
+            return False
+        _check_native_loading_ready(item, prefix)
         pool = ROOT / "caches/wheels"
         if pool.is_symlink() or not pool.is_dir():
             return False
@@ -2510,9 +2516,16 @@ for dist in importlib.metadata.distributions():
 print(json.dumps(result))
 """).decode())
     reqs = []
-    native = _timed(item, 'warm_elf_closure', lambda: verify_native_elf(prefix, scope=_environment_native_scope(item['env_hash'])))
+    native_plan = TASK_INPUT_ROOT / 'native-loading.json'
+    if native_plan.is_symlink() or not native_plan.is_file():
+        raise RuntimeError('missing selected native loading plan')
+    _durable_json(_native_loading_plan_path(item), json.loads(native_plan.read_bytes()))
+    certificate = _native_loading_plan(item)
+    native = _timed(item, 'warm_elf_closure', lambda: verify_native_elf(prefix,
+        scope=_environment_native_scope(item['env_hash']), loading_certificate=certificate))
     if native:
         _native_report(native)
+    _install_native_loading_activation(prefix, certificate)
     for entry in packages:
         name = _distribution_name(entry["name"])
         captured = (capture_directory / "receipts" / (name + ".json")).is_file()
@@ -2633,6 +2646,7 @@ def replay_task_ready(item):
         if env_inventory(prefix) != expected:
             return False
         _verify_frozen_wheel_payloads(item, prefix)
+        _check_native_loading_ready(item, prefix)
         if run("git", "-C", "/testbed", "rev-parse", "HEAD").decode().strip() != item["base_commit"]:
             return False
         verify_os_packages()
@@ -2647,6 +2661,7 @@ def replay_task(item, artifact, cache):
     _require_fresh_capture(capture)
     prefix = prepare(item, artifact=artifact, log=ROOT / "logs/offline.log", wheel_capture=capture)
     evaluation_setup(item, prefix, item["eval_setup_commands"], ROOT / "logs", wheel_capture=capture)
+    replay_native_loading(item, prefix)
     shutil.rmtree(capture)
     proof = {"base_commit": item["base_commit"], "env_hash": item["env_hash"], "offline": True}
     path = Path("/opt/swe-gym-task/offline-proof.json")
@@ -3090,7 +3105,8 @@ for dist in importlib.metadata.distributions():
 print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
                   'env': dict(os.environ),
                   'distributions': {name: sorted(paths) for name, paths in roots.items()},
-                  'extension_suffixes': importlib.machinery.EXTENSION_SUFFIXES}))
+                  'extension_suffixes': importlib.machinery.EXTENSION_SUFFIXES,
+                  'sys_path': sys.path}))
 '''
     env = build_limits()
     if scope is not None:
@@ -3104,7 +3120,406 @@ print(json.dumps({'python': sys.executable, 'prefix': sys.prefix,
     return result
 
 
-def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None, loader_probe=None):
+
+def _native_loading_path(prefix, name, sha=None):
+    prefix = Path(prefix).resolve(strict=True)
+    if (not isinstance(name, str) or not name or Path(name).is_absolute()
+            or Path(name).as_posix() != name or any(part in ('', '.', '..') for part in name.split('/'))):
+        raise RuntimeError('invalid native loading member: ' + repr(name))
+    path = prefix / name
+    actual = path.resolve(strict=True)
+    if not actual.is_relative_to(prefix) or not actual.is_file():
+        raise RuntimeError('native loading member escaped its target prefix: ' + name)
+    if sha is not None and (not re.fullmatch(r'[0-9a-f]{64}', sha) or stream_digest(actual) != sha):
+        raise RuntimeError('native loading member bytes differ: ' + name)
+    return path
+
+
+def _native_loading_module(path, evidence):
+    """Derive import names from the actual interpreter search namespace."""
+    names = set()
+    suffixes = sorted(evidence['extension_suffixes'], key=len, reverse=True)
+    for directory in evidence['sys_path']:
+        base = Path(directory)
+        if not base.is_absolute() or not path.is_relative_to(base):
+            continue
+        relative = path.relative_to(base)
+        for suffix in suffixes:
+            if relative.name.endswith(suffix):
+                parts = (*relative.parts[:-1], relative.name[:-len(suffix)])
+                if all(part.isidentifier() for part in parts):
+                    names.add('.'.join(parts))
+                break
+    return sorted(names)
+
+
+def _native_loading_probe(python, env, root, module, providers):
+    """Run the actual Python initialization, not an isolated ELF preload.
+
+    This is executed only inside the isolated target guest. The selected
+    extension and every reported provider must be mapped in that process.
+    """
+    if env.get('LD_PRELOAD') or env.get('LD_AUDIT'):
+        raise RuntimeError('uncontrolled loader injection during native import proof')
+    code = r'''import importlib, json, os, sys
+name, expected, providers, output = sys.argv[1:]
+providers = json.loads(providers)
+result = {}
+try:
+    module = importlib.import_module(name)
+except ImportError as exc:
+    result = {'status': 'import-error', 'detail': str(exc)}
+else:
+    origin = getattr(getattr(module, '__spec__', None), 'origin', None)
+    if not origin or not os.path.samefile(origin, expected):
+        raise RuntimeError('native import resolved another extension: ' + repr(origin))
+    def identity(path):
+        st = os.stat(path)
+        return (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+    mapped = set()
+    with open('/proc/self/maps') as stream:
+        for line in stream:
+            fields = line.split(None, 5)
+            if len(fields) == 6 and fields[5].startswith('/') and int(fields[4]):
+                major, minor = fields[3].split(':')
+                mapped.add((int(major, 16), int(minor, 16), int(fields[4])))
+    if identity(expected) not in mapped:
+        raise RuntimeError('native import did not map the expected extension')
+    result = {'status': 'loaded', 'providers': sorted(key for key, path in providers.items()
+                                                       if identity(path) in mapped)}
+with open(output, 'x') as stream:
+    json.dump(result, stream, sort_keys=True)
+'''
+    with tempfile.TemporaryDirectory(prefix='gpttrace-native-import-') as raw:
+        output = Path(raw) / 'result.json'
+        run(str(python), '-I', '-B', '-c', code, module, str(root),
+            json.dumps({key: str(path) for key, path in providers.items()}, sort_keys=True),
+            str(output), env=env)
+        if output.is_symlink() or not output.is_file():
+            raise RuntimeError('native import returned no result')
+        result = json.loads(output.read_bytes())
+    if (result.get('status') == 'loaded' and set(result) == {'status', 'providers'}
+            and result['providers'] == sorted(set(result['providers']))
+            and set(result['providers']) <= providers.keys()):
+        return result
+    if (result.get('status') == 'import-error' and set(result) == {'status', 'detail'}
+            and isinstance(result['detail'], str)):
+        return result
+    raise RuntimeError('invalid target native import evidence')
+
+
+def _native_loading_providers(prefix, evidence, names):
+    """Index only files owned by the installed Pip/Conda population.
+
+    Exact SONAME, basename and target ELF ABI are required. No package-name
+    heuristics, filesystem-wide search, or implicit provider preference.
+    """
+    prefix = Path(prefix).resolve(strict=True)
+    python = _elf_program(evidence['python'])
+    paths = {Path(raw) for files in evidence['distributions'].values() for raw in files
+             if Path(raw).name in names}
+    for record in sorted((prefix / 'conda-meta').glob('*.json')):
+        if record.is_symlink() or not record.is_file():
+            raise RuntimeError('unsafe installed Conda ownership record')
+        for name in json.loads(record.read_bytes())['files']:
+            if Path(name).name in names:
+                paths.add(prefix / name)
+    result = {name: {} for name in names}
+    for path in sorted(paths):
+        if not path.is_absolute() or not path.is_relative_to(prefix) or not path.is_file():
+            continue
+        relative = path.relative_to(prefix).as_posix()
+        path = _native_loading_path(prefix, relative)
+        elf = _elf_program(path)
+        if not elf or not elf['dynamic'] or elf['kind'] != 3 or elf['abi'] != python['abi']:
+            continue
+        output = run('readelf', '-dW', str(path)).decode(errors='strict')
+        if re.findall(r'\(SONAME\).*?\[([^\]]+)\]', output) != [path.name]:
+            continue
+        sha = stream_digest(path)
+        # Identical bytes at different paths can have different $ORIGIN
+        # semantics. Keep every distinct installed path.
+        result[path.name][relative] = {'path': relative, 'sha256': sha}
+    return {name: sorted(rows.values(), key=lambda row: (row['sha256'], row['path']))
+            for name, rows in result.items()}
+
+
+def _native_loading_paths(prefix, bindings):
+    if not isinstance(bindings, dict):
+        raise RuntimeError('invalid native loading bindings')
+    paths = {}
+    target = _elf_program(Path(prefix) / 'bin/python')
+    for name, row in sorted(bindings.items()):
+        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)*', name)
+                or not isinstance(row, dict) or set(row) != {'path', 'sha256'}):
+            raise RuntimeError('invalid native loading provider identity')
+        path = _native_loading_path(prefix, row['path'], row['sha256'])
+        elf = _elf_program(path)
+        dynamic = run('readelf', '-dW', str(path)).decode(errors='strict')
+        if (not elf or not elf['dynamic'] or elf['kind'] != 3 or elf['abi'] != target['abi']
+                or re.findall(r'\(SONAME\).*?\[([^\]]+)\]', dynamic) != [name]):
+            raise RuntimeError('native loading provider ABI or SONAME differs: ' + name)
+        paths[name] = path
+    return paths
+
+
+def _native_loading_environment(env, directory, providers):
+    result = dict(env)
+    old = result.get('LD_LIBRARY_PATH', '')
+    parts = old.split(os.pathsep) if old else []
+    if any(not Path(part).is_absolute() for part in parts):
+        raise RuntimeError('uncontrolled relative loader path in native configuration')
+    for name, path in providers.items():
+        for part in parts:
+            existing = Path(part) / name
+            if existing.is_file() and not existing.samefile(path):
+                raise RuntimeError('native loading configuration conflicts with activated provider: ' + name)
+    if providers and str(directory) not in parts:
+        result['LD_LIBRARY_PATH'] = os.pathsep.join([*parts, str(directory)])
+    return result
+
+
+def _native_loading_aliases(directory, providers):
+    directory = Path(directory)
+    if directory.resolve() != directory.absolute():
+        raise RuntimeError('unsafe native loading alias directory')
+    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if not directory.is_dir() or set(path.name for path in directory.iterdir()) - providers.keys():
+        raise RuntimeError('native loading directory contains unplanned entries')
+    for name, provider in providers.items():
+        alias = directory / name
+        if not alias.exists() and not alias.is_symlink():
+            alias.symlink_to(os.path.relpath(provider, directory))
+        if not alias.is_symlink() or alias.resolve(strict=True) != provider.resolve(strict=True):
+            raise RuntimeError('native loading alias differs from plan: ' + name)
+
+
+def _native_loading_imports(prefix, evidence, roots, bindings, directory):
+    providers = _native_loading_paths(prefix, bindings)
+    _native_loading_aliases(directory, providers)
+    env = _native_loading_environment(evidence['env'], directory, providers)
+    results = {}
+    for relative, row in sorted(roots.items()):
+        path = _native_loading_path(prefix, relative, row['sha256'])
+        if row['module'] not in _native_loading_module(path, evidence):
+            raise RuntimeError('native loading import is outside target namespace: ' + relative)
+        results[relative] = _native_loading_probe(evidence['python'], env, path, row['module'], providers)
+    return results
+
+
+def certify_native_loading(prefix, *, selected, scope=None, budget):
+    """Explore loader configurations for one exact installed candidate.
+
+    This operation does not choose package archives or claim that a wheelhouse
+    is an installed recipe. It returns explicit alternatives with real import
+    evidence for Python roots whose isolated ELF trace is unresolved.
+    """
+    prefix = Path(prefix).resolve(strict=True)
+    if type(budget) is not int or budget < 1:
+        raise ValueError('native loading search budget must be positive')
+    evidence = _target_elf_inventory(prefix, None, scope=scope)
+    roots, observations, other = {}, {}, {}
+    def trace(loader, program, env, *, extension=None, search_paths=False):
+        missing = _elf_loader_missing(loader, program, env, extension=extension, search_paths=search_paths)
+        if not missing:
+            return missing
+        if extension is None:
+            other.update(missing)
+        else:
+            relative = Path(extension).relative_to(prefix).as_posix()
+            names = _native_loading_module(Path(extension), evidence)
+            if len(names) != 1:
+                raise RuntimeError('native extension has no unique import identity: ' + relative)
+            roots[relative] = {'module': names[0], 'sha256': stream_digest(extension)}
+            observations[relative] = missing
+        return missing
+    verify_native_elf(prefix, selected=selected, scope=scope, loader_probe=trace)
+    frontier = [{}]
+    seen, valid, rejected = set(), [], []
+    # Branch only on an actual missing import dependency. An otherwise
+    # successful import never causes exploratory library injection.
+    candidates = {}
+    while frontier:
+        bindings = frontier.pop()
+        key = json.dumps(bindings, sort_keys=True, separators=(',', ':'))
+        if key in seen:
+            continue
+        if len(seen) >= budget:
+            raise RuntimeError('native loading configuration search budget exhausted')
+        seen.add(key)
+        with tempfile.TemporaryDirectory(prefix='gpttrace-native-links-') as raw:
+            directory = Path(raw)
+            results = _native_loading_imports(prefix, evidence, roots, bindings, directory)
+            remaining = {}
+            if all(row['status'] == 'loaded' for row in results.values()):
+                certified = {str(prefix / path) for path in roots}
+                providers = _native_loading_paths(prefix, bindings)
+                def check(loader, program, env, *, extension=None, search_paths=False):
+                    if extension is not None and str(extension) in certified:
+                        return {}
+                    return _elf_loader_missing(loader, program, _native_loading_environment(env, directory, providers),
+                                               extension=extension, search_paths=search_paths)
+                remaining = verify_native_elf(prefix, selected=selected, scope=scope, loader_probe=check)
+        errors = [row['detail'] for row in results.values() if row['status'] != 'loaded']
+        mapped = {root: row['providers'] for root, row in results.items() if row['status'] == 'loaded'}
+        used = {name for names in mapped.values() for name in names}
+        if not errors and not remaining and used == bindings.keys():
+            valid.append({'bindings': bindings, 'mapped': mapped})
+            continue
+        rejected.append({'bindings': bindings, 'results': results, 'unresolved': remaining})
+        absent = set()
+        for error in errors:
+            match = re.fullmatch(r'([A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)*): cannot open shared object file: No such file or directory', error)
+            if match is None or match[1] in bindings:
+                break
+            absent.add(match[1])
+        else:
+            if absent:
+                for name in sorted(absent - candidates.keys()):
+                    candidates.update(_native_loading_providers(prefix, evidence, {name}))
+                # Any admissible configuration must resolve every missing
+                # SONAME. Branch on the most constrained one, not the Cartesian
+                # product of all libraries seen in archive metadata.
+                name = min(absent, key=lambda value: (len(candidates[value]), value))
+                frontier.extend({**bindings, name: row} for row in reversed(candidates[name]))
+    return {'schema': 1, 'coverage': 'observed-python-extension-roots',
+            'roots': roots, 'alternatives': sorted(valid, key=lambda row: json.dumps(row, sort_keys=True)),
+            'unresolved_executables': {} if valid else _private_os_tools()['scoped_native_requirements'](other, scope),
+            'isolated_trace_observations': observations, 'rejected': rejected}
+
+
+def _validate_native_loading_certificate(certificate):
+    if (not isinstance(certificate, dict) or set(certificate) != {'schema', 'roots', 'bindings', 'mapped'}
+            or certificate['schema'] != 1 or any(not isinstance(certificate[key], dict)
+                for key in ('roots', 'bindings', 'mapped'))
+            or certificate['mapped'].keys() != certificate['roots'].keys()):
+        raise RuntimeError('invalid locked native loading certificate')
+    def valid_path(value):
+        return (isinstance(value, str) and value and not Path(value).is_absolute()
+                and all(part not in ('', '.', '..') for part in value.split('/')))
+    def valid_sha(value):
+        return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+    for path, row in certificate['roots'].items():
+        if (not valid_path(path) or not isinstance(row, dict) or set(row) != {'module', 'sha256'}
+                or not valid_sha(row['sha256']) or not isinstance(row['module'], str)
+                or not all(part.isidentifier() for part in row['module'].split('.'))):
+            raise RuntimeError('invalid locked native import root')
+    for name, row in certificate['bindings'].items():
+        if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)*', name)
+                or not isinstance(row, dict) or set(row) != {'path', 'sha256'}
+                or not valid_path(row['path']) or not valid_sha(row['sha256'])):
+            raise RuntimeError('invalid locked native provider')
+    used = set()
+    for names in certificate['mapped'].values():
+        if (not isinstance(names, list) or not all(isinstance(name, str) for name in names)
+                or names != sorted(set(names)) or not set(names) <= certificate['bindings'].keys()):
+            raise RuntimeError('invalid locked native mapping')
+        used.update(names)
+    if used != certificate['bindings'].keys():
+        raise RuntimeError('locked native loading has unused bindings')
+
+
+def verify_native_loading_certificate(prefix, certificate, *, scope=None, directory):
+    _validate_native_loading_certificate(certificate)
+    prefix = Path(prefix).resolve(strict=True)
+    evidence = _target_elf_inventory(prefix, None, scope=scope)
+    results = _native_loading_imports(prefix, evidence, certificate['roots'], certificate['bindings'], directory)
+    if any(row['status'] != 'loaded' or row['providers'] != certificate['mapped'][relative]
+           for relative, row in results.items()):
+        raise RuntimeError('locked native loading certificate differs from actual imports: ' + repr(results))
+    return _native_loading_environment(evidence['env'], directory,
+                                      _native_loading_paths(prefix, certificate['bindings']))
+
+
+
+def _native_loading_plan_path(item):
+    return ROOT / 'task-provenance' / (item['instance_id'] + '.native-loading.json')
+
+
+def _native_loading_plan(item):
+    path = _native_loading_plan_path(item)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError('locked native loading plan is absent')
+    plan = json.loads(path.read_bytes())
+    if (not isinstance(plan, dict) or set(plan) != {'scope', 'status', 'uninspected', 'certificate'}
+            or not re.fullmatch(r'[0-9a-f]{64}', plan['scope'])
+            or plan['status'] not in ('proved', 'not-targeted')):
+        raise RuntimeError('invalid locked native loading plan')
+    certificate = plan['certificate']
+    _validate_native_loading_certificate(certificate)
+    if (plan['status'] == 'not-targeted' and certificate !=
+            {'schema': 1, 'roots': {}, 'bindings': {}, 'mapped': {}}):
+        raise RuntimeError('unproved native scope cannot authorize bindings')
+    return certificate
+
+
+def _native_loading_directory(prefix):
+    return Path(prefix).resolve(strict=True) / 'etc' / 'gpttrace-native-loading'
+
+
+def _install_native_loading_activation(prefix, certificate):
+    """Activate only the exact locked alias directory, never package directories."""
+    prefix = Path(prefix).resolve(strict=True)
+    directory = _native_loading_directory(prefix)
+    providers = _native_loading_paths(prefix, certificate['bindings'])
+    if not providers:
+        if directory.exists() and any(directory.iterdir()):
+            raise RuntimeError('unplanned native loading aliases')
+        return
+    _native_loading_aliases(directory, providers)
+    marker = 'GPTTRACE_NATIVE_LOADING_' + hashlib.sha256(os.fsencode(str(prefix))).hexdigest()
+    quoted = shlex.quote(str(directory))
+    activation = (f'if [ "${{{marker}_ACTIVE-}}" != 1 ]; then\n'
+                  f'  export {marker}_ACTIVE=1\n'
+                  f'  export {marker}_SET="${{LD_LIBRARY_PATH+x}}"\n'
+                  f'  export {marker}_OLD="${{LD_LIBRARY_PATH-}}"\n'
+                  f'  case ":${{LD_LIBRARY_PATH-}}:" in *:{quoted}:*) ;;\n'
+                  f'    *) export LD_LIBRARY_PATH="${{LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}}"{quoted} ;;\n'
+                  '  esac\nfi\n')
+    deactivation = (f'if [ "${{{marker}_ACTIVE-}}" = 1 ]; then\n'
+                    f'  if [ "${{{marker}_SET-}}" = x ]; then export LD_LIBRARY_PATH="${{{marker}_OLD}}";\n'
+                    '  else unset LD_LIBRARY_PATH; fi\n'
+                    f'  unset {marker}_ACTIVE {marker}_SET {marker}_OLD\nfi\n')
+    for name, contents in (('activate.d', activation), ('deactivate.d', deactivation)):
+        target = prefix / 'etc' / 'conda' / name / 'gpttrace-native-loading.sh'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if any(path.is_symlink() for path in (target, *target.parents)):
+            raise RuntimeError('unsafe native loading activation path')
+        if target.exists():
+            if target.read_text() != contents:
+                raise RuntimeError('native loading activation differs from locked plan')
+        else:
+            with target.open('x') as output:
+                output.write(contents)
+            target.chmod(0o444)
+
+
+def _check_native_loading_ready(item, prefix):
+    certificate = _native_loading_plan(item)
+    directory = _native_loading_directory(prefix)
+    providers = _native_loading_paths(prefix, certificate['bindings'])
+    if directory.resolve() != directory.absolute():
+        raise RuntimeError('unsafe locked native loading directory')
+    if (directory.exists() or providers) and (not directory.is_dir()
+            or {path.name for path in directory.iterdir()} != providers.keys()):
+        raise RuntimeError('locked native loading alias population differs')
+    for name, provider in providers.items():
+        alias = directory / name
+        if not alias.is_symlink() or not alias.samefile(provider):
+            raise RuntimeError('locked native loading alias differs: ' + name)
+    for path, row in certificate['roots'].items():
+        _native_loading_path(prefix, path, row['sha256'])
+
+
+def replay_native_loading(item, prefix):
+    certificate = _native_loading_plan(item)
+    if certificate['roots'] or certificate['bindings']:
+        verify_native_loading_certificate(prefix, certificate,
+            scope=_environment_native_scope(item['env_hash']), directory=_native_loading_directory(prefix))
+    _install_native_loading_activation(prefix, certificate)
+
+
+def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=None, loader_probe=None, loading_certificate=None):
     """Trace executable and Python-extension roots in their actual target userland.
 
     DT_NEEDED closure is delegated to the loader, including RPATH/RUNPATH,
@@ -3122,6 +3537,13 @@ def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=No
     environment = evidence['env']
     if scope is not None:
         environment = _private_os_tools()['private_library_environment'](scope, environment, prefix=prefix)
+    certified = set()
+    if loading_certificate is not None:
+        if loading_certificate['roots'] or loading_certificate['bindings']:
+            environment = verify_native_loading_certificate(prefix, loading_certificate,
+                scope=scope, directory=_native_loading_directory(prefix))
+        certified = {_native_loading_path(prefix, name, row['sha256']).resolve(strict=True)
+                     for name, row in loading_certificate['roots'].items()}
     loader_probe = _elf_loader_missing if loader_probe is None else loader_probe
     def probe(program, *, extension=None):
         try:
@@ -3166,7 +3588,8 @@ def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=No
                     raise RuntimeError('installed executable selects a different ELF interpreter: ' + str(path))
                 observations.update(probe(path))
             elif row['kind'] == 3 and not row['interpreter'] and _elf_exports_python_module(path):
-                observations.update(probe(python, extension=path))
+                if path.resolve(strict=True) not in certified:
+                    observations.update(probe(python, extension=path))
     return _private_os_tools()['scoped_native_requirements'](observations, scope)
 
 

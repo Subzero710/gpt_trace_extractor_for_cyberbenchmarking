@@ -11022,6 +11022,240 @@ def _collect_native_archive_evidence(pool):
         'golden': 'uninspected', 'archives': result, 'built_wheels': built}))
 
 
+
+def _native_loading_recipe_contexts(catalog, task_plan, plans):
+    """Describe exact, unambiguous exploratory runtime populations per scope.
+
+    Build-only groups are not installed as runtime packages. Do not equate
+    a wheelhouse containing several versions with an installed environment.
+    """
+    inventory = {'operation_id': catalog['operation_id'], 'task_plan': task_plan}
+    roots, frozen = pip_exploration_roots(inventory, catalog, plans)
+    candidates, task_roots, frozen = pip_recipe_scopes(inventory, catalog, plans, roots, frozen)
+    result = {}
+    for task, row in sorted(task_plan.items()):
+        required = tuple(dict.fromkeys([*row['environment_pip_steps'], *row['pip_steps']]))
+        target = row['target']
+        scopes = result[task] = {}
+        for indexes in pip_exploration_assignments({'candidates': candidates},
+                                                   task_roots[task], frozen):
+            files = _pip_recipe_wheelhouse(candidates, task_roots[task], indexes)
+            if files is None:
+                continue
+            scope = pip_assignment_identity(files)
+            population, by_name, conflicts = {}, {}, set()
+            for key in required:
+                group = catalog['groups'].get(key)
+                group_target = group['target'] if group is not None else json.loads(plans[key])['target']
+                if group_target != target:
+                    continue
+                choices = ([candidates[key][indexes[key]]] if key in indexes else
+                           candidates[key][:1] if key in frozen else candidates[key])
+                if len(choices) != 1:
+                    conflicts.add('unbound-group:' + key)
+                for choice in choices:
+                    for package in choice.get('packages', ()):
+                        name = _normalized_package_name(package['name'])
+                        sha = package['sha256']
+                        if name in by_name and by_name[name] != sha:
+                            conflicts.add(name)
+                        by_name[name] = sha
+                        population[name, sha] = package
+            context = {'target': target, 'env_hash': row['env_hash'],
+                       'packages': [population[key] for key in sorted(population)],
+                       'conflicts': sorted(conflicts),
+                       'excluded_steps': sorted(set(row.get('pip_optional_steps', ())) |
+                                                set(row.get('vcs_pip_steps', ())))}
+            # Environment choices not encoded in the existing wheelhouse ID
+            # cannot authorize a different native configuration for that ID.
+            entries = scopes.setdefault(scope, {})
+            entries[pip_assignment_identity(context)] = context
+    return result
+
+
+def _native_cross_wheel_edges(module, inspections, packages):
+    shas = {row['sha256'] for row in packages}
+    if not shas <= inspections.keys():
+        raise RuntimeError('native loading population contains an unknown archive')
+    graph = module.native_link_candidates(inspections, shas)
+    edges = [row for row in graph['requirements']
+             if inspections[row['archive_sha256']]['kind'] == 'wheel'
+             and any(provider['kind'] == 'wheel' and provider['archive_sha256'] != row['archive_sha256']
+                     and 'filename' in provider['matches'] and 'soname' in provider['matches']
+                     for provider in row['candidates'])]
+    return edges, graph['uninspected']
+
+
+def _probe_native_loading_population(pool, context, *, budget):
+    """Replay exact package archives in one disposable metadata-guest prefix."""
+    target = _coerce_target(context['target'])
+    _, packages, _ = _locked_metadata_transaction(pool, target)
+    runtime = _native_pool_runtime(pool)
+    _native_locked_python(pool, target)
+    conda = _native_bootstrap(pool, runtime)
+    paths = []
+    for sha in packages:
+        row = pool.conda_lock['artifacts'][sha]
+        pool.download(row['url'], 'conda-exploration', 'native-loading', sha=sha)
+        archive = _conda_archive_path(runtime['root'] / 'archives', row)
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        pool.link_verified_object(sha, archive)
+        paths.append(archive.as_uri())
+    import secrets
+    from runpy import run_path
+    identity = secrets.token_hex(16)
+    prefix = runtime['guest_local'] / 'envs' / ('native-loading-' + identity)
+    explicit = runtime['root'] / ('native-loading-' + identity + '.explicit')
+    write_new(explicit, '@EXPLICIT\n' + '\n'.join(paths) + '\n')
+    wheel_paths, wheel_hashes = [], {}
+    for row in context['packages']:
+        sha = row['sha256']
+        pool.download(row['url'], 'python-exploration', 'native-loading', sha=sha)
+        if row['kind'] == 'wheel':
+            folder = runtime['root'] / 'native-loading-wheels' / sha
+            folder.mkdir(parents=True, exist_ok=True)
+            wheel = pool.link_verified_object(sha, folder / row['filename'])
+            actual = sha
+        elif row['kind'] == 'sdist':
+            wheel, actual = _native_source_wheel(pool, target, runtime, row)
+        else:
+            raise RuntimeError('invalid native loading population artifact')
+        wheel_paths.append(wheel)
+        wheel_hashes[sha] = actual
+    source = Path(__file__).resolve().parents[1]
+    os_tools = run_path(str(source / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/os_packages.py'))
+    request = {'prefix': str(prefix), 'selected': sorted(_normalized_package_name(row['name']) for row in context['packages']),
+               'scope': os_tools['native_scope']('environment', context['env_hash']), 'budget': budget}
+    request_path = runtime['root'] / ('native-loading-' + identity + '.json')
+    write_new(request_path, _planned_json(request))
+    try:
+        with runtime['conda_install_lock']:
+            _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes', '--copy',
+                         '--prefix', prefix, '--file', explicit], runtime, interpreter=conda.parent / 'python')
+        python = prefix / 'bin/python'
+        if wheel_paths:
+            _native_run([python, '-m', 'pip', 'install', '--no-index', '--no-deps', '--force-reinstall',
+                         *wheel_paths], runtime, interpreter=python)
+        result = json.loads(pool.native_guest.run([request_path], runtime, native_loading=True))
+        return {'wheel_hashes': wheel_hashes, 'result': result}
+    finally:
+        # Only the unique disposable probe prefix is removed. All verified
+        # archives, compiler caches and the original metadata prefix survive.
+        _native_run(['/usr/bin/python3', '-I', '-B', '-c',
+                     'import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); '
+                     'p.is_symlink() and sys.exit(1); shutil.rmtree(p) if p.is_dir() else None', prefix], runtime)
+
+
+def _collect_native_loading_options(pool, task_plan):
+    module = _native_requirements_module()
+    name = 'metadata/native-archive-evidence.json'
+    inspections, _built = module.read_native_archive_evidence(pool.stage, expected_manifest_sha256=digest(pool.stage / name))
+    catalog = json.loads((pool.stage / 'metadata/pip-exploration.json').read_bytes())
+    plans = {path.stem.removeprefix('pip-plan-'): path.read_bytes()
+             for path in sorted((pool.stage / 'metadata').glob('pip-plan-*.json'))}
+    contexts = _native_loading_recipe_contexts(catalog, task_plan, plans)
+    root = Path(__file__).resolve().parents[1]
+    policy = tomllib.loads((root / 'config/preparation.toml').read_text())['acquisition']
+    budget = policy['native_loading_max_configurations']
+    if type(budget) is not int or budget < 1:
+        raise RuntimeError('invalid native loading exploration budget')
+    adapter = root / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    validator = {path.relative_to(root).as_posix(): digest(path) for path in
+                 (Path(__file__).resolve(), root / 'scripts/native_guest_execution.py',
+                  root / 'scripts/native_requirements.py', adapter / 'guest_runtime.py',
+                  adapter / 'os_packages.py')}
+    options, memo, graphs = {}, {}, {}
+    total = sum(len(rows) for rows in contexts.values())
+    completed = 0
+    for task, scopes in contexts.items():
+        options[task] = {}
+        for scope, populations in scopes.items():
+            edges, uninspected = [], set()
+            for context in populations.values():
+                archive_set = tuple(sorted({package['sha256'] for package in context['packages']}))
+                if archive_set not in graphs:
+                    graphs[archive_set] = _native_cross_wheel_edges(module, inspections, context['packages'])
+                found, unknown = graphs[archive_set]
+                edges.extend(found)
+                uninspected.update(unknown)
+            row = {'coverage': 'targeted-cross-wheel-edges', 'uninspected': sorted(uninspected)}
+            if not edges:
+                row.update(status='not-targeted', certificates=[])
+            elif len(populations) != 1 or any(context['conflicts'] for context in populations.values()):
+                row.update(status='unproved-population', certificates=[])
+            else:
+                context, = populations.values()
+                identity = {'schema': 1, 'context': context, 'validator': validator,
+                            'native_inputs': pool.native_inputs, 'budget': budget}
+                key = pip_assignment_identity(identity)
+                if key not in memo:
+                    checkpoint = Path('metadata/native-loading-probes') / (key + '.json')
+                    previous = _native_checkpoint(pool, checkpoint)
+                    if previous is None:
+                        previous = {'identity': identity, 'probe': _probe_native_loading_population(pool, context, budget=budget)}
+                    if previous['identity'] != identity:
+                        raise RuntimeError('native loading checkpoint differs from its inputs')
+                    if not (pool.stage / checkpoint).is_file():
+                        write_new(pool.stage / checkpoint, _planned_json(previous))
+                    memo[key] = previous['probe']
+                report = memo[key]['result']
+                if (report['schema'] != 1 or report['coverage'] != 'observed-python-extension-roots'):
+                    raise RuntimeError('invalid native loading probe coverage')
+                alternatives = [] if report['unresolved_executables'] else [
+                    {'schema': 1, 'roots': report['roots'], **choice} for choice in report['alternatives']]
+                row.update(status='proved' if alternatives else 'unresolved', certificates=alternatives,
+                           probe=key, wheel_hashes=memo[key]['wheel_hashes'])
+            options[task][scope] = row
+            completed += 1
+            _pool_progress('Native loading exploration', completed, total, 'scopes')
+    write_new(pool.stage / 'metadata/native-loading-options.json', _planned_json({'schema': 1, 'options': options}))
+
+
+def native_loading_admissible_options(recipes, options):
+    if options.get('schema') != 1 or options['options'].keys() != recipes.keys():
+        raise RuntimeError('native loading options differ from explored recipe coverage')
+    result = {}
+    for task, rows in recipes.items():
+        native = options['options'][task]
+        if native.keys() != rows.keys():
+            raise RuntimeError('native loading scopes differ from explored wheelhouses: ' + task)
+        for key, row in native.items():
+            if (row['coverage'] != 'targeted-cross-wheel-edges'
+                    or row['status'] not in ('not-targeted', 'unproved-population', 'proved', 'unresolved')
+                    or bool(row['certificates']) != (row['status'] == 'proved')):
+                raise RuntimeError('invalid native loading option: ' + task + ':' + key)
+        result[task] = {key: files for key, files in rows.items()
+                        if native[key]['status'] in ('proved', 'not-targeted')}
+        if not result[task]:
+            raise RuntimeError('no certified native loading configuration for ' + task + ': ' +
+                               repr({key: row['status'] for key, row in native.items()}))
+    return result
+
+
+def project_native_loading_plan(inventory, options, recipes):
+    selected = {}
+    for task, scope in sorted(recipes.items()):
+        row = options['options'][task][scope]
+        if row['status'] == 'proved':
+            # All alternatives already loaded the exact roots. Prefer the
+            # smallest set of explicit bindings; stable digest breaks a tie.
+            certificate = min(row['certificates'], key=lambda value: (len(value['bindings']), pip_assignment_identity(value)))
+        elif row['status'] == 'not-targeted':
+            certificate = {'schema': 1, 'roots': {}, 'bindings': {}, 'mapped': {}}
+        else:
+            raise RuntimeError('selected native loading scope was not admitted: ' + task)
+        selected[task] = {'scope': scope, 'status': row['status'], 'uninspected': row['uninspected'],
+                          'certificate': certificate}
+    plan = {'schema': 1, 'recipes': selected}
+    name = 'metadata/native-loading-plan.json'
+    raw = _planned_json(plan)
+    files = {row['path']: row for row in inventory['files']}
+    if name in files:
+        raise RuntimeError('unexpected preexisting native loading plan')
+    files[name] = {'path': name, 'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}
+    return {**inventory, 'files': [row for _, row in sorted(files.items())]}, {name: plan}
+
+
 def _compile_alternate_pip_sources(groups, baseline, candidates, batch):
     baseline_choices = {key: candidates[key][0] for key in baseline}
     witnessed = {(_target_fingerprint(groups[key]['target']), row['sha256'])
@@ -13393,6 +13627,7 @@ def main(argv=None):
     if observations:
         raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
     _collect_native_archive_evidence(pool)
+    _collect_native_loading_options(pool, task_plan)
     _native_close(pool)
     with (Path(__file__).resolve().parents[1] / 'config/preparation.toml').open('rb') as stream:
         bootstrap=tomllib.load(stream)['bootstrap']

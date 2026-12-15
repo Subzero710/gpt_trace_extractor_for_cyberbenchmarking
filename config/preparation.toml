@@ -56,6 +56,8 @@ pip_solver_max_frame_bytes = 16777216
 pip_global_plan_variants = 2
 # Maximum evidence-driven Conda ABI solver branches per transaction.
 conda_abi_max_attempts = 64
+# Maximum observed native import configurations per exact probe population.
+native_loading_max_configurations = 64
 pip_solver_worker_memory_mb = 1024
 # All broker reads are read-only and bounded; tunnel outages are visible.
 broker_read_timeout_seconds = 15
