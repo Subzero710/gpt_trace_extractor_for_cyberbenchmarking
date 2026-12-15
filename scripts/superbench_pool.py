@@ -7457,6 +7457,13 @@ def _native_source_wheel(pool, target, runtime, record):
     path, expected = _memo_get_or_compute(built_wheels, (fingerprint, sha), build_wheel)
     if digest(path) != expected:
         raise RuntimeError('private build wheel changed after construction')
+    with _bounded_lock(pool._state_lock):
+        built = getattr(pool, '_native_elf_built_wheels', None)
+        if built is None:
+            built = pool._native_elf_built_wheels = {}
+        record = {'path': path, 'sha256': expected, 'filename': path.name}
+        if built.setdefault((fingerprint, sha), record) != record:
+            raise RuntimeError('conflicting exploratory wheel identity')
     return path, expected
 
 
@@ -10905,6 +10912,116 @@ def _write_pip_exploration(pool, roots, groups, candidates, baseline, *, deferre
     write_new(pool.stage / 'metadata/pip-exploration.json', json.dumps(record, sort_keys=True))
 
 
+def _collect_native_archive_evidence(pool):
+    """Record native archive candidates before the acquisition plan is locked.
+
+    This is deliberately not a certificate of a runnable recipe. Deferred
+    bytes, source builds without a retained wheel and the Golden filesystem
+    remain explicit gaps. A wheelhouse is not an installed environment.
+    """
+    module = _native_requirements_module()
+    inspector = digest(Path(module.__file__))
+    catalog = json.loads((pool.stage / 'metadata/pip-exploration.json').read_bytes())
+    archives = {}
+
+    def register(sha, kind, filename, size):
+        if (not SHA.fullmatch(sha) or not isinstance(filename, str)
+                or Path(filename).name != filename or filename in ('', '.', '..')
+                or type(size) is not int or size < 0):
+            raise RuntimeError('invalid native archive identity')
+        row = {'kind': kind, 'filename': filename, 'size': size}
+        if archives.setdefault(sha, row) != row:
+            raise RuntimeError('conflicting native archive identity: ' + sha)
+
+    def pip_rows(rows):
+        for row in rows:
+            sha = row['sha256']
+            if row['kind'] not in ('wheel', 'sdist'):
+                raise RuntimeError('unknown Pip native archive format')
+            size = (catalog['artifacts'][sha]['size'] if sha in catalog['artifacts']
+                    else pool.links[sha]['size'])
+            register(sha, row['kind'], row['filename'], size)
+
+    for choices in catalog['candidates'].values():
+        for choice in choices:
+            pip_rows(choice.get('packages', ()))
+    for checkpoint in sorted((pool.stage / 'metadata').glob('pip-plan-*.json')):
+        pip_rows(json.loads(checkpoint.read_bytes())['packages'])
+    for sha, row in pool._planned_conda.items():
+        register(sha, 'conda', urllib.parse.unquote(Path(urllib.parse.urlsplit(row['url']).path).name), row['size'])
+    for sha, row in pool._planned_apt.items():
+        register(sha, 'deb', row['filename'], row['size'])
+    # Only the private payloads recorded in the signed APT transaction are
+    # admitted here. The archive index does not claim that every member of
+    # a privately extracted Debian package is installed in the target.
+    for row in pool._metadata_apt_closure['resolved']:
+        if 'private_libraries' not in row:
+            continue
+        sha = row['sha256']
+        names = {urllib.parse.unquote(Path(urllib.parse.urlsplit(url).path).name)
+                 for url, value in pool.by_url.items() if value == sha}
+        if len(names) != 1:
+            raise RuntimeError('private native archive lacks its unique origin filename')
+        register(sha, 'deb', names.pop(), pool.links[sha]['size'])
+
+    def inspect(sha, path, row):
+        identity = {'schema': 1, 'inspector_sha256': inspector, 'sha256': sha, **row}
+        key = hashlib.sha256(_planned_json(identity)).hexdigest()
+        relative = Path('metadata/native-archive-inspections') / (key + '.json')
+        previous = _native_checkpoint(pool, relative)
+        if previous is not None:
+            if (previous.get('identity') != identity or set(previous) != {'identity', 'inspection'}
+                    or set(previous['inspection']) != {'elf', 'aliases'}):
+                raise RuntimeError('retained native archive inspection differs')
+            record = previous
+        else:
+            report = json.loads(_native_discovery_command([sys.executable, '-I', '-B', module.__file__,
+                'inspect-elf-archive', path, row['filename'], row['kind'], pool.stage]))
+            if not isinstance(report, dict) or set(report) != {'elf', 'aliases'}:
+                raise RuntimeError('invalid native archive inspection')
+            record = {'identity': identity, 'inspection': report}
+        raw = _planned_json(record)
+        if (pool.stage / relative).is_file():
+            if (pool.stage / relative).read_bytes() != raw:
+                raise RuntimeError('native archive receipt encoding differs')
+        else:
+            write_new(pool.stage / relative, raw)
+        return {'status': 'inspected', 'receipt': relative.as_posix(),
+                'receipt_sha256': hashlib.sha256(raw).hexdigest()}
+
+    result, built = {}, []
+    _pool_progress('Native archive evidence', 0, len(archives), 'archives')
+    for number, (sha, row) in enumerate(sorted(archives.items()), 1):
+        path = pool.objects / sha[:2] / sha
+        if row['kind'] == 'sdist':
+            evidence = {'status': 'source-archive'}
+        elif pool.available(sha):
+            if pool.verify_object(sha) != row['size']:
+                raise RuntimeError('native archive size differs: ' + sha)
+            if sha not in pool.links:
+                # CAS lookup is local. Preserve admitted exploratory bytes
+                # independently of whether optimization later selects them.
+                category = {'wheel': 'python-exploration', 'conda': 'conda-exploration', 'deb': 'apt'}[row['kind']]
+                pool.reference(sha, category, 'native-archive-evidence', row['size'])
+            evidence = inspect(sha, path, row)
+        else:
+            evidence = {'status': 'uninspected'}
+        result[sha] = {**row, **evidence}
+        _pool_progress('Native archive evidence', number, len(archives), 'archives')
+    for (target, source), row in sorted(getattr(pool, '_native_elf_built_wheels', {}).items()):
+        path, sha = row['path'], row['sha256']
+        if digest(path) != sha:
+            raise RuntimeError('exploratory wheel changed before native inspection')
+        evidence = inspect(sha, path, {'kind': 'wheel', 'filename': row['filename'],
+                                      'size': path.stat().st_size})
+        built.append({'target_fingerprint': target, 'source_sha256': source,
+                      'wheel_sha256': sha, **evidence})
+    write_new(pool.stage / 'metadata/native-archive-evidence.json', _planned_json({
+        'schema': 1, 'inspector_sha256': inspector,
+        'coverage': 'archive-candidates-not-loader-proof',
+        'golden': 'uninspected', 'archives': result, 'built_wheels': built}))
+
+
 def _compile_alternate_pip_sources(groups, baseline, candidates, batch):
     baseline_choices = {key: candidates[key][0] for key in baseline}
     witnessed = {(_target_fingerprint(groups[key]['target']), row['sha256'])
@@ -13275,6 +13392,7 @@ def main(argv=None):
         raise RuntimeError('planned Conda transaction identities differ from prevalidated lock')
     if observations:
         raise _native_guest_module().NativeGuestRequired(observations, optional=observations.keys() - required_native)
+    _collect_native_archive_evidence(pool)
     _native_close(pool)
     with (Path(__file__).resolve().parents[1] / 'config/preparation.toml').open('rb') as stream:
         bootstrap=tomllib.load(stream)['bootstrap']

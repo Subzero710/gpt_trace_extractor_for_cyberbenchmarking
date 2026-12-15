@@ -755,6 +755,7 @@ def elf_dynamic(stream, size):
     if count == 65535 or (count and entsize != ph.size) or phoff + count * entsize > size:
         raise RuntimeError('unsupported ELF program header table')
     loads, dynamic = [], []
+    interpreter = False
     for i in range(count):
         row = ph.unpack(_read_at(stream, phoff + i * entsize, ph.size))
         kind = row[0]
@@ -765,7 +766,11 @@ def elf_dynamic(stream, size):
             loads.append((vaddr, offset, length))
         elif kind == 2:
             dynamic.append((offset, length))
-    result = {'machine': machine, 'bits': 64 if wide else 32, 'needed': [], 'soname': [], 'rpath': [], 'runpath': [], 'flags_1': 0}
+        elif kind == 3:
+            interpreter = True
+    result = {'machine': machine, 'bits': 64 if wide else 32, 'encoding': ident[5],
+              'type': fields[0], 'dynamic': bool(dynamic), 'interpreter': interpreter,
+              'needed': [], 'soname': [], 'rpath': [], 'runpath': [], 'flags_1': 0}
     if not dynamic:
         return result
     if len(dynamic) != 1:
@@ -821,6 +826,191 @@ def inspect_wheel(path):
                 if stream.read(4) == b'\x7fELF':
                     result[name] = elf_dynamic(stream, member.file_size)
     return result
+
+
+def _tar_elf_inventory(archive, *, scratch):
+    """Inspect ELF payloads without installing them or executing their code.
+
+    Tar input may be a nonseekable decompression stream. Only the current ELF
+    member is copied to a seekable scratch file. Links remain archive aliases,
+    never host filesystem links.
+    """
+    import tempfile
+    entries, binaries = {}, {}
+    for member in archive:
+        name = _relative(member.name).as_posix()
+        if name == '.':
+            if not member.isdir():
+                raise RuntimeError('invalid native archive root')
+            continue
+        if name in entries:
+            raise RuntimeError('duplicate native archive member: ' + name)
+        kind = ('directory' if member.isdir() else 'file' if member.isfile() else
+                'symlink' if member.issym() else 'hardlink' if member.islnk() else 'other')
+        entries[name] = (kind, member.linkname if kind in ('symlink', 'hardlink') else '')
+        if kind != 'file':
+            continue
+        with archive.extractfile(member) as stream:
+            magic = stream.read(4)
+            if magic != b'\x7fELF':
+                continue
+            with tempfile.TemporaryFile(dir=scratch) as binary:
+                binary.write(magic)
+                shutil.copyfileobj(stream, binary)
+                if binary.tell() != member.size:
+                    raise RuntimeError('truncated native archive member: ' + name)
+                binaries[name] = elf_dynamic(binary, member.size)
+    for name in tuple(entries):
+        for parent in PurePosixPath(name).parents:
+            if parent.as_posix() != '.':
+                entries.setdefault(parent.as_posix(), ('directory', ''))
+    return entries, binaries
+
+
+def inspect_elf_archive(path, filename, kind, *, scratch):
+    """Return physical ELF metadata and resolvable in-archive aliases.
+
+    This is archive evidence, not an installed namespace or a loader proof.
+    In particular Conda relocation, wheel installation schemes, private APT
+    extraction, inter-package symlinks and Python initialization are outside
+    this operation's claim.
+    """
+    if kind == 'wheel':
+        return {'elf': inspect_wheel(path), 'aliases': {}}
+    if kind == 'conda':
+        with _conda_payload(path, filename) as archive:
+            entries, binaries = _tar_elf_inventory(archive, scratch=scratch)
+    elif kind == 'deb':
+        with deb_payload(path) as archive:
+            entries, binaries = _tar_elf_inventory(archive, scratch=scratch)
+    else:
+        raise RuntimeError('unsupported native binary archive: ' + kind)
+    aliases = {}
+    for name, (entry_kind, _) in sorted(entries.items()):
+        if entry_kind not in ('symlink', 'hardlink'):
+            continue
+        target = resolve_archive_path(entries, name, absolute_links=kind == 'deb')
+        if target is not None and target[1] == 'file' and target[0] in binaries:
+            aliases[name] = target[0]
+    return {'elf': binaries, 'aliases': aliases}
+
+
+def native_link_candidates(inspections, selected):
+    """Join archive-local evidence for one explicitly supplied artifact set.
+
+    Match ELF encoding, machine and class, then retain every exact basename
+    or SONAME match. Do not rank providers, infer visibility, accept symbol
+    ABI compatibility, or equate an empty candidate set with an APT demand.
+    Uninspected artifacts are an explicit absence of evidence.
+    """
+    selected = set(selected)
+    if not selected <= inspections.keys():
+        raise RuntimeError('native candidate scope contains an unknown artifact')
+    providers = {}
+    consumers = []
+    unknown = []
+    for sha in sorted(selected):
+        report = inspections[sha]
+        if report['status'] != 'inspected':
+            unknown.append(sha)
+            continue
+        binaries = report['elf']
+        aliases = {}
+        for alias, target in report['aliases'].items():
+            aliases.setdefault(target, []).append(alias)
+        for member, elf in sorted(binaries.items()):
+            abi = (elf['machine'], elf['bits'], elf['encoding'])
+            # A DSO such as libc can also be directly executable and carry
+            # PT_INTERP. DF_1_PIE identifies position-independent executables.
+            if (elf['type'] == 3 and elf['dynamic'] and not elf['flags_1'] & 0x08000000
+                    and (elf['soname'] or not elf['interpreter'])):
+                names = {}
+                names.setdefault(PurePosixPath(member).name, set()).add('filename')
+                for name in elf['soname']:
+                    names.setdefault(name, set()).add('soname')
+                for alias in aliases.get(member, ()):
+                    names.setdefault(PurePosixPath(alias).name, set()).add('alias')
+                for name, matches in names.items():
+                    providers.setdefault((abi, name), []).append({
+                        'archive_sha256': sha, 'member': member,
+                        'kind': report['kind'], 'matches': sorted(matches),
+                        'aliases': sorted(alias for alias in aliases.get(member, ())
+                                          if PurePosixPath(alias).name == name)})
+            for name in sorted(set(elf['needed'])):
+                consumers.append((sha, member, abi, name))
+    return {'coverage': 'archive-candidates-not-loader-proof',
+            'uninspected': unknown,
+            'requirements': [{'archive_sha256': sha, 'member': member,
+                              'needed': name, 'abi': list(abi),
+                              'candidates': providers.get((abi, name), []) if '/' not in name else []}
+                             for sha, member, abi, name in consumers]}
+
+
+def read_native_archive_evidence(root, *, expected_manifest_sha256):
+    """Rebind static archive reports to the sealed exploration manifest.
+
+    Callers must supply the digest admitted by their authenticated inventory.
+    Compiled wheel reports retain their original source and target identity;
+    they are not substituted for source archives or runtime installations.
+    """
+    import json
+    root = Path(root).resolve(strict=True)
+    directory = root / 'metadata'
+    manifest_path = directory / 'native-archive-evidence.json'
+    def read(path, expected):
+        if (not re.fullmatch(r'[0-9a-f]{64}', str(expected))
+                or path.is_symlink() or not path.is_file()
+                or path.resolve(strict=True) != path
+                or not path.is_relative_to(root)):
+            raise RuntimeError('invalid native archive evidence path')
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise RuntimeError('native archive evidence digest differs')
+        return json.loads(raw)
+    manifest = read(manifest_path, expected_manifest_sha256)
+    if (manifest.get('schema') != 1 or manifest.get('coverage') != 'archive-candidates-not-loader-proof'
+            or manifest['inspector_sha256'] != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+            or manifest.get('golden') != 'uninspected'):
+        raise RuntimeError('native archive evidence schema or inspector differs')
+    inspections = {}
+    def inspected(sha, row):
+        relative = _relative(row['receipt'])
+        if relative.parent != PurePosixPath('metadata/native-archive-inspections'):
+            raise RuntimeError('native inspection receipt outside its namespace')
+        receipt = read(root / relative, row['receipt_sha256'])
+        identity = receipt['identity']
+        encoded = json.dumps(identity, sort_keys=True, separators=(',', ':'),
+                             ensure_ascii=False, allow_nan=False).encode() + b'\n'
+        if (relative.name != hashlib.sha256(encoded).hexdigest() + '.json'
+                or identity.get('schema') != 1 or identity.get('sha256') != sha
+                or identity.get('inspector_sha256') != manifest['inspector_sha256']
+                or set(receipt) != {'identity', 'inspection'}
+                or set(receipt['inspection']) != {'elf', 'aliases'}):
+            raise RuntimeError('native archive inspection identity differs')
+        return identity, receipt['inspection']
+    for sha, row in sorted(manifest['archives'].items()):
+        if not re.fullmatch(r'[0-9a-f]{64}', sha):
+            raise RuntimeError('invalid native artifact identity')
+        if row['status'] == 'inspected':
+            identity, inspection = inspected(sha, row)
+            if any(row[key] != identity[key] for key in ('kind', 'size', 'filename')):
+                raise RuntimeError('native archive evidence metadata differs')
+            inspections[sha] = {**row, **inspection}
+        elif row['status'] in ('source-archive', 'uninspected'):
+            inspections[sha] = dict(row)
+        else:
+            raise RuntimeError('invalid native archive evidence status')
+    builds = {}
+    for row in manifest['built_wheels']:
+        sha = row['wheel_sha256']
+        identity, inspection = inspected(sha, row)
+        key = (row['target_fingerprint'], row['source_sha256'])
+        if (identity['kind'] != 'wheel' or row['status'] != 'inspected'
+                or any(not re.fullmatch(r'[0-9a-f]{64}', value) for value in key)
+                or key in builds):
+            raise RuntimeError('invalid exploratory native wheel evidence')
+        builds[key] = {**row, **identity, **inspection}
+    return inspections, builds
 
 
 def _literal_extension_declarations(text):
@@ -1027,6 +1217,9 @@ if __name__ == '__main__':
         sys.stdout.buffer.write(authenticated_release(*args))
     elif command == 'contents-file' and len(args) == 3:
         print(json.dumps(query_index(args[0], {name: set(paths) for name, paths in json.loads(Path(args[1]).read_bytes()).items()}, args[2])))
+    elif command == 'inspect-elf-archive' and len(args) == 4:
+        path, filename, kind, scratch = args
+        print(json.dumps(inspect_elf_archive(path, filename, kind, scratch=scratch), sort_keys=True))
     elif command == 'inspect-pip' and len(args) == 3:
         path, filename, kind = args
         if kind == 'wheel':
