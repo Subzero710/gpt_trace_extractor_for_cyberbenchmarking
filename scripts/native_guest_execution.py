@@ -137,6 +137,13 @@ class NativeSourceCompilationRejected(RuntimeError):
         self.context = context
 
 
+class NativePipTransactionRejected(RuntimeError):
+    def __init__(self, detail, *, exit_code, context):
+        super().__init__(detail)
+        self.exit_code = exit_code
+        self.context = context
+
+
 class NativeGuestClient:
     def __init__(self, socket_path, source, uid, gid, local, *, limit, cadence, operation):
         self.agent = GuestAgent(socket_path, limit, min(cadence, 0.1))
@@ -265,6 +272,13 @@ class NativeGuestClient:
                                 if context != request['context']:
                                     raise RuntimeError('target compilation rejection belongs to another request')
                                 raise NativeSourceCompilationRejected(diagnostic, detail, context=context)
+                            if 'native_pip_exit_code' in result:
+                                code = result['native_pip_exit_code']
+                                context = request['context']
+                                if (type(code) is not int or code <= 0 or not isinstance(context, dict)
+                                        or context.get('kind') != 'native-loading-transaction'):
+                                    raise RuntimeError('invalid native Pip rejection evidence')
+                                raise NativePipTransactionRejected(detail, exit_code=code, context=context)
                             raise RuntimeError(detail)
                         if not active and time.monotonic() - last >= self.limit:
                             raise TimeoutError('target metadata orchestration stalled outside an elementary operation')
@@ -442,7 +456,11 @@ def execute(job):
                 runtime['env'] = dict(field.decode().split('=', 1) for field in raw.split(b'\0') if field)
             if interpreter is not None:
                 os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
-                scope = os_tools.native_scope('metadata', str(interpreter))
+                context = request['context']
+                scoped_replay = (isinstance(context, dict) and context.get('kind') in
+                                 ('native-loading-replay', 'native-loading-transaction'))
+                scope = (os_tools.native_scope('environment', context['env_hash']) if scoped_replay
+                         else os_tools.native_scope('metadata', str(interpreter)))
                 runtime['env'] = os_tools.private_library_environment(scope, runtime['env'],
                     prefix=Path(interpreter).parent.parent)
             if request['capture_build_requirements']:
@@ -465,7 +483,12 @@ def execute(job):
         if isinstance(exc, pool._native_guest_module().NativeSourceCompilationRejected):
             result['compiler_rejection'] = exc.diagnostic
             result['compiler_context'] = exc.context
-        if request['metadata_build'] and request['interpreter'] is not None:
+        context = request['context']
+        native_replay = isinstance(context, dict) and context.get('kind') == 'native-loading-transaction'
+        code = getattr(exc, 'native_pip_returncode', None)
+        if native_replay and type(code) is int and code > 0:
+            result['native_pip_exit_code'] = code
+        if (request['metadata_build'] or native_replay) and request['interpreter'] is not None:
             if getattr(exc, 'header_failures', ()):
                 result['header_failures'] = exc.header_failures
             observations = getattr(exc, 'native_observations', None)
@@ -474,10 +497,12 @@ def execute(job):
                     with pool._registered_operation('target native lookup diagnostic'):
                         prefix = Path(request['interpreter']).parent.parent
                         os_tools = _load(adapter / 'os_packages.py', 'native_guest_private_libraries')
-                        scope = os_tools.native_scope('metadata', str(request['interpreter']))
+                        scope = (os_tools.native_scope('environment', context['env_hash']) if native_replay
+                                 else os_tools.native_scope('metadata', str(request['interpreter'])))
                         result['requirements'] = runtime_module._native_requests(prefix, observations, scope=scope,
                             interpreter=request['interpreter'], environment=runtime['env'])
                 except BaseException as diagnostic:
+                    result.pop('native_pip_exit_code', None)
                     result['error'] += '; native diagnostics: ' + str(diagnostic)
     finally:
         os.close(events)

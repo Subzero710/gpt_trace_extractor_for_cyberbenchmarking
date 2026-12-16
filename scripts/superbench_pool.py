@@ -3068,7 +3068,7 @@ def _literal_command_index(tokens):
     return position
 
 
-def pip_commands(commands):
+def pip_commands(commands, *, native_actions=False):
     """Parse ordered pip installs, preserving shell optionality and --no-deps."""
     specs, files, vcs, issues, local_extras, constraints, steps = set(), set(), set(), [], set(), set(), []
     for line in commands:
@@ -3091,6 +3091,27 @@ def pip_commands(commands):
                         pip_index=pos+2
                         break
             if pip_index is None:
+                if native_actions and position < len(tokens):
+                    executable = Path(tokens[position]).name
+                    args = tokens[position+1:]
+                    if (re.fullmatch(r'python(?:3(?:\.\d+)?)?', executable)
+                            and len(args) >= 2 and Path(args[0]).name == 'setup.py'
+                            and args[1] in ('develop', 'install')):
+                        # This is a declared dependency request at the legacy
+                        # install boundary, not a second unconditional install.
+                        if not set(args[2:]) & {'--no-deps', '-N'}:
+                            steps.append({'action': 'legacy-project', 'command': shlex.join(tokens[position:]),
+                                          'optional': next_operator == '||' and index + 1 < len(segments)
+                                          and segments[index+1][0] in (['true'], [':'])})
+                    elif ((executable in ('pip', 'pip3') and args[:1] == ['uninstall'])
+                          or (re.fullmatch(r'python(?:3(?:\.\d+)?)?', executable)
+                              and args[:3] == ['-m', 'pip', 'uninstall'])):
+                        operands = args[1:] if executable in ('pip', 'pip3') else args[3:]
+                        names = [name for name in operands if name not in ('-y', '--yes')]
+                        if not names or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name) for name in names):
+                            issues.append('unresolved pip uninstall operation')
+                        else:
+                            steps.append({'action': 'uninstall', 'names': sorted(set(names))})
                 continue
             start = pip_index + 2
             parts=tokens[start:]
@@ -3103,11 +3124,12 @@ def pip_commands(commands):
             no_build_isolation = False
             no_use_pep517 = False
             local_project = False
+            install_options = []
             i = 0
             while i < len(parts):
                 arg = parts[i]
                 if arg == '--no-deps':
-                    no_deps = True; i += 1; continue
+                    no_deps = True; install_options.append(arg); i += 1; continue
                 if arg in ('-r', '--requirement', '-c', '--constraint'):
                     if i + 1 >= len(parts): issues.append('pip requirements filename absent'); break
                     (cc if arg in ('-c', '--constraint') else ff).add(parts[i+1]); i += 2; continue
@@ -3127,19 +3149,24 @@ def pip_commands(commands):
                     else: issues.append('unknown editable target ' + target)
                     i += 2; continue
                 if arg == '--no-build-isolation':
-                    no_build_isolation = True; i += 1; continue
+                    no_build_isolation = True; install_options.append(arg); i += 1; continue
                 if arg == '--no-use-pep517':
-                    no_use_pep517 = True; i += 1; continue
+                    no_use_pep517 = True; install_options.append(arg); i += 1; continue
                 if arg in ('--upgrade',
                            '-U', '-q', '--quiet', '-v', '--verbose', '--prefer-binary',
                            '--no-warn-script-location', '--no-input'):
+                    if arg in ('--upgrade', '-U', '--prefer-binary'):
+                        install_options.append(arg)
                     i += 1; continue
                 if arg in ('--config-settings', '--upgrade-strategy', '--index-url', '--extra-index-url'):
                     if i + 1 >= len(parts): issues.append('pip option value absent: '+arg); break
                     if arg in ('--index-url', '--extra-index-url'):
                         issues.append('untrusted custom package index: ' + arg)
+                    else:
+                        install_options.extend((arg, parts[i+1]))
                     i += 2; continue
                 if arg.startswith(('-C', '--config-settings=')):
+                    install_options.append(arg)
                     i += 1; continue
                 if arg.startswith('-'):
                     issues.append('unresolved pip option ' + arg); break
@@ -3167,6 +3194,8 @@ def pip_commands(commands):
                            'no_build_isolation': no_build_isolation,
                            'no_use_pep517': no_use_pep517,
                            'optional': optional, 'command': command})
+            if native_actions:
+                steps[-1].update(action='install', options=install_options)
     return specs, files, vcs, issues, local_extras, constraints, steps
 
 
@@ -7826,6 +7855,10 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                 raise _native_guest_module().NativeSourceCompilationRejected(compiler_rejection, detail,
                                                                           context=source_context)
             error = RuntimeError(detail)
+            if process.returncode == 1 and re.search(
+                    r'(?m)^ERROR: (?:No matching distribution found for .+|ResolutionImpossible: .+)$',
+                    tail.decode(errors='replace')):
+                error.native_pip_returncode = process.returncode
             error.native_observations = observations
             if process.returncode == 1 and wheel_failed:
                 error.header_failures = sorted(header_failures)
@@ -11024,50 +11057,81 @@ def _collect_native_archive_evidence(pool):
 
 
 def _native_loading_recipe_contexts(catalog, task_plan, plans):
-    """Describe exact, unambiguous exploratory runtime populations per scope.
+    """Describe ordered dependency requests and their exact candidate archives.
 
-    Build-only groups are not installed as runtime packages. Do not equate
-    a wheelhouse containing several versions with an installed environment.
+    A wheelhouse is an allowed input set, never an installed population.
+    Repeated transactions and versions in different transactions are legal.
+    The common image is created from the final locked Conda transaction;
+    catalogue-only, build-only and other interpreter groups are not installs
+    into that prefix. Local project metadata requests remain explicitly marked.
     """
     inventory = {'operation_id': catalog['operation_id'], 'task_plan': task_plan}
     roots, frozen = pip_exploration_roots(inventory, catalog, plans)
     candidates, task_roots, frozen = pip_recipe_scopes(inventory, catalog, plans, roots, frozen)
     result = {}
     for task, row in sorted(task_plan.items()):
-        required = tuple(dict.fromkeys([*row['environment_pip_steps'], *row['pip_steps']]))
         target = row['target']
+        actions = row['native_pip_actions']
+        if not isinstance(actions, list):
+            raise RuntimeError('invalid ordered Pip actions: ' + task)
+        transactions, used = [], set()
+        for action in actions:
+            if action['action'] == 'uninstall':
+                transactions.append(action)
+                continue
+            if action['action'] != 'install' or action['group'] not in row['pip_steps']:
+                raise RuntimeError('invalid native Pip transaction: ' + task)
+            key = action['group']
+            group = catalog['groups'].get(key)
+            if group is None:
+                plan = json.loads(plans[key])
+                group = {'target': plan['target'], 'requirements': plan['requested'],
+                         'constraints': plan['constraints'], 'no_deps': plan['no_deps']}
+            if group['target'] != target or ('--no-deps' in action['options']) != group['no_deps']:
+                raise RuntimeError('native Pip transaction differs from its target/flags: ' + task)
+            used.add(key)
+            transactions.append({**action, 'requirements': group['requirements'],
+                                 'constraints': group['constraints']})
+        runtime_names = {_normalized_package_name(package['name']) for key in used
+                         for choice in candidates[key] for package in choice['packages']}
         scopes = result[task] = {}
-        for indexes in pip_exploration_assignments({'candidates': candidates},
-                                                   task_roots[task], frozen):
+        for indexes in pip_exploration_assignments({'candidates': candidates}, task_roots[task], frozen):
             files = _pip_recipe_wheelhouse(candidates, task_roots[task], indexes)
             if files is None:
                 continue
             scope = pip_assignment_identity(files)
-            population, by_name, conflicts = {}, {}, set()
-            for key in required:
-                group = catalog['groups'].get(key)
-                group_target = group['target'] if group is not None else json.loads(plans[key])['target']
-                if group_target != target:
-                    continue
-                choices = ([candidates[key][indexes[key]]] if key in indexes else
-                           candidates[key][:1] if key in frozen else candidates[key])
-                if len(choices) != 1:
-                    conflicts.add('unbound-group:' + key)
-                for choice in choices:
-                    for package in choice.get('packages', ()):
-                        name = _normalized_package_name(package['name'])
-                        sha = package['sha256']
-                        if name in by_name and by_name[name] != sha:
-                            conflicts.add(name)
-                        by_name[name] = sha
-                        population[name, sha] = package
+            reachable = _reachable_pip_choices(candidates, task_roots[task], indexes)
+            archive_rows, conflicts = {}, set()
+            for key, choice in reachable.items():
+                names = {}
+                for package in choice['packages']:
+                    name = _normalized_package_name(package['name'])
+                    sha = package['sha256']
+                    # Reject competing artifacts inside one selected closure,
+                    # not a legitimate replacement across two transactions.
+                    if key in used and names.setdefault(name, sha) != sha:
+                        conflicts.add(key + ':' + name)
+                    record = {field: package[field] for field in ('name', 'version', 'kind', 'filename', 'sha256', 'url')}
+                    record['name'] = name
+                    previous = archive_rows.get(package['filename'])
+                    if previous is not None:
+                        if {k: v for k, v in previous.items() if k != 'url'} != {k: v for k, v in record.items() if k != 'url'}:
+                            raise RuntimeError('conflicting native wheelhouse archive identity')
+                        # Multiple authenticated origins of identical bytes are
+                        # equivalent. Canonicalize provenance, not a version.
+                        record['url'] = min(previous['url'], record['url'])
+                    archive_rows[package['filename']] = record
+            if {name: package['sha256'] for name, package in archive_rows.items()} != files:
+                raise RuntimeError('native replay inputs differ from scoped wheelhouse')
+            packages = [archive_rows[name] for name in sorted(archive_rows)]
             context = {'target': target, 'env_hash': row['env_hash'],
-                       'packages': [population[key] for key in sorted(population)],
+                       'packages': [package for package in packages if package['name'] in runtime_names],
+                       'wheelhouse': packages, 'transactions': transactions,
                        'conflicts': sorted(conflicts),
-                       'excluded_steps': sorted(set(row.get('pip_optional_steps', ())) |
+                       'excluded_steps': sorted((set(row['pip_steps']) - used) |
+                                                set(row['environment_pip_steps']) |
+                                                set(row.get('pip_optional_steps', ())) |
                                                 set(row.get('vcs_pip_steps', ())))}
-            # Environment choices not encoded in the existing wheelhouse ID
-            # cannot authorize a different native configuration for that ID.
             entries = scopes.setdefault(scope, {})
             entries[pip_assignment_identity(context)] = context
     return result
@@ -11086,8 +11150,87 @@ def _native_cross_wheel_edges(module, inspections, packages):
     return edges, graph['uninspected']
 
 
+def _native_replay_inventory(python, runtime):
+    # The native executor merges stdout and stderr. Keep warnings separate
+    # from the machine-readable inventory while preserving command failures.
+    raw = _native_run([python, '-I', '-B', '-c',
+        'import subprocess,sys; p=subprocess.run([sys.executable,"-m","pip","list","--format=json"], '
+        'stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True); sys.stdout.buffer.write(p.stdout)'],
+        runtime, interpreter=python)
+    rows = json.loads(raw)
+    result = {}
+    for row in rows:
+        name = _normalized_package_name(row['name'])
+        version = str(_packaging_symbols()[2](row['version']))
+        if name in result:
+            raise RuntimeError('ambiguous observed Pip population: ' + name)
+        result[name] = version
+    return dict(sorted(result.items()))
+
+
+def _native_replay_install_receipt(report, wheelhouse, packages, after):
+    """Authenticate Pip's observed installs, including local source inputs."""
+    if report.get('version') != '1' or not isinstance(report.get('install'), list):
+        raise RuntimeError('invalid native Pip install report')
+    admitted = {row['filename']: row for row in packages}
+    installed = {}
+    for row in report['install']:
+        origin = row['download_info']
+        parsed = urllib.parse.urlsplit(origin['url'])
+        path = Path(urllib.parse.unquote(parsed.path))
+        name = _normalized_package_name(row['metadata']['name'])
+        version = str(_packaging_symbols()[2](row['metadata']['version']))
+        expected = admitted.get(path.name)
+        if (parsed.scheme != 'file' or parsed.netloc or parsed.query or parsed.fragment
+                or path.parent != wheelhouse or expected is None
+                or expected['name'] != name or str(_packaging_symbols()[2](expected['version'])) != version
+                or origin.get('archive_info', {}).get('hashes', {}).get('sha256') != expected['sha256']
+                or name in installed or after.get(name) != version):
+            raise RuntimeError('observed Pip installation differs from admitted archive: ' + name)
+        installed[name] = {'sha256': expected['sha256'], 'version': version}
+    return dict(sorted(installed.items()))
+
+
+def _replay_native_pip_transactions(python, runtime, wheelhouse, context, scratch):
+    """Observe sequential package transactions; never force-install a closure."""
+    receipts = []
+    before = _native_replay_inventory(python, runtime)
+    for number, action in enumerate(context['transactions']):
+        if action['action'] == 'uninstall':
+            names = sorted({_normalized_package_name(name) for name in action['names']})
+            _native_run([python, '-m', 'pip', 'uninstall', '--yes', *names], runtime, interpreter=python)
+            after = _native_replay_inventory(python, runtime)
+            if set(names) & after.keys() or any(after.get(name) != version for name, version in before.items() if name not in names):
+                raise RuntimeError('observed Pip uninstall differs from its request')
+            installed = {}
+        elif action['action'] == 'install':
+            report = scratch / ('install-' + str(number) + '.json')
+            constraints = scratch / ('constraints-' + str(number) + '.txt')
+            options = list(action['options'])
+            if action['constraints']:
+                write_new(constraints, '\n'.join(normalize_legacy_source_requirement(row) for row in action['constraints']) + '\n')
+                options.extend(('--constraint', str(constraints)))
+            requirements = [str(_parse_registry_requirement(row)) for row in action['requirements']]
+            transaction_context = {'kind': 'native-loading-transaction', 'env_hash': context['env_hash'],
+                                   'transaction': number, 'action': action}
+            _native_run([python, '-m', 'pip', 'install', '--no-index', '--find-links', str(wheelhouse),
+                         '--report', report, *options, *requirements],
+                        {**runtime, '_native_source_context': transaction_context}, interpreter=python)
+            after = _native_replay_inventory(python, runtime)
+            installed = _native_replay_install_receipt(json.loads(report.read_bytes()), wheelhouse,
+                                                        context['wheelhouse'], after)
+            if (any(name not in after for name in before)
+                    or any(name not in installed and before.get(name) != version for name, version in after.items())):
+                raise RuntimeError('Pip population changed outside its observed install report')
+        else:
+            raise RuntimeError('unknown native Pip transaction')
+        receipts.append({'action': action, 'before': before, 'installed': installed, 'after': after})
+        before = after
+    return receipts, before
+
+
 def _probe_native_loading_population(pool, context, *, budget):
-    """Replay exact package archives in one disposable metadata-guest prefix."""
+    """Replay ordered dependency requests in one disposable metadata prefix."""
     target = _coerce_target(context['target'])
     _, packages, _ = _locked_metadata_transaction(pool, target)
     runtime = _native_pool_runtime(pool)
@@ -11105,45 +11248,50 @@ def _probe_native_loading_population(pool, context, *, budget):
     from runpy import run_path
     identity = secrets.token_hex(16)
     prefix = runtime['guest_local'] / 'envs' / ('native-loading-' + identity)
-    explicit = runtime['root'] / ('native-loading-' + identity + '.explicit')
-    write_new(explicit, '@EXPLICIT\n' + '\n'.join(paths) + '\n')
-    wheel_paths, wheel_hashes = [], {}
-    for row in context['packages']:
-        sha = row['sha256']
-        pool.download(row['url'], 'python-exploration', 'native-loading', sha=sha)
-        if row['kind'] == 'wheel':
-            folder = runtime['root'] / 'native-loading-wheels' / sha
-            folder.mkdir(parents=True, exist_ok=True)
-            wheel = pool.link_verified_object(sha, folder / row['filename'])
-            actual = sha
-        elif row['kind'] == 'sdist':
-            wheel, actual = _native_source_wheel(pool, target, runtime, row)
-        else:
-            raise RuntimeError('invalid native loading population artifact')
-        wheel_paths.append(wheel)
-        wheel_hashes[sha] = actual
-    source = Path(__file__).resolve().parents[1]
-    os_tools = run_path(str(source / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/os_packages.py'))
-    request = {'prefix': str(prefix), 'selected': sorted(_normalized_package_name(row['name']) for row in context['packages']),
-               'scope': os_tools['native_scope']('environment', context['env_hash']), 'budget': budget}
-    request_path = runtime['root'] / ('native-loading-' + identity + '.json')
-    write_new(request_path, _planned_json(request))
-    try:
-        with runtime['conda_install_lock']:
-            _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes', '--copy',
-                         '--prefix', prefix, '--file', explicit], runtime, interpreter=conda.parent / 'python')
-        python = prefix / 'bin/python'
-        if wheel_paths:
-            _native_run([python, '-m', 'pip', 'install', '--no-index', '--no-deps', '--force-reinstall',
-                         *wheel_paths], runtime, interpreter=python)
-        result = json.loads(pool.native_guest.run([request_path], runtime, native_loading=True))
-        return {'wheel_hashes': wheel_hashes, 'result': result}
-    finally:
-        # Only the unique disposable probe prefix is removed. All verified
-        # archives, compiler caches and the original metadata prefix survive.
-        _native_run(['/usr/bin/python3', '-I', '-B', '-c',
-                     'import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); '
-                     'p.is_symlink() and sys.exit(1); shutil.rmtree(p) if p.is_dir() else None', prefix], runtime)
+    with tempfile.TemporaryDirectory(prefix='native-loading-', dir=runtime['root']) as raw:
+        scratch = Path(raw)
+        explicit = scratch / 'conda.explicit'
+        write_new(explicit, '@EXPLICIT\n' + '\n'.join(paths) + '\n')
+        wheelhouse = scratch / 'wheelhouse'
+        wheelhouse.mkdir()
+        for row in context['wheelhouse']:
+            sha = row['sha256']
+            pool.download(row['url'], 'python-exploration', 'native-loading', sha=sha)
+            pool.link_verified_object(sha, wheelhouse / row['filename'])
+        # Build-isolation subprocesses must see the same offline wheelhouse.
+        # Do not reuse a wheel built in a different candidate configuration.
+        environment = {**runtime['env'], 'PIP_NO_INDEX': '1', 'PIP_FIND_LINKS': str(wheelhouse),
+                       'PIP_NO_CACHE_DIR': '1'}
+        replay_runtime = {**runtime, 'env': environment, '_native_source_context':
+                          {'kind': 'native-loading-replay', 'env_hash': context['env_hash']}}
+        source = Path(__file__).resolve().parents[1]
+        os_tools = run_path(str(source / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym/os_packages.py'))
+        try:
+            with runtime['conda_install_lock']:
+                _native_run([conda.parent / 'python', '-m', 'conda', 'create', '--offline', '--yes', '--copy',
+                             '--prefix', prefix, '--file', explicit], runtime, interpreter=conda.parent / 'python')
+            python = prefix / 'bin/python'
+            try:
+                receipts, installed = _replay_native_pip_transactions(python, replay_runtime, wheelhouse, context, scratch)
+            except _native_guest_module().NativePipTransactionRejected as error:
+                return {'rejected_transaction': {'context': error.context, 'exit_code': error.exit_code,
+                                                 'detail': str(error)}}
+            for sha in {record['sha256'] for receipt in receipts for record in receipt['installed'].values()}:
+                pool.verify_object(sha)
+            # Select by the *observed* installed population, not by an archive
+            # union. Include any build/runtime candidates actually installed by Pip.
+            names = {package['name'] for package in context['packages']}
+            names.update(name for receipt in receipts for name in receipt['installed'])
+            request = {'prefix': str(prefix), 'selected': sorted(names & installed.keys()),
+                       'scope': os_tools['native_scope']('environment', context['env_hash']), 'budget': budget}
+            request_path = scratch / 'native-loading.json'
+            write_new(request_path, _planned_json(request))
+            result = json.loads(pool.native_guest.run([request_path], replay_runtime, native_loading=True))
+            return {'transactions': receipts, 'installed': installed, 'result': result}
+        finally:
+            _native_run(['/usr/bin/python3', '-I', '-B', '-c',
+                         'import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); '
+                         'p.is_symlink() and sys.exit(1); shutil.rmtree(p) if p.is_dir() else None', prefix], runtime)
 
 
 def _collect_native_loading_options(pool, task_plan):
@@ -11185,7 +11333,7 @@ def _collect_native_loading_options(pool, task_plan):
                 row.update(status='unproved-population', certificates=[])
             else:
                 context, = populations.values()
-                identity = {'schema': 1, 'context': context, 'validator': validator,
+                identity = {'schema': 2, 'context': context, 'validator': validator,
                             'native_inputs': pool.native_inputs, 'budget': budget}
                 key = pip_assignment_identity(identity)
                 if key not in memo:
@@ -11198,13 +11346,18 @@ def _collect_native_loading_options(pool, task_plan):
                     if not (pool.stage / checkpoint).is_file():
                         write_new(pool.stage / checkpoint, _planned_json(previous))
                     memo[key] = previous['probe']
-                report = memo[key]['result']
-                if (report['schema'] != 1 or report['coverage'] != 'observed-python-extension-roots'):
-                    raise RuntimeError('invalid native loading probe coverage')
-                alternatives = [] if report['unresolved_executables'] else [
-                    {'schema': 1, 'roots': report['roots'], **choice} for choice in report['alternatives']]
-                row.update(status='proved' if alternatives else 'unresolved', certificates=alternatives,
-                           probe=key, wheel_hashes=memo[key]['wheel_hashes'])
+                probe = memo[key]
+                if 'rejected_transaction' in probe:
+                    row.update(status='unresolved', certificates=[], probe=key,
+                               rejected_transaction=probe['rejected_transaction'])
+                else:
+                    report = probe['result']
+                    if (report['schema'] != 1 or report['coverage'] != 'observed-python-extension-roots'):
+                        raise RuntimeError('invalid native loading probe coverage')
+                    alternatives = [] if report['unresolved_executables'] else [
+                        {'schema': 1, 'roots': report['roots'], **choice} for choice in report['alternatives']]
+                    row.update(status='proved' if alternatives else 'unresolved', certificates=alternatives,
+                               probe=key, installed=probe['installed'])
             options[task][scope] = row
             completed += 1
             _pool_progress('Native loading exploration', completed, total, 'scopes')
@@ -13098,7 +13251,8 @@ def main(argv=None):
                 raise RuntimeError('native metadata result missing for '+logical)
             dependencies,remote,_=native_metadata[logical]
             return set(dependencies),set(remote)
-        explicit,reqfiles,_external,problems,extras,constraint_files,steps=pip_commands(commands)
+        explicit,reqfiles,_external,problems,extras,constraint_files,native_steps=pip_commands(commands, native_actions=True)
+        steps = [step for step in native_steps if step['action'] == 'install']
         inline_constraints = set()
         for command in commands:
             if 'PIP_CONSTRAINT' in command:
@@ -13144,6 +13298,7 @@ def main(argv=None):
                 vcs_task.update(native_vcs)
 
         task_steps=[];environment_steps=[];optional_steps=[];optional_skips=[]
+        native_pip_actions=[]
         def register(req, constraints, name, *, no_deps=False, optional=False,
                      resolver_target=None, bucket='task', preferred_versions=None):
             if not req:return None
@@ -13181,7 +13336,16 @@ def main(argv=None):
         # Retain earlier exact installs only as task-local ordering preferences;
         # imposing them as constraints produces false UNSAT on transitive deps.
         historical_pins = {}
-        for step in steps:
+        for step in native_steps:
+            if step['action'] == 'uninstall':
+                native_pip_actions.append(step)
+                for name in step['names']:
+                    historical_pins.pop(_normalized_package_name(name), None)
+                continue
+            if step['action'] == 'legacy-project':
+                if not step['optional']:
+                    native_pip_actions.append({'action': 'legacy-project'})
+                continue
             dependencies=set(step['requirements']);step_constraints=set(inline_constraints)
             step_vcs=set(step['vcs']);skip=False
             for filename in sorted(step['files']):
@@ -13232,8 +13396,12 @@ def main(argv=None):
                 if len(specifiers) != 1 or specifiers[0].operator != '==':
                     raise RuntimeError('invalid historical pip preference')
                 preferred[package] = [specifiers[0].version]
-            register(dependencies,step_constraints,step['command'],
-                     no_deps=step['no_deps'],optional=step['optional'],preferred_versions=preferred)
+            key=register(dependencies,step_constraints,step['command'],
+                         no_deps=step['no_deps'],optional=step['optional'],preferred_versions=preferred)
+            if key is not None and not step['optional']:
+                native_pip_actions.append({'action': 'install', 'group': key,
+                    'options': step['options'],
+                    'mode': 'project-dependencies' if step['local_project'] else 'registry'})
             if not step['optional']:
                 # The explicit new installation overrides any previous exact
                 # pin for the same project; optional failures cannot establish
@@ -13256,6 +13424,13 @@ def main(argv=None):
                 register({'pre-commit'},set(),'pdm-add')
 
         primary=register(reqs,set(),'declarative-project-metadata')
+        # Only an actual legacy installation can consume this metadata as an
+        # ordered dependency request. The catalogue's synthetic closure alone
+        # cannot establish that any package was installed.
+        native_pip_actions = [
+            {'action': 'install', 'group': primary, 'options': [], 'mode': 'legacy-project-dependencies'}
+            if action['action'] == 'legacy-project' else action
+            for action in native_pip_actions if action['action'] != 'legacy-project' or primary is not None]
         normalized_vcs={vcs_reference(item) or item for item in vcs_task}
         normalized_env_vcs={vcs_reference(item) or item for item in env_vcs}
         normalized_optional={vcs_reference(item) or item for item in vcs_optional}
@@ -13272,6 +13447,7 @@ def main(argv=None):
                             'environment_pip_python':env_pip_target.python_full_version,
                             'environment_pip_target':env_pip_target.as_dict(),
                             'pip_plan':primary,'pip_steps':task_steps,
+                            'native_pip_actions':native_pip_actions,
                             'environment_pip_steps':environment_steps,
                             'pip_build_steps':sorted(build_steps),
                             'vcs_pip_steps':[],
