@@ -18,7 +18,8 @@ import generate_swegym_conda_lock as generator
 
 
 @pytest.mark.parametrize("historical", [False, True])
-def test_real_missing_symbol_drives_archive_exclusion(tmp_path, historical):
+@pytest.mark.parametrize("lazy_ownership", [False, True])
+def test_real_missing_symbol_drives_archive_exclusion(tmp_path, historical, lazy_ownership):
     good = tmp_path / 'good'
     bad = tmp_path / 'bad'
     good.mkdir()
@@ -35,21 +36,43 @@ def test_real_missing_symbol_drives_archive_exclusion(tmp_path, historical):
     subprocess.run(['gcc', str(source), '-L'+str(good), '-l:libprovider.so.1', '-o', str(consumer)], check=True)
     elf = subprocess.check_output(['readelf', '-l', str(consumer)], text=True)
     loader = re.search(r'Requesting program interpreter: (.*?)\]', elf)[1]
-    owners = {consumer: {'consumer'}, good/'libprovider.so.1': {'provider-good'}, bad/'libprovider.so.1': {'provider-bad'}}
+    files = {'consumer': consumer, 'provider-good': good/'libprovider.so.1',
+             'provider-bad': bad/'libprovider.so.1'}
+    identities = {name: hashlib.sha256(name.encode()).hexdigest() if lazy_ownership else name for name in files}
+    if lazy_ownership:
+        metadata = tmp_path / 'conda-meta'
+        metadata.mkdir()
+        artifacts, packages = {}, {}
+        for name, path in files.items():
+            sha = identities[name]
+            record = {'name': name, 'version': '1', 'build': '0', 'sha256': sha,
+                      'url': 'https://example.invalid/' + name + '-1-0.conda'}
+            artifacts[sha] = record
+            packages[abi.package_identity(record)] = sha
+            (metadata / (name + '.json')).write_text(json.dumps({**record,
+                'url': abi.archive_path(tmp_path, record).as_uri(),
+                'files': [str(path.relative_to(tmp_path))]}))
+        owners = abi.installed_owners(tmp_path, packages, tmp_path, artifacts)
+    else:
+        owners = {path: {identities[name]} for name, path in files.items()}
+    consumer_sha, good_sha, bad_sha = (identities[name] for name in ('consumer', 'provider-good', 'provider-bad'))
     attempted = []
     def validate(candidate):
-        folder = good if 'provider-good' in candidate else bad
+        folder = good if good_sha in candidate else bad
         abi.probe(loader, consumer, {'PATH': os.environ['PATH'], 'LD_LIBRARY_PATH': str(folder)}, owners)
+    validate((consumer_sha, good_sha))
+    if lazy_ownership:
+        assert owners.owners is None
     def solve(excluded):
         attempted.append(excluded)
-        assert excluded == {'provider-bad'}
-        return ('consumer', 'provider-good')
-    candidates = [('consumer', 'provider-good')] if historical else []
-    selected, conflicts = abi.search(('consumer','provider-bad'), solve, validate, budget=3, historical=candidates)
-    assert selected == ('consumer','provider-good')
-    assert attempted == ([] if historical else [frozenset({'provider-bad'})])
+        assert excluded == {bad_sha}
+        return (consumer_sha, good_sha)
+    candidates = [(consumer_sha, good_sha)] if historical else []
+    selected, conflicts = abi.search((consumer_sha, bad_sha), solve, validate, budget=3, historical=candidates)
+    assert selected == tuple(sorted((consumer_sha, good_sha)))
+    assert attempted == ([] if historical else [frozenset({bad_sha})])
     assert 'undefined symbol: required_symbol' in conflicts[0]['diagnostic']
-    assert conflicts[0]['owners'][0] == 'provider-bad'
+    assert conflicts[0]['owners'][0] == bad_sha
     subprocess.run([str(consumer)], env={**os.environ, 'LD_LIBRARY_PATH': str(good)}, check=True)
 
 
@@ -680,3 +703,81 @@ def test_complete_abi_receipts_do_not_acquire_historical_archives(tmp_path, monk
     (stage / 'metadata/apt-closure.json').write_text('{}')
     assert pool._explore_conda_abi(candidate, 'b'*64, {}, {}, runtime) == abi.effective_lock(lock, result)
     assert not candidate.links
+
+
+def test_installed_archive_ownership_is_lazy_and_preserves_aliases(tmp_path):
+    import contextlib
+
+    prefix = tmp_path / 'prefix'
+    metadata = prefix / 'conda-meta'
+    metadata.mkdir(parents=True)
+    library = prefix / 'lib'
+    library.mkdir()
+    target = library / 'libfixture.so.1'
+    target.write_bytes(b'fixture')
+    (library / 'alias.so').symlink_to(target.name)
+    (prefix / 'lib-alias').symlink_to(library.name, target_is_directory=True)
+    outside = tmp_path / 'outside.so'
+    outside.write_bytes(b'external')
+    (library / 'external.so').symlink_to(outside)
+    (library / 'missing.so').symlink_to('absent.so')
+    packages, artifacts = {}, {}
+    for name, files in (
+        ('consumer', ['lib/libfixture.so.1', 'lib/missing.so', 'lib/external.so', 'lib']),
+        ('provider', ['lib/alias.so', 'lib-alias/libfixture.so.1']),
+    ):
+        sha = hashlib.sha256(name.encode()).hexdigest()
+        record = {'name': name, 'version': '1', 'build': '0', 'sha256': sha,
+                  'url': 'https://example.invalid/' + name + '-1-0.conda'}
+        artifacts[sha] = record
+        packages[abi.package_identity(record)] = sha
+        (metadata / (name + '.json')).write_text(json.dumps({**record,
+            'url': abi.archive_path(tmp_path, record).as_uri(), 'files': files}))
+    operations = []
+
+    @contextlib.contextmanager
+    def observe(label):
+        operations.append(label)
+        yield
+
+    owners = abi.installed_owners(prefix, packages, tmp_path, artifacts, observe=observe)
+    assert len(operations) == len(packages)
+    assert all(label.startswith('Conda installed archive receipt ') for label in operations)
+    # A successful loader probe never needs the physical ownership index.
+    def loader(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout='fixture loader output', stderr='')
+    assert abi.probe('/loader', target, {}, owners, run_command=loader) == {}
+    assert len(operations) == len(packages)
+    assert owners.get(target) == set(packages.values())
+    assert any(label.startswith('Conda ownership directory ') and str(library) in label for label in operations)
+    count = len(operations)
+    assert owners.get(outside, ()) == ()
+    assert owners.get(library, ()) == ()
+    assert owners.get(library / 'missing.so', ()) == ()
+    assert len(operations) == count
+
+
+@pytest.mark.parametrize('defect', ['origin', 'sha256', 'missing', 'duplicate', 'foreign', 'files'])
+def test_installed_archive_receipts_remain_eager_and_fail_closed(tmp_path, defect):
+    prefix = tmp_path / 'prefix'
+    metadata = prefix / 'conda-meta'
+    metadata.mkdir(parents=True)
+    sha = hashlib.sha256(b'fixture').hexdigest()
+    record = {'name': 'fixture', 'version': '1', 'build': '0', 'sha256': sha,
+              'url': 'https://example.invalid/fixture-1-0.conda'}
+    packages = {abi.package_identity(record): sha}
+    installed = {**record, 'url': abi.archive_path(tmp_path, record).as_uri(), 'files': []}
+    if defect == 'origin':
+        installed['url'] = (tmp_path / 'foreign.conda').as_uri()
+    elif defect == 'sha256':
+        installed['sha256'] = hashlib.sha256(b'foreign').hexdigest()
+    elif defect == 'foreign':
+        installed['name'] = 'foreign'
+    elif defect == 'files':
+        installed['files'] = 'not a file list'
+    if defect != 'missing':
+        (metadata / 'fixture.json').write_text(json.dumps(installed))
+    if defect == 'duplicate':
+        (metadata / 'duplicate.json').write_text(json.dumps(installed))
+    with pytest.raises(RuntimeError, match='installed Conda|exact archive replay'):
+        abi.installed_owners(prefix, packages, tmp_path, {sha: record})

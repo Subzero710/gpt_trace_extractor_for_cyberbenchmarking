@@ -388,10 +388,40 @@ def make_solver(catalogue, original, specs, channels):
     return solve
 
 
+class _InstalledArchiveOwners:
+    def __init__(self, prefix, records, observe):
+        self.prefix = prefix
+        self.records = records
+        self.observe = observe
+        self.owners = None
+
+    def get(self, path, default=None):
+        if self.owners is None:
+            owners = {}
+            for key, sha, files in self.records:
+                label = ' '.join(key)
+                with self.observe('Conda ownership inventory ' + label):
+                    directories = {}
+                    for name in files:
+                        path_name = self.prefix / name
+                        directories.setdefault(path_name.parent, []).append(path_name)
+                for directory, paths in directories.items():
+                    with self.observe('Conda ownership directory ' + label + ': ' + str(directory)):
+                        for path_name in paths:
+                            if path_name.is_file():
+                                actual = path_name.resolve()
+                                if actual.is_relative_to(self.prefix):
+                                    owners.setdefault(actual, set()).add(sha)
+            self.owners = owners
+        return self.owners.get(path, default)
+
+
 def installed_owners(prefix, packages, archive_root, artifacts, *, observe=contextlib.nullcontext):
-    installed, owners = {}, {}
+    # The archive receipt is mandatory for every replay. Physical file ownership
+    # is only needed to attribute a demonstrated relocation conflict.
+    installed, records = set(), []
     for path in (prefix / 'conda-meta').glob('*.json'):
-        with observe('Conda installed archive ownership'):
+        with observe('Conda installed archive receipt ' + path.name):
             record = json.loads(path.read_bytes())
             key = package_identity(record)
             if key in installed or key not in packages:
@@ -400,16 +430,14 @@ def installed_owners(prefix, packages, archive_root, artifacts, *, observe=conte
             expected = archive_path(archive_root, artifacts[sha])
             if record.get('url') != expected.as_uri() or (record.get('sha256') and record['sha256'] != sha):
                 raise RuntimeError('installed Conda archive origin differs: ' + str(key))
-            installed[key] = record
-            for name in record['files']:
-                path = prefix / name
-                if path.is_file():
-                    actual = path.resolve()
-                    if actual.is_relative_to(prefix):
-                        owners.setdefault(actual, set()).add(packages[key])
-    if set(installed) != set(packages):
+            files = record['files']
+            if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
+                raise RuntimeError('invalid installed Conda file inventory: ' + str(key))
+            installed.add(key)
+            records.append((key, sha, files))
+    if installed != set(packages):
         raise RuntimeError('exact archive replay inventory differs')
-    return owners
+    return _InstalledArchiveOwners(prefix, records, observe)
 
 
 def relocation_conflict(output, program, extension, owners, *, run_command=subprocess.run):
