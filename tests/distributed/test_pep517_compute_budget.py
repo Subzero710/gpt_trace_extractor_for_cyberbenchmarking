@@ -10,26 +10,17 @@ import sys
 
 import pytest
 import superbench_pool as pool
+from pip_supervision_fixtures import fake_pip as _fixture
 
 
 def _unexpected_build_requirements(requirements):
     raise AssertionError('unexpected build dependency request: ' + repr(requirements))
 
 
-def _fixture(tmp_path, code):
-    package = tmp_path / 'pip'
-    package.mkdir()
-    (package / '__init__.py').write_text('')
-    (package / '__main__.py').write_text(code)
-    return {'root': tmp_path, 'env': {
-        'PATH': os.environ['PATH'], 'PYTHONPATH': str(tmp_path),
-        'PYTHONDONTWRITEBYTECODE': '1'}}
-
-
 def _execute(runtime, *, metadata_build):
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            return pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+            return pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                                     runtime, timeout=8, metadata_build=metadata_build)
         finally:
             runtime['_pip_byte_progress'].close()
@@ -37,7 +28,7 @@ def _execute(runtime, *, metadata_build):
 
 def test_silent_cpu_backend_completes_after_idle_limit(tmp_path, monkeypatch):
     code = ('import subprocess,sys\n'
-            'subprocess.run([sys.executable, "-c", '
+            'subprocess.run([sys.executable, "-S", "-c", '
             '"import time; end=time.monotonic()+4.4; exec(\'while time.monotonic()<end: pass\')"],'
             ' check=True)\n'
             'print("metadata complete", flush=True)\n')

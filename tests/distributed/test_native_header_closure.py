@@ -346,11 +346,16 @@ def test_apt_native_fixed_point_with_real_compiler_and_archives(tmp_path, monkey
     monkeypatch.setattr(pool,'_golden_dependency',lambda:{'apt_package_manifest_sha256':hashlib.sha256(raw).hexdigest()})
     monkeypatch.setattr(pool,'_target_debian_architecture',lambda:'amd64')
     monkeypatch.setattr(pool,'_verify_golden_dpkg_inventory',lambda *args:None)
-    key=b'fixture key';keysha=hashlib.sha256(key).hexdigest();write(candidate.objects/keysha[:2]/keysha,key)
-    monkeypatch.setattr(candidate,'download',lambda *args,**kw:keysha)
-    monkeypatch.setattr(pool,'invoke',lambda *args,**kw:'fpr:::::::::'+pool.KALI_SIGNING_FPR+':\n')
-    original_run=pool.subprocess.run
-    monkeypatch.setattr(pool.subprocess,'run',lambda args,**kw: subprocess.CompletedProcess(args,0) if args[0]=='gpg' else original_run(args,**kw))
+    # Repository trust and list materialization are simulated at their current
+    # boundary; signed-index verification is exercised by the real APT cache suite.
+    def signing_ring(_pool, ring, key_url, fingerprint, identity, *, exact_primary):
+        assert _pool is candidate and fingerprint == pool.KALI_SIGNING_FPR
+        write(ring, b'fixture key')
+    def prepare_indexes(_pool, apt, uri, suite, components, architecture, ring, fingerprint):
+        assert _pool is candidate and ring.is_file() and fingerprint == pool.KALI_SIGNING_FPR
+        assert (apt / 'lists').is_dir() and architecture == 'amd64'
+    monkeypatch.setattr(pool, '_apt_signing_ring', signing_ring)
+    monkeypatch.setattr(pool, '_prepare_signed_apt_indexes', prepare_indexes)
     monkeypatch.setattr(pool,'_apt_missing_roots',lambda *args:set())
     solved=[]
     def simulate(opts, roots):

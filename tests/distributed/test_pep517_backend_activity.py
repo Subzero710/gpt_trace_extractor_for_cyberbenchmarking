@@ -11,29 +11,20 @@ import sys
 import pytest
 
 import superbench_pool as pool
-
-
-def _fake_pip(root, body):
-    project = root / 'pip'
-    project.mkdir()
-    (project / '__init__.py').write_text('')
-    (project / '__main__.py').write_text(body)
-    return {'root': root, 'env': {
-        'PATH': os.environ['PATH'], 'PYTHONPATH': str(root),
-        'PYTHONDONTWRITEBYTECODE': '1'}}
+from pip_supervision_fixtures import fake_pip as _fake_pip
 
 
 def test_native_pip_cpu_active_child_has_a_per_process_limit(tmp_path, monkeypatch):
     runtime = _fake_pip(tmp_path,
         'import subprocess, sys\n'
-        'subprocess.run([sys.executable, "-c", "while True: pass"], check=True)\n')
+        'subprocess.run([sys.executable, "-S", "-c", "while True: pass"], check=True)\n')
     monkeypatch.setattr(pool, '_native_pip_stall_timeout', lambda: 2)
     monkeypatch.setattr(pool, '_operation_timeout', lambda: 2)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
             with pytest.raises(TimeoutError, match='elementary subprocess exceeded'):
-                pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'], runtime, timeout=7)
+                pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'], runtime, timeout=7)
         finally:
             runtime['_pip_byte_progress'].close()
 
@@ -48,7 +39,7 @@ def test_native_pip_does_not_enforce_a_cumulative_build_deadline(tmp_path, monke
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            result = pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+            result = pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                                       runtime, timeout=1)
         finally:
             runtime['_pip_byte_progress'].close()
@@ -60,11 +51,11 @@ def test_backend_parent_pauses_while_independent_build_children_own_work(tmp_pat
         "import subprocess, sys, time\n"
         "time.sleep(0.12)\n"
         "for phase in range(3):\n"
-        "    subprocess.run([sys.executable, '-c', 'import time; time.sleep(0.55)'], check=True)\n"
+        "    subprocess.run([sys.executable, '-S', '-c', 'import time; time.sleep(0.55)'], check=True)\n"
         "time.sleep(0.35)\n"
     )
     runtime = _fake_pip(tmp_path, "import subprocess, sys\n"
-                        f"subprocess.run([sys.executable, '-c', {backend!r}], check=True)\n"
+                        f"subprocess.run([sys.executable, '-S', '-c', {backend!r}], check=True)\n"
                         "print('metadata generated', flush=True)\n")
     runtime['_pip_byte_progress'] = pool._NativePipByteProgress(1)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 0.02)
@@ -72,7 +63,7 @@ def test_backend_parent_pauses_while_independent_build_children_own_work(tmp_pat
     monkeypatch.setattr(pool, '_native_pip_stall_timeout', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            result = pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'], runtime)
+            result = pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'], runtime)
         finally:
             runtime['_pip_byte_progress'].close()
     assert b'metadata generated' in result
@@ -89,7 +80,7 @@ def test_pip_observation_uses_only_the_spawned_root(tmp_path, monkeypatch):
     monkeypatch.setattr(pool, '_native_process_tree_snapshot', scoped)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            result = pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+            result = pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                                       runtime, timeout=7)
         finally:
             runtime['_pip_byte_progress'].close()
@@ -113,7 +104,7 @@ def test_native_pip_active_hook_output_keeps_stall_budget(tmp_path, monkeypatch)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            result = pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+            result = pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                                       runtime, timeout=6)
         finally:
             runtime['_pip_byte_progress'].close()
@@ -125,14 +116,14 @@ def test_parallel_silent_pip_workers_release_slots(tmp_path, monkeypatch):
     import time
     runtime = _fake_pip(tmp_path,
         'import subprocess, sys\n'
-        'subprocess.run([sys.executable, "-c", "while True: pass"], check=True)\n')
+        'subprocess.run([sys.executable, "-S", "-c", "while True: pass"], check=True)\n')
     monkeypatch.setattr(pool, '_native_pip_stall_timeout', lambda: 2)
     monkeypatch.setattr(pool, '_operation_timeout', lambda: 2)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     start = time.monotonic()
     def run():
         with pytest.raises(TimeoutError, match='elementary subprocess exceeded'):
-            pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+            pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                              runtime, timeout=8)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
@@ -154,13 +145,13 @@ def test_pip_rejects_and_stops_descendant_that_outlives_its_parent(tmp_path, mon
     )
     runtime = _fake_pip(tmp_path, 'import subprocess, sys, time\n'
         'from pathlib import Path\n'
-        f'subprocess.Popen([sys.executable, "-c", {child!r}])\n'
+        f'subprocess.Popen([sys.executable, "-S", "-c", {child!r}])\n'
         f'while not Path({str(pid_path)!r}).exists(): time.sleep(0.01)\n')
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
             with pytest.raises(RuntimeError, match='Pip exited while'):
-                pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'], runtime)
+                pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'], runtime)
         finally:
             runtime['_pip_byte_progress'].close()
     pid = pid_path.read_text()

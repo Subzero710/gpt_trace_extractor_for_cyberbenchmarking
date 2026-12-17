@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import tomllib
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -61,7 +62,7 @@ def verify_effective_timeout(runtime, root, metadata_build, monkeypatch):
     monkeypatch.setattr(pool.subprocess, 'Popen', start)
     try:
         with pytest.raises(_RecordedEnvironment):
-            pool._native_run_pip_elementary(['pip', 'install'], runtime, {}, metadata_build=metadata_build)
+            pool._native_run_pip_elementary([sys.executable, '-m', 'pip', 'install'], runtime, {}, metadata_build=metadata_build)
     finally:
         runtime['_pip_byte_progress'].close()
 

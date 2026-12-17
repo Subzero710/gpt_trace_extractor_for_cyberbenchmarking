@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,16 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 import superbench_pool as pool
-
-
-def _fake_pip(root, body):
-    project = root / 'pip'
-    project.mkdir()
-    (project / '__init__.py').write_text('')
-    (project / '__main__.py').write_text(body)
-    return {'root': root, 'env': {
-        'PATH': os.environ['PATH'], 'PYTHONPATH': str(root),
-        'PYTHONDONTWRITEBYTECODE': '1'}}
+from pip_supervision_fixtures import fake_pip as _fake_pip
 
 
 def test_cached_http_body_is_reused_and_not_published(tmp_path):
@@ -71,7 +61,7 @@ def test_native_pip_detects_stall_and_keeps_tail(tmp_path, monkeypatch):
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         with pytest.raises(TimeoutError, match='no output and started no elementary') as result:
-            pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'], runtime, timeout=8)
+            pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'], runtime, timeout=8)
         runtime['_pip_byte_progress'].close()
     assert 'fixture started' in str(result.value)
 
@@ -83,7 +73,7 @@ def test_native_pip_active_bytes_reset_stall_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(pool, '_native_pip_stall_timeout', lambda: 3)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
-        result = pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+        result = pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                                   runtime, timeout=6)
         assert runtime['_pip_byte_progress'].snapshot()['bytes'] == 7
         runtime['_pip_byte_progress'].close()
@@ -93,14 +83,14 @@ def test_native_pip_active_bytes_reset_stall_budget(tmp_path, monkeypatch):
 def test_native_pip_sequential_children_have_no_aggregate_deadline(tmp_path, monkeypatch):
     runtime = _fake_pip(tmp_path, 'import subprocess,sys\n'
         'for index in range(4):\n'
-        ' subprocess.run([sys.executable,"-c","import time;time.sleep(0.7)"],check=True)\n'
+        ' subprocess.run([sys.executable,"-S","-c","import time;time.sleep(0.7)"],check=True)\n'
         ' print(index,flush=True)\n')
     monkeypatch.setattr(pool, '_native_pip_stall_timeout', lambda: 3)
     monkeypatch.setattr(pool, '_operation_timeout', lambda: 2)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with contextlib.redirect_stdout(io.StringIO()):
         try:
-            result = pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'],
+            result = pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'],
                                       runtime, timeout=2)
         finally:
             runtime['_pip_byte_progress'].close()
@@ -174,7 +164,7 @@ def test_native_pip_cpu_active_child_has_its_own_timeout(tmp_path, monkeypatch, 
     import json
     runtime = _fake_pip(tmp_path,
         'import subprocess,sys\n'
-        'child = subprocess.Popen([sys.executable, "-c", "while True: pass"])\n'
+        'child = subprocess.Popen([sys.executable, "-S", "-c", "while True: pass"])\n'
         'print("PEP 517 hook started", flush=True)\n'
         'child.wait()\n')
     source = {'kind': 'pinned-git-checkout', 'initiating_task': 'fixture'}
@@ -183,7 +173,7 @@ def test_native_pip_cpu_active_child_has_its_own_timeout(tmp_path, monkeypatch, 
     monkeypatch.setattr(pool, '_operation_timeout', lambda: 2)
     monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 1)
     with pytest.raises(TimeoutError, match='elementary subprocess exceeded') as expired:
-        pool._native_run([sys.executable, '-m', 'pip', 'install', 'fixture'], runtime, timeout=8)
+        pool._native_run([sys.executable, '-S', '-m', 'pip', 'install', 'fixture'], runtime, timeout=8)
     runtime['_pip_byte_progress'].close()
     assert 'PEP 517 hook started' in str(expired.value)
     stderr = capsys.readouterr().err
