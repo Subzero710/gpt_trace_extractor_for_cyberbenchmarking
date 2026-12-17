@@ -3684,7 +3684,8 @@ def apt_recipe_operations(commands):
 
 
 class Pool:
-    def __init__(self, stage, *, sealed_links=None):
+    def __init__(self, stage, *, sealed_links=None, knowledge_objects=None):
+        self.knowledge_objects = None if knowledge_objects is None else Path(knowledge_objects)
         self.stage = Path(stage)
         self.sealed_links = sealed_links
         self.objects = self.stage / 'objects' / 'sha256'
@@ -3755,6 +3756,35 @@ class Pool:
             with channel.makefile('rb') as wire:
                 return json.loads(wire.readline(8192))
 
+    def _knowledge_object(self, sha):
+        if self.knowledge_objects is None:
+            return None
+        path = self.knowledge_objects / sha[:2] / sha
+        if any(parent.is_symlink() for parent in (path, *path.parents)):
+            raise RuntimeError('unsafe persistent acquisition object')
+        return path
+
+    def _remember_object(self, sha):
+        target = self._knowledge_object(sha)
+        if target is None:
+            return
+        source = self.objects / sha[:2] / sha
+        if target.exists():
+            if not target.is_file() or (not target.samefile(source) and digest(target) != sha):
+                raise RuntimeError('persistent acquisition object differs: ' + sha)
+            return
+        if source.stat().st_uid != os.geteuid():
+            # Broker-admitted immutable content already belongs to the global CAS.
+            return
+        with _registered_operation('retain completed acquisition object'):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open('rb') as stream:
+                os.fsync(stream.fileno())
+            os.link(source, target)
+            _sync_directory(target.parent)
+            _sync_directory(target.parent.parent)
+        self._verified_signatures[sha] = self._object_signature(source.lstat())
+
     def available(self, sha):
         if not isinstance(sha, str) or not SHA.fullmatch(sha):
             raise RuntimeError('invalid CAS SHA-256 identity')
@@ -3762,15 +3792,24 @@ class Pool:
         if path.exists() or path.is_symlink():
             self.verify_object(sha)
             return True
-        if self.sealed_links is None:
+        if self.sealed_links is not None:
+            with _registered_operation('verified shared CAS lookup'):
+                response = self._cas_request({'lookup': sha})
+            if response == {'available': True}:
+                self.verify_object(sha)
+                return True
+            if response != {'available': False}:
+                raise RuntimeError('verified CAS lookup refused: ' + repr(response))
+        retained = self._knowledge_object(sha)
+        if retained is None or not retained.exists():
             return False
-        with _registered_operation('verified shared CAS lookup'):
-            response = self._cas_request({'lookup': sha})
-        if response == {'available': False}:
-            return False
-        if response != {'available': True}:
-            raise RuntimeError('verified CAS lookup refused: ' + repr(response))
-        self.verify_object(sha)
+        if not retained.is_file() or retained.stat().st_uid != os.geteuid() or digest(retained) != sha:
+            raise RuntimeError('unadmitted persistent acquisition object: ' + sha)
+        with _bounded_lock(self._state_lock), _registered_operation('link retained acquisition object'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                os.link(retained, path)
+            self.verify_object(sha)
         return True
 
     def lookup_sri(self, candidates):
@@ -3827,6 +3866,7 @@ class Pool:
             target = self.objects / sha[:2] / sha
             if self.verify_object(sha) != size:
                 raise RuntimeError('missing/invalid content-addressed dependency')
+            self._remember_object(sha)
             self.links.setdefault(sha, {'path': target.relative_to(self.stage).as_posix(),
                                         'size': size, 'sha256': sha})
             refs = self.provenance.setdefault(category, {}).setdefault(identity, [])
@@ -3921,7 +3961,7 @@ class Pool:
                 cached = sri_cached
                 if cached is None:
                     prior = self.retained_urls.get(url)
-                    if prior is not None and (self.objects/prior[:2]/prior).is_file():
+                    if prior is not None and self.available(prior):
                         # Never trust a URL mapping alone across attempts.
                         candidate = self.objects/prior[:2]/prior
                         self.verify_object(prior)
@@ -4180,7 +4220,7 @@ def salvage_verified_stage(old, new, *, conda_artifacts=None, reuse_plans=True):
     return {value[0] for value in good.values()}
 
 
-def salvage_pip_plans(old, new, good_shas, *, native_inputs=None):
+def salvage_pip_plans(old, new, good_shas, *, native_inputs=None, available=None):
     """Import proven graphs and translate historical APT-dependent lookup keys."""
     old, new = Path(old), Path(new)
     for plan_path in sorted((old / 'metadata').glob('pip-plan-*.json')):
@@ -4192,8 +4232,8 @@ def salvage_pip_plans(old, new, good_shas, *, native_inputs=None):
         except (ValueError, KeyError, TypeError):
             # Incompatible old plan schemas or target evidence cannot authorize reuse.
             continue
-        if not {row['sha256'] for plan in dependencies.values()
-                for row in plan['packages']} <= good_shas:
+        required = {row['sha256'] for plan in dependencies.values() for row in plan['packages']}
+        if not all(sha in good_shas or available is not None and available(sha) for sha in sorted(required)):
             continue
         translated = {}
         for identity, plan in dependencies.items():
@@ -4823,6 +4863,74 @@ def _apt_historical_policy():
     return rows
 
 
+@functools.lru_cache(maxsize=1)
+def _apt_metadata_module():
+    spec = importlib.util.spec_from_file_location('apt_metadata', Path(__file__).with_name('apt_metadata.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _apt_metadata_cache(pool):
+    if not hasattr(pool, '_apt_metadata'):
+        root = getattr(pool, 'apt_knowledge', None)
+        if root is None:
+            raise RuntimeError('persistent APT knowledge is not configured')
+        def materialize(sha, destination):
+            if not pool.available(sha):
+                raise RuntimeError('signed APT metadata absent from acquisition corpus: ' + sha)
+            pool.link_verified_object(sha, destination)
+        pool._apt_metadata = _apt_metadata_module().AptMetadata(
+            root, objects=pool.knowledge_objects, retained=pool.apt_metadata_sources,
+            timeout=_operation_timeout(), cadence=_conda_progress_interval(), release_limit=MAX_SOURCE,
+            authenticate=lambda ring, path, fingerprint: _native_discovery_command([
+                sys.executable, '-I', '-B', _native_requirements_module().__file__,
+                'signed-release', ring, path, fingerprint]).decode('utf-8'),
+            fetch=fetch, operation=_registered_operation,
+            terminate=lambda process: _stop_native_process_group(process, cleanup_limit=_operation_timeout(),
+                                                                cadence=_conda_progress_interval()),
+            materialize=materialize)
+    return pool._apt_metadata
+
+
+def _apt_signing_ring(pool, ring, key_url, fingerprint, identity, *, exact_primary):
+    def validate(path):
+        imported = invoke(['gpg', '--show-keys', '--with-colons', path], capture=True)
+        if exact_primary:
+            primary, waiting = [], False
+            for line in imported.splitlines():
+                fields = line.split(':')
+                if fields[0] == 'pub':
+                    waiting = True
+                elif fields[0] == 'fpr' and waiting:
+                    primary.append(fields[9])
+                    waiting = False
+            valid = primary == [fingerprint]
+        else:
+            valid = fingerprint in [row.split(':')[9] for row in imported.splitlines() if row.startswith('fpr:')]
+        if not valid:
+            raise RuntimeError('APT signing key fingerprint differs: ' + identity)
+
+    def acquire(destination):
+        sha = pool.download(key_url, 'apt', identity)
+        key = pool.objects / sha[:2] / sha
+        validate(key)
+        with destination.open('xb') as output:
+            subprocess.run(['gpg', '--dearmor'], input=key.read_bytes(), stdout=output,
+                           check=True, timeout=_operation_timeout())
+
+    _apt_metadata_cache(pool).keyring(ring, url=key_url, fingerprint=fingerprint,
+                                      validate=validate, acquire=acquire)
+    # Keyring bytes are themselves a retained artifact; reuse does not require
+    # a new network request for the original armored representation.
+    pool.put(ring, 'apt', identity, durable=True)
+
+
+def _prepare_signed_apt_indexes(pool, apt, uri, suite, components, architecture, ring, fingerprint):
+    _apt_metadata_cache(pool).prepare(apt/'lists', uri=uri, suite=suite, components=components,
+                                      architecture=architecture, ring=ring, fingerprint=fingerprint)
+
+
 def _apt_historical_sources(pool, apt, architecture):
     sources, pins, identities = [], [], []
     for row in _apt_historical_policy():
@@ -4839,24 +4947,10 @@ def _apt_historical_sources(pool, apt, architecture):
                 or not re.fullmatch(r'[A-F0-9]{40}', fingerprint)
                 or suite in identities):
             raise RuntimeError('invalid or duplicate historical APT repository identity')
-        sha = pool.download(key_url, 'apt', 'historical-signing-key:' + suite)
-        key = pool.objects / sha[:2] / sha
-        imported = invoke(['gpg', '--show-keys', '--with-colons', key], capture=True)
-        primary = []
-        waiting = False
-        for line in imported.splitlines():
-            fields = line.split(':')
-            if fields[0] == 'pub':
-                waiting = True
-            elif fields[0] == 'fpr' and waiting:
-                primary.append(fields[9])
-                waiting = False
-        if primary != [fingerprint]:
-            raise RuntimeError('historical APT signing key fingerprint differs: ' + suite)
         ring = apt / ('historical-' + suite + '.gpg')
-        with ring.open('xb') as output:
-            subprocess.run(['gpg', '--dearmor'], input=key.read_bytes(), stdout=output,
-                           check=True, timeout=_operation_timeout())
+        _apt_signing_ring(pool, ring, key_url, fingerprint, 'historical-signing-key:' + suite,
+                          exact_primary=True)
+        _prepare_signed_apt_indexes(pool, apt, uri, suite, components, architecture, ring, fingerprint)
         sources.append('deb [arch=' + architecture + ' signed-by=' + str(ring) + ',' + fingerprint
                        + '] ' + uri + ' ' + suite + ' ' + ' '.join(components) + '\n')
         # A priority below the installed (100) and native (500) candidates
@@ -5262,7 +5356,7 @@ def _acquire_private_native(pool, apt, opts, providers, deb_arch):
             volume = _sha_archive_plan(pool, entries, 'Signed private ELF archives', measured={sha: {'size':size}})
             _begin_download_phase(pool, 'Signed private ELF archives', volume)
         elif getattr(pool, 'download_budget', None) is not None:
-            pool.download_budget(0 if (pool.objects/sha[:2]/sha).is_file() else size)
+            pool.download_budget(0 if pool.available(sha) else size)
         pool.download(url, 'apt', 'signed-private-elf-archive', sha=sha)
         if pool.verify_object(sha) != size:
             raise RuntimeError('signed private ELF archive size differs: ' + package)
@@ -5460,15 +5554,9 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
     for name in ('lists','archives','partial','sourceparts'):(apt/name).mkdir(exist_ok=True)
     (apt/'lists'/'partial').mkdir(exist_ok=True)
     (apt/'archives'/'partial').mkdir(exist_ok=True)
-    key_sha=pool.download('https://archive.kali.org/archive-key.asc','apt','signing-key')
-    key_path=pool.objects/key_sha[:2]/key_sha
-    imported=invoke(['gpg','--show-keys','--with-colons',key_path],capture=True)
-    if KALI_SIGNING_FPR not in [row.split(':')[9] for row in imported.splitlines() if row.startswith('fpr:')]:
-        raise RuntimeError('Kali signing key fingerprint differs')
     ring=apt/'kali.gpg'
-    with ring.open('xb') as output:
-        subprocess.run(['gpg','--dearmor'],input=key_path.read_bytes(),stdout=output,check=True,
-                   timeout=_operation_timeout())
+    _apt_signing_ring(pool, ring, 'https://archive.kali.org/archive-key.asc', KALI_SIGNING_FPR,
+                      'signing-key', exact_primary=False)
     sources=apt/'sources.list'
     uri, suite = 'https://http.kali.org/kali', 'kali-last-snapshot'
     components = ('main', 'contrib', 'non-free', 'non-free-firmware')
@@ -5502,9 +5590,10 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
           '-o','Dir::Cache::Archives='+str(apt/'archives'),
           '-o','APT::Get::AllowUnauthenticated=false',
           '-o','Acquire::AllowInsecureRepositories=false',
-          '-o','APT::Architecture='+deb_arch,'-o','APT::Architectures='+deb_arch,'-o','APT::Get::Assume-Yes=true']
+          '-o','APT::Architecture='+deb_arch,'-o','APT::Architectures='+deb_arch,'-o','APT::Get::Assume-Yes=true',
+          '-o','Acquire::Languages=none','-o','Dir::Cache::pkgcache=','-o','Dir::Cache::srcpkgcache=']
     opts.extend(('-o', 'Acquire::Retries=' + str(_network_retries()[0] - 1)))
-    _run_apt_downloads(['apt-get',*opts,'-o','APT::Update::Error-Mode=any','update'])
+    _prepare_signed_apt_indexes(pool, apt, uri, suite, components, deb_arch, ring, KALI_SIGNING_FPR)
     target_requests = native_requests is not None
     if target_requests:
         if native_headers is not None or native_probe is not None:
@@ -5535,7 +5624,6 @@ def apt_closure(pool,packages, *, native_headers=None, native_probe=None, base_r
         opts = [('Dir::Etc::sourcelist='+str(combined) if value.startswith('Dir::Etc::sourcelist=')
                  else 'Dir::Etc::preferences='+str(combined_preferences) if value.startswith('Dir::Etc::preferences=')
                  else value) for value in opts]
-        _run_apt_downloads(['apt-get',*opts,'-o','APT::Update::Error-Mode=any','update'])
 
     while True:
         if native_headers is not None and pending:
@@ -10710,7 +10798,7 @@ def _pip_materialization_manifest(pool, groups, planned, edges):
             row.setdefault('tasks', set()).update(tasks[key])
     for sha, row in artifacts.items():
         path = pool.objects / sha[:2] / sha
-        row['cached'] = path.is_file()
+        row['cached'] = pool.available(sha)
         if path.is_symlink():
             raise RuntimeError('unsafe planned Pip object')
         if row['cached']:
@@ -10928,7 +11016,7 @@ def _write_pip_exploration(pool, roots, groups, candidates, baseline, *, deferre
         path = pool.objects / sha[:2] / sha
         if path.is_symlink():
             raise RuntimeError('unsafe explored Pip artifact')
-        if path.is_file():
+        if pool.available(sha):
             size = pool.verify_object(sha)
             if row['size'] is not None and row['size'] != size:
                 raise RuntimeError('verified local Pip size differs from exploration')
@@ -12333,7 +12421,7 @@ def _sri_archive_plan(pool, ordered, phase, category, owner):
             if cached is not None:
                 return identity, {'size':pool.verify_object(cached),'cached':True,'retained_bytes':0}
             prior = pool.retained_urls.get(url)
-            if prior is not None and (pool.objects/prior[:2]/prior).is_file():
+            if prior is not None and pool.available(prior):
                 candidate = pool.objects/prior[:2]/prior
                 size = pool.verify_object(prior)
                 try:
@@ -13011,6 +13099,7 @@ def main(argv=None):
     p.add_argument('--reuse-from',type=Path)
     p.add_argument('--reuse-sealed-from', type=Path)
     p.add_argument('--reuse-apt-from',type=Path,action='append',default=[])
+    p.add_argument('--reuse-signed-metadata-from',type=Path,action='append',default=[])
     p.add_argument('--network-rx-baseline',required=True,type=json.loads)
     args=p.parse_args(argv)
     if os.geteuid()==0:raise RuntimeError('refusing privileged fetch account')
@@ -13054,7 +13143,8 @@ def main(argv=None):
     stage=args.stage
     _NATIVE_STAGE=stage
     apt_reuse_sources = tuple(sorted(set(args.reuse_apt_from)))
-    for retained in apt_reuse_sources:
+    signed_metadata_sources = tuple(sorted(set(args.reuse_signed_metadata_from)))
+    for retained in (*apt_reuse_sources, *signed_metadata_sources):
         if (retained == stage or retained.parent != stage.parent or retained.is_symlink()
                 or not retained.is_dir() or (retained/'STAGING').is_symlink()
                 or not (retained/'STAGING').is_file()):
@@ -13069,7 +13159,18 @@ def main(argv=None):
     verified=set()
     if args.reuse_from is not None:
         verified=salvage_verified_stage(args.reuse_from,stage,conda_artifacts=_conda_abi_module().historical_artifacts(conda_lock), reuse_plans=False)
-    pool=Pool(stage, sealed_links=os.environ['GPT_TRACE_SEALED_CAS_LINKS'])
+    knowledge = Path(os.environ['GPT_TRACE_ACQUISITION_KNOWLEDGE'])
+    if knowledge != stage.parent/'knowledge' or knowledge.is_symlink() or not knowledge.is_dir():
+        raise RuntimeError('invalid broker-admitted acquisition knowledge')
+    for subdirectory in ('apt', 'objects'):
+        directory = knowledge / subdirectory
+        if (directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != os.geteuid()
+                or directory.stat().st_mode & 0o077):
+            raise RuntimeError('invalid broker-admitted acquisition cache')
+    pool=Pool(stage, sealed_links=os.environ['GPT_TRACE_SEALED_CAS_LINKS'],
+              knowledge_objects=knowledge/'objects'/'sha256')
+    pool.knowledge_objects.mkdir(exist_ok=True)
+    pool.apt_knowledge = knowledge/'apt'
     retained_urls = stage/'retained-urls.json'
     if retained_urls.exists():
         hints = json.loads(retained_urls.read_bytes())
@@ -13082,6 +13183,7 @@ def main(argv=None):
     pool.resume_from = args.reuse_from
     pool.checkpoint_sources = tuple(dict.fromkeys(path for path in (
         args.reuse_from, args.reuse_sealed_from, *reversed(apt_reuse_sources)) if path is not None))
+    pool.apt_metadata_sources = tuple(dict.fromkeys((*pool.checkpoint_sources, *signed_metadata_sources)))
     if args.reuse_sealed_from is not None:
         sealed = args.reuse_sealed_from
         if (sealed.parent != stage.parent or sealed == stage or sealed.is_symlink()
@@ -13526,7 +13628,7 @@ def main(argv=None):
                            +str(len(static_issues))+' issue(s); first: '+static_issues[0])
     pool.native_inputs = _metadata_apt_inputs(pool, closure, [golden_target, *transaction_targets.values()])
     for retained in pool.checkpoint_sources:
-        salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs)
+        salvage_pip_plans(retained, stage, verified, native_inputs=pool.native_inputs, available=pool.available)
     requests={result[0]:result[7] for result in static_results if result[7] is not None}
     native_metadata={}
     observations = {}

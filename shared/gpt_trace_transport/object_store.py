@@ -127,6 +127,65 @@ class ObjectStore:
             self._publish_checksum(algorithm, checksum, sha)
         return target
 
+    def retain_completed(self, corpus, *, producer_uid):
+        """Adopt completed SHA objects after the broker proves all writers stopped.
+
+        Names in an interrupted acquisition are not receipts. Verify the bytes
+        before admitting their inode to the root-owned immutable store. No
+        transaction manifest or operation ID is required for content identity.
+        """
+        corpus = Path(corpus)
+        if any(path.is_symlink() for path in (corpus, *corpus.parents)):
+            raise ValueError('unsafe retained acquisition corpus')
+        if not corpus.exists():
+            return set()
+        if not corpus.is_dir() or corpus.stat().st_uid not in (self.owner, producer_uid):
+            raise ValueError('untrusted retained acquisition corpus')
+        rejected = set()
+        for shard in sorted(corpus.iterdir()):
+            if (not re.fullmatch('[a-f0-9]{2}', shard.name) or shard.is_symlink()
+                    or not shard.is_dir() or shard.stat().st_uid not in (self.owner, producer_uid)):
+                raise ValueError('unsafe retained acquisition shard: ' + str(shard))
+            for source in sorted(shard.iterdir()):
+                sha = source.name
+                # Atomic writers may leave an uncommitted temporary file on
+                # interruption. It has no admitted content identity yet.
+                if source.name.startswith('.incoming-'):
+                    continue
+                if not SHA.fullmatch(sha) or sha[:2] != shard.name or source.is_symlink():
+                    raise ValueError('invalid retained content identity: ' + str(source))
+                info = source.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid not in (self.owner, producer_uid):
+                    raise ValueError('untrusted retained acquisition object: ' + str(source))
+                target = self._object_path(sha, create=False)
+                if target is not None and (target.exists() or target.is_symlink()):
+                    safe(target, immutable=True, owner=self.owner)
+                    # Canonical bytes were already admitted. The lookup that
+                    # consumes them rechecks their digest; no bulk rehash here.
+                    continue
+                checksums = content_digests(source, ('sha256', 'sha384', 'sha512'))
+                if checksums.pop('sha256') != sha:
+                    rejected.add(sha)
+                    continue
+                descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    opened = os.fstat(descriptor)
+                    signature = lambda value: (value.st_dev, value.st_ino, value.st_size,
+                                               value.st_mtime_ns, value.st_ctime_ns, value.st_uid, value.st_mode)
+                    if signature(opened) != signature(info):
+                        raise ValueError('retained acquisition object changed before sealing: ' + sha)
+                    if opened.st_uid != self.owner:
+                        os.fchown(descriptor, self.owner, os.getegid())
+                    os.fchmod(descriptor, 0o444)
+                    os.fsync(descriptor)
+                    named = source.lstat()
+                    if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
+                        raise ValueError('retained acquisition inode changed during sealing: ' + sha)
+                finally:
+                    os.close(descriptor)
+                self.publish(source, sha, size=info.st_size, checksums=tuple(checksums.items()))
+        return rejected
+
     def _publish_checksum(self, algorithm, checksum, sha):
         entry = self._entry(algorithm, checksum, create=True)
         if entry.exists() or entry.is_symlink():

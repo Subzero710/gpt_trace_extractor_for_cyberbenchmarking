@@ -1239,6 +1239,50 @@ def retained_dependency_stage(manager, pool_root, state, account, *, all_stages=
         return matches
     return max(matches, key=_retained_stage_score) if matches else None
 
+def _retained_apt_metadata_sources(manager, root, state):
+    """Locate historical signed bytes, not historical optimizer decisions."""
+    sources = set()
+    wanted = _salvage_identity(state['compatibility'])
+    for directory in manager.root.iterdir():
+        if not directory.is_dir() or directory.is_symlink() or SHA.fullmatch(directory.name) is None:
+            continue
+        latest = manager._read(directory.name)
+        histories = [latest] + [json.loads(safe(directory / f'attempt-{n:04d}.json').read_bytes())
+                                for n in range(1, latest['attempt'])]
+        for previous in histories:
+            if (previous['phase'] not in TERMINAL or _salvage_identity(previous['compatibility']) != wanted):
+                continue
+            if (previous['operation_id'] != directory.name
+                    or hashlib.sha256(canonical(previous['compatibility'])).hexdigest() != directory.name
+                    or previous['deployment'] != manager.deployment):
+                raise RuntimeError('invalid historical APT metadata journal')
+            if JobScope.members(previous) or manager._containers(previous):
+                raise RuntimeError('historical APT metadata still has active owners')
+            for field in ('exploration_candidate', 'exploration_donor', 'exploration_sealing'):
+                candidate = previous.get(field)
+                if candidate is None:
+                    continue
+                path = _candidate_path(root, previous, candidate)
+                if not path.exists():
+                    continue
+                if path.is_symlink() or not path.is_dir():
+                    raise RuntimeError('unsafe historical exploration candidate')
+                if path.stat().st_uid != 0 or path.stat().st_mode & 0o222:
+                    continue  # Unsealed stages are handled by retained_dependency_stage.
+                verify_published_inventory(path, previous, candidate['proof'])
+                sources.add(path)
+    return sources
+
+
+def _retain_acquisition_corpus(manager, root, account, stages):
+    store = ObjectStore(manager.base.parent)
+    corpora = [root / 'knowledge/objects/sha256', *(stage / 'objects/sha256' for stage in stages)]
+    for corpus in corpora:
+        rejected = store.retain_completed(corpus, producer_uid=account.pw_uid)
+        for sha in sorted(rejected):
+            print('[pool] retained unverified object, not admitted: ' + sha, flush=True)
+
+
 def verify_published_inventory(folder, state, proof):
     """Bind every reused publication to its durable byte and operation identity."""
     safe(folder, immutable=True, directory=True)
@@ -2586,6 +2630,10 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
     retained = tuple(sorted(set(retained_dependency_stage(manager, root, state, account, all_stages=True))
                             | set(previous_stages)))
     reuse = max(retained, key=_retained_stage_score) if retained else None
+    # All admitted stopped stages contribute content to one durable corpus,
+    # even if their exploration never produced a complete inventory.
+    _retain_acquisition_corpus(manager, root, account, retained)
+    apt_metadata_sources = tuple(sorted(_retained_apt_metadata_sources(manager, root, state)))
     source_program = manager.source_root / "scripts/superbench_pool.py"
     if source_program.is_symlink() or not source_program.is_file():
         raise RuntimeError("missing/untrusted download-only fetch worker")
@@ -2614,18 +2662,25 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
     retained_cas = (*retained, _exploration_objects(root, state))
     owner = {'operation_id': state['operation_id'], 'attempt': state['attempt'],
              'round': state.get('exploration_round', 0), 'uid': account.pw_uid}
-    with guest_broker.metadata_guest(manager, stage, source_root, account, owner=owner,
-                                     donor=donor, reuse=reuse, retained=retained_cas) as guest_env:
-        exitcode = _run_fetch_worker(manager, state, root, account, interpreter, source_root, program, stage, [
-            '--repo-root', str(source_root), '--stage', str(stage), '--operation-id', state['operation_id'],
-            *(['--reuse-from', str(reuse)] if reuse is not None else []),
-            *(['--reuse-sealed-from', str(donor[0])] if donor is not None else []),
-            *(value for retained_stage in retained for value in ('--reuse-apt-from', str(retained_stage))),
-        ], guest_env=guest_env)
+    try:
+        with guest_broker.metadata_guest(manager, stage, source_root, account, owner=owner,
+                                         donor=donor, reuse=reuse, retained=retained_cas) as guest_env:
+            exitcode = _run_fetch_worker(manager, state, root, account, interpreter, source_root, program, stage, [
+                '--repo-root', str(source_root), '--stage', str(stage), '--operation-id', state['operation_id'],
+                *(['--reuse-from', str(reuse)] if reuse is not None else []),
+                *(['--reuse-sealed-from', str(donor[0])] if donor is not None else []),
+                *(value for retained_stage in retained for value in ('--reuse-apt-from', str(retained_stage))),
+                *(value for retained_stage in apt_metadata_sources for value in ('--reuse-signed-metadata-from', str(retained_stage))),
+            ], guest_env=guest_env)
+    except BaseException:
+        if not any(member['pid'] != os.getpid() for member in JobScope.members(state)) and not manager._containers(state):
+            _retain_acquisition_corpus(manager, root, account, (stage,))
+        raise
     cleanup_timeout = _broker_cleanup_timeout(manager.source_root)
     cadence = _preparation_timeout(manager.source_root, 'progress_interval_seconds')
     if exitcode != 0:
         _kill_verified_fetch_descendants(state, cleanup_timeout, cadence)
+        _retain_acquisition_corpus(manager, root, account, (stage,))
         if exitcode == NATIVE_METADATA_EXIT_CODE:
             report_path = stage / 'metadata/target-metadata-native.json'
             if (report_path.is_symlink() or not report_path.is_file()
@@ -2643,6 +2698,7 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
     if any(member['pid'] != os.getpid() for member in JobScope.members(state)):
         _kill_verified_fetch_descendants(state, cleanup_timeout, cadence)
         raise RuntimeError('acquisition descendants remain; pool publication refused')
+    _retain_acquisition_corpus(manager, root, account, (stage,))
     remove_fetch_sources(source_root)
     inventory_path = stage / "inventory.json"
     if inventory_path.is_symlink() or not inventory_path.is_file():

@@ -23,6 +23,14 @@ pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
 
 
+class FixtureAptMetadata:
+    def keyring(self, destination, *, url, fingerprint, validate, acquire):
+        # These tests model the acquisition/solver orchestration. The real
+        # GPG and cache implementation has its own integration tests.
+        acquire(destination)
+
+
+
 def fixture_target(full_version="3.10.14", *, platform_tag="manylinux_2_17_x86_64"):
     model=pool._target_environment_module()
     major,minor,_=full_version.split(".")
@@ -645,6 +653,8 @@ class TestAcquisitionFallbacks(unittest.TestCase):
                 return 'Package: testpkg\nVersion: 1\nArchitecture: all\n'
             with patch.object(candidate, 'download', side_effect=network), \
                  patch.object(pool, 'invoke', side_effect=commands), \
+                 patch.object(pool, '_apt_metadata_cache', return_value=FixtureAptMetadata()), \
+                 patch.object(pool, '_prepare_signed_apt_indexes'), \
                  patch.object(pool, '_run_apt_downloads', side_effect=apt_commands), \
                  patch.object(pool, '_apt_simulate', return_value={'testpkg': '1'}), \
                  patch.object(pool, '_apt_historical_sources') as historical, \
@@ -742,6 +752,11 @@ class TestAcquisitionFallbacks(unittest.TestCase):
                         self.assertIn('--no-remove', args)
                         for name, version in combined.items():
                             (stage / 'apt/archives' / (name + '.deb')).write_bytes((name+'='+version).encode())
+                def prepare_indexes(_pool, _apt, uri, suite, *args):
+                    extra = suite in {row['suite'] for row in historical}
+                    calls.append(('indexes', suite))
+                    if mode == 'update-error' and not extra:
+                        raise subprocess.CalledProcessError(100, ['signed-index'], output='E: Failed to fetch index')
                 def dpkg(args, **kwargs):
                     if args[0]=='dpkg-query':return golden
                     if args[0]=='apt-cache':
@@ -754,6 +769,8 @@ class TestAcquisitionFallbacks(unittest.TestCase):
                     return 'Package: '+name+'\nVersion: '+combined[name]+'\nArchitecture: all\n'
                 with patch.object(candidate, 'download', side_effect=download), \
                      patch.object(pool, 'invoke', side_effect=gpg), \
+                     patch.object(pool, '_apt_metadata_cache', return_value=FixtureAptMetadata()), \
+                     patch.object(pool, '_prepare_signed_apt_indexes', side_effect=prepare_indexes), \
                      patch.object(pool, '_run_apt_downloads', side_effect=transfer), \
                      patch.object(pool, '_apt_simulate', side_effect=simulate), \
                      patch.object(pool.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
@@ -777,8 +794,9 @@ class TestAcquisitionFallbacks(unittest.TestCase):
                 self.assertEqual([call for call in calls if call[0] == 'simulate'],
                                  [('simulate', True, requested)])
                 self.assertEqual([call for call in calls if call[0] == 'transfer'],
-                                 [('transfer', False, 'update'), ('transfer', True, 'update'),
-                                  ('transfer', True, 'install')])
+                                 [('transfer', True, 'install')])
+                self.assertEqual([call[1] for call in calls if call[0] == 'indexes'],
+                                 ['kali-last-snapshot', *[row['suite'] for row in historical]])
                 preferences = (stage / 'apt/preferences-historical').read_text()
                 for row in historical:
                     self.assertIn('Pin: release n='+row['suite']+'\nPin-Priority: 1', preferences)
@@ -866,7 +884,8 @@ class TestNativeHistoricalProviders(unittest.TestCase):
                  patch.object(pool, 'invoke', side_effect=lambda args, **kw: 'pub:::::::::\nfpr:::::::::' + key_paths[args[-1]] + ':\n'), \
                  patch.object(pool, '_native_requirements_module', return_value=module), \
                  patch.object(pool, '_native_request_batch', return_value={'requirements': {identity: paths}, 'optional': []}), \
-                 patch.object(pool, '_run_apt_downloads', side_effect=lambda args: calls.append(('update', any('sources-historical.list' in v for v in args)))), \
+                 patch.object(pool, '_apt_metadata_cache', return_value=FixtureAptMetadata()), \
+                 patch.object(pool, '_prepare_signed_apt_indexes', side_effect=lambda _pool, _apt, uri, suite, *args: calls.append(('indexes', suite))), \
                  patch.object(pool, '_verify_golden_dpkg_inventory'), \
                  patch.object(pool, '_signed_contents_matches', side_effect=scan), \
                  patch.object(pool, '_apt_missing_roots', return_value=set()), \
@@ -878,7 +897,8 @@ class TestNativeHistoricalProviders(unittest.TestCase):
                  patch.object(pool, '__file__', str(stage/'scripts/superbench_pool.py')):
                 (stage/'metadata').mkdir()
                 pool.apt_closure(candidate, {'native'}, native_requests={identity: paths})
-            self.assertEqual(calls, [('update', False), ('scan', 'kali-last-snapshot'), ('update', True)]
+            self.assertEqual(calls, [('indexes', 'kali-last-snapshot'), ('scan', 'kali-last-snapshot')]
+                             + [('indexes', row['suite']) for row in historical]
                              + [('scan', row['suite']) for row in historical] + [('transaction', None), ('private', None)])
             result = json.loads((stage/'metadata/apt-closure.json').read_text())
             self.assertEqual(result['native_discovery']['providers'][identity]['package'], 'legacy-runtime')

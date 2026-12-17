@@ -662,7 +662,11 @@ def authenticated_release(ring, path, fingerprint):
                              '--output', '-', str(path)], capture_output=True)
     status = [line.split()[1:] for line in result.stderr.decode('utf-8', errors='replace').splitlines()
               if line.startswith('[GNUPG:] ')]
+    # VALIDSIG hash algorithm identifiers 8, 9 and 10 are SHA-256/384/512.
+    # The standalone metadata path must not admit a signature APT rejects for
+    # using a weak digest.
     valid = [row for row in status if row[0] == 'VALIDSIG' and len(row) >= 11
+             and row[8] in {'8', '9', '10'}
              and (row[1] == fingerprint or row[-1] == fingerprint)]
     unknown = {row[1] for row in status if row[0] == 'NO_PUBKEY' and len(row) == 2}
     invalid = [row for row in status if row[0] in {'BADSIG', 'EXPSIG', 'EXPKEYSIG', 'REVKEYSIG',

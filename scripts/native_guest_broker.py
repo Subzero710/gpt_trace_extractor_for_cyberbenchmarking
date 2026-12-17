@@ -77,7 +77,9 @@ class SealedCasLinks:
         if (not parts or relative.is_absolute() or '..' in parts or relative.as_posix() != raw
                 or not (parts[0].startswith('.native-pip-') or parts[0] == 'downloads' or parts[0] == 'objects'
                         or (len(parts) == 3 and parts[0] == 'apt' and parts[1] in {'archives', 'isolated'}
-                            and parts[-1].endswith('.deb')))):
+                            and parts[-1].endswith('.deb'))
+                        or (len(parts) == 3 and parts[:2] == ('apt', 'lists')
+                            and parts[-1].endswith(('_InRelease', '_Packages'))))):
             raise ValueError('sealed CAS link destination is outside acquisition scratch')
         source = _open_dir(self.stage, ('objects', 'sha256', sha[:2]))
         try:
@@ -253,7 +255,7 @@ def seed_sealed_cas(stage, donor, inventory, account, store, *, seed_git=True):
 
 @contextlib.contextmanager
 def metadata_guest(manager, stage, source, account, *, owner, donor=None, reuse=None, retained=()):
-    from gpt_trace_transport.local_templates import safe
+    from gpt_trace_transport.local_templates import safe, sync_directory
     from gpt_trace_transport.object_store import ObjectStore
     root = Path(manager.source_root)
     controls = tomllib.loads((root / 'config/preparation.toml').read_text())
@@ -265,6 +267,34 @@ def metadata_guest(manager, stage, source, account, *, owner, donor=None, reuse=
         raise RuntimeError('invalid target metadata guest supervision controls')
     builder = _load(root / 'scripts/build_local_templates.py', 'native_guest_builder')
     transport = _load(source / 'scripts/native_guest_execution.py', 'native_guest_transport')
+    # This namespace is independent of every operation/attempt. Its contents
+    # are worker-owned hints and bytes, never root-trusted publication proofs.
+    knowledge = stage.parent / 'knowledge'
+    try:
+        knowledge.mkdir(mode=0o750)
+        os.chown(knowledge, 0, account.pw_gid)
+        knowledge.chmod(0o750)
+    except FileExistsError:
+        pass
+    if (knowledge.is_symlink() or not knowledge.is_dir()
+            or knowledge.stat().st_uid != 0 or knowledge.stat().st_gid != account.pw_gid
+            or stat.S_IMODE(knowledge.stat().st_mode) != 0o750):
+        raise RuntimeError('untrusted persistent acquisition knowledge directory')
+    for subdirectory in ('apt', 'objects'):
+        cache = knowledge / subdirectory
+        try:
+            cache.mkdir(mode=0o700)
+            os.chown(cache, account.pw_uid, account.pw_gid)
+            cache.chmod(0o700)
+        except FileExistsError:
+            pass
+        if (cache.is_symlink() or not cache.is_dir()
+                or cache.stat().st_uid != account.pw_uid
+                or cache.stat().st_gid != account.pw_gid
+                or stat.S_IMODE(cache.stat().st_mode) != 0o700):
+            raise RuntimeError('untrusted persistent acquisition cache directory')
+    sync_directory(knowledge)
+    sync_directory(knowledge.parent)
     stage.mkdir(mode=0o700)
     os.chown(stage, account.pw_uid, account.pw_gid)
     marker = stage / 'STAGING'
@@ -274,7 +304,6 @@ def metadata_guest(manager, stage, source, account, *, owner, donor=None, reuse=
         stream.write('Uncommitted, verified-resumable dependency acquisition.\n')
         stream.flush()
         os.fsync(stream.fileno())
-    from gpt_trace_transport.local_templates import sync_directory
     sync_directory(stage)
     sync_directory(stage.parent)
     if donor is not None:
@@ -401,7 +430,8 @@ except KeyError:
                 links = SealedCasLinks(link_path, stage, account, cleanup, store)
                 yield {'GPT_TRACE_NATIVE_GUEST_AGENT': str(agent_path), 'GPT_TRACE_NATIVE_GUEST_UID': str(account.pw_uid),
                        'GPT_TRACE_NATIVE_GUEST_GID': str(account.pw_gid), 'GPT_TRACE_NATIVE_GUEST_LOCAL': local,
-                       'GPT_TRACE_SEALED_CAS_LINKS': str(link_path)}
+                       'GPT_TRACE_SEALED_CAS_LINKS': str(link_path),
+                       'GPT_TRACE_ACQUISITION_KNOWLEDGE': str(knowledge)}
             finally:
                 try:
                     if process.poll() is None:
