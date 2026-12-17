@@ -74,7 +74,8 @@ def native_runtime(tmp_path):
     active = set()
 
     @contextlib.contextmanager
-    def observe(label, *, limit=None):
+    def observe(label, *, limit=None, supervised=False):
+        assert isinstance(supervised, bool)
         token = object()
         active.add(token)
         try:
