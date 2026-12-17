@@ -80,6 +80,48 @@ def test_real_import_certificate_resolves_exact_installed_provider(installed_con
         runtime['verify_native_loading_certificate'](prefix, certificate, directory=tmp_path/'aliases')
 
 
+@pytest.mark.parametrize('variant', ['foreign', 'generic', 'symlink'])
+def test_shadowed_extension_variant_is_not_a_target_entrypoint(installed_context, tmp_path, variant):
+    runtime, prefix, evidence, root, provider = installed_context
+    alternate = root.with_name('_native.so' if variant == 'generic' else
+                               '_native.cpython-35m-x86_64-linux-gnu.so')
+    if variant == 'symlink':
+        root.rename(alternate)
+        root.symlink_to(alternate.name)
+    else:
+        shutil.copyfile(root, alternate)
+    evidence['distributions']['consumer'].insert(0, str(alternate))
+    assert runtime['_elf_exports_python_module'](alternate)
+    if variant != 'generic':
+        assert not runtime['_native_loading_module'](alternate, evidence)
+    result = runtime['certify_native_loading'](prefix, selected={'consumer'}, budget=5)
+    relative = root.relative_to(prefix).as_posix()
+    assert set(result['roots']) == {relative}
+    option, = result['alternatives']
+    assert option['bindings'][provider.name]['path'] == provider.relative_to(prefix).as_posix()
+    certificate = {'schema': 1, 'roots': result['roots'], **option}
+    runtime['verify_native_loading_certificate'](prefix, certificate, directory=tmp_path/'aliases')
+    assert alternate.read_bytes() == root.read_bytes()
+
+
+def test_foreign_extension_without_admitted_target_variant_is_not_ignored(installed_context):
+    runtime, prefix, evidence, root, _ = installed_context
+    foreign = root.with_name('_native.cpython-35m-x86_64-linux-gnu.so')
+    root.rename(foreign)
+    evidence['distributions']['consumer'] = [str(foreign)]
+    with pytest.raises(RuntimeError, match='native extension has no unique import identity'):
+        runtime['certify_native_loading'](prefix, selected={'consumer'}, budget=5)
+
+
+def test_foreign_extension_with_unowned_target_variant_is_not_ignored(installed_context):
+    runtime, prefix, evidence, root, _ = installed_context
+    foreign = root.with_name('_native.cpython-35m-x86_64-linux-gnu.so')
+    shutil.copyfile(root, foreign)
+    evidence['distributions']['consumer'] = [str(foreign)]
+    with pytest.raises(RuntimeError, match='native extension has no unique import identity'):
+        runtime['certify_native_loading'](prefix, selected={'consumer'}, budget=5)
+
+
 def test_real_import_initialization_is_not_an_apt_requirement(installed_context):
     runtime, prefix, evidence, root, provider = installed_context
     (root.parent/'__init__.py').write_text('import ctypes\nfrom pathlib import Path\nctypes.CDLL(str(Path(__file__).parent.parent / '+repr(provider.relative_to(root.parent.parent).as_posix())+'))\n')

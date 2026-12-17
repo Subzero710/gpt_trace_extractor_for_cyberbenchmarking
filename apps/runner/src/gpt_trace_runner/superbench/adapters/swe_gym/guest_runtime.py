@@ -2989,15 +2989,20 @@ def _elf_program(path):
                 'interpreter': interpreter, 'dynamic': dynamic}
 
 
-def _elf_exports_python_module(path):
+def _elf_python_initializers(path):
     output = run('readelf', '--dyn-syms', '--wide', str(path)).decode(errors='strict')
+    names = set()
     for line in output.splitlines():
         fields = line.split()
         if (len(fields) >= 8 and fields[0].endswith(':') and fields[0][:-1].isdigit()
                 and fields[4] in ('GLOBAL', 'WEAK') and fields[6] != 'UND'
                 and fields[7].startswith('PyInit_')):
-            return True
-    return False
+            names.add(fields[7].removeprefix('PyInit_'))
+    return names
+
+
+def _elf_exports_python_module(path):
+    return bool(_elf_python_initializers(path))
 
 
 class NativeELFRelocationError(RuntimeError):
@@ -3151,6 +3156,35 @@ def _native_loading_module(path, evidence):
                     names.add('.'.join(parts))
                 break
     return sorted(names)
+
+
+def _native_extension_shadowed(prefix, path, initializers, evidence, owned, target_abi):
+    """Identify a non-selected filename variant of an owned Python module.
+
+    FileFinder tries the interpreter's extension suffixes in order. A wheel
+    can contain several ABI variants of the same module. Only the first
+    existing target filename is an independent ordinary import entrypoint.
+    An unowned, ambiguous or invalid selected member cannot justify omitting
+    another file. Explicit path-based loads remain outside this root model.
+    """
+    if len(initializers) != 1:
+        return False
+    name, = initializers
+    if not name.isidentifier() or not path.name.startswith(name + '.'):
+        return False
+    for suffix in evidence['extension_suffixes']:
+        candidate = path.with_name(name + suffix)
+        if not candidate.is_file():
+            continue
+        if (candidate == path or candidate not in owned
+                or not candidate.resolve(strict=True).is_relative_to(prefix)
+                or len(_native_loading_module(candidate, evidence)) != 1):
+            return False
+        elf = _elf_program(candidate)
+        return bool(elf and elf['dynamic'] and elf['kind'] == 3
+                    and not elf['interpreter'] and elf['abi'] == target_abi
+                    and _elf_python_initializers(candidate) == initializers)
+    return False
 
 
 def _native_loading_probe(python, env, root, module, providers):
@@ -3566,6 +3600,7 @@ def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=No
                                  for path in directory.iterdir() if path.is_file()]
     for name, files in sorted(groups.items()):
         roots = []
+        owned = {Path(raw) for raw in files}
         with _template_operation('elf-package-inventory'):
             for raw in files:
                 path = Path(raw)
@@ -3577,18 +3612,29 @@ def verify_native_elf(prefix, *, selected=None, scope=None, relocation_errors=No
                 actual = path.resolve(strict=True)
                 if actual in seen or not actual.is_relative_to(prefix):
                     continue
-                seen.add(actual)
                 row = _elf_program(actual)
                 if row is None or not row['dynamic'] or row['abi'] != root['abi']:
+                    seen.add(actual)
                     continue
                 roots.append((path, row))
         for path, row in roots:
+            actual = path.resolve(strict=True)
+            if actual in seen:
+                continue
             if row['interpreter'] and path.parent in paths:
+                seen.add(actual)
                 if Path(row['interpreter']).resolve() != Path(root['interpreter']).resolve():
                     raise RuntimeError('installed executable selects a different ELF interpreter: ' + str(path))
                 observations.update(probe(path))
-            elif row['kind'] == 3 and not row['interpreter'] and _elf_exports_python_module(path):
-                if path.resolve(strict=True) not in certified:
+            elif row['kind'] == 3 and not row['interpreter']:
+                initializers = _elf_python_initializers(path)
+                if not initializers:
+                    seen.add(actual)
+                    continue
+                if _native_extension_shadowed(prefix, path, initializers, evidence, owned, root['abi']):
+                    continue
+                seen.add(actual)
+                if actual not in certified:
                     observations.update(probe(python, extension=path))
     return _private_os_tools()['scoped_native_requirements'](observations, scope)
 
