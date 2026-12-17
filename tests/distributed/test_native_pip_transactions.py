@@ -133,7 +133,7 @@ def test_real_offline_pip_replay_preserves_satisfied_versions_and_observes_repla
         pool._native_replay_install_receipt(report, wheelhouse, packages, receipts[2]['after'])
 
 
-def test_guest_distinguishes_resolution_rejection_from_execution_failure(tmp_path):
+def test_guest_distinguishes_resolution_rejection_from_execution_failure(tmp_path, capsys):
     import contextlib
     import sys
 
@@ -148,9 +148,11 @@ def test_guest_distinguishes_resolution_rejection_from_execution_failure(tmp_pat
     wheelhouse.mkdir()
     transport = pool._native_guest_module()
     active = set()
+    observed = []
 
     @contextlib.contextmanager
-    def observe(label, *, limit=None):
+    def observe(label, *, limit=None, supervised=False):
+        observed.append((label, supervised))
         token = object()
         active.add(token)
         try:
@@ -193,3 +195,10 @@ def test_guest_distinguishes_resolution_rejection_from_execution_failure(tmp_pat
     assert not isinstance(error.value, transport.NativePipTransactionRejected)
     assert not active
     assert all(process.poll() == 0 for process in client.agent.children.values())
+    assert any(label.startswith('guest: Pip main process') and supervised for label, supervised in observed)
+    evidence = capsys.readouterr().err
+    assert 'target command evidence:' in evidence
+    assert 'operations.jsonl:' in evidence
+    assert 'output.log:' in evidence
+    assert 'fixture-absent==1' in evidence
+    assert not list(exchange.glob('guest-command-*'))

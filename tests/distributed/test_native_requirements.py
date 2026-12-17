@@ -683,7 +683,7 @@ def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
         return [wheels[requirement] for requirement in requirements]
     active = set()
     @contextlib.contextmanager
-    def observe(label, *, limit=None):
+    def observe(label, *, limit=None, supervised=False):
         token = object(); active.add(token)
         try: yield
         finally: active.remove(token)
@@ -919,3 +919,93 @@ def test_native_metadata_exception_is_preserved_across_worker_entry(tmp_path, mo
     assert failure.value.code == transport.NATIVE_METADATA_EXIT_CODE
     assert json.loads((stage/'metadata/target-metadata-native.json').read_bytes()) == {
         'requirements': requirements, 'optional': [identity]}
+
+
+def _observed_pip_fixture(tmp_path, monkeypatch, *, limit, delay):
+    import contextlib
+    import os
+    import sys
+    import time
+
+    monkeypatch.setattr(pool, '_operation_timeout', lambda: limit)
+    monkeypatch.setattr(pool, '_native_pip_stall_timeout', lambda: limit)
+    monkeypatch.setattr(pool, '_conda_progress_interval', lambda: 0.05)
+    # Slow the real installer inside the observed boundary. It continues to
+    # emit output and never starts a subprocess, reproducing the watchdog gap.
+    injection = f'''\n_original_fixture_install = InstallRequirement.install
+
+def _slow_fixture_install(self, *args, **kwargs):
+    deadline = time.monotonic() + {delay!r}
+    while time.monotonic() < deadline:
+        print('fixture installer working', flush=True)
+        time.sleep(0.05)
+    return _original_fixture_install(self, *args, **kwargs)
+
+InstallRequirement.install = _slow_fixture_install
+'''
+    marker = "for method in ('install', 'uninstall'):"
+    launcher = pool._NATIVE_PIP_OPERATION_LAUNCHER
+    assert launcher.count(marker) == 1
+    monkeypatch.setattr(pool, '_NATIVE_PIP_OPERATION_LAUNCHER', launcher.replace(marker, injection + marker))
+    observed = []
+
+    @contextlib.contextmanager
+    def operation(label, **kwargs):
+        started = time.monotonic()
+        try:
+            yield
+        except BaseException:
+            observed.append((label, 'failed', time.monotonic() - started))
+            raise
+        else:
+            observed.append((label, 'end', time.monotonic() - started))
+
+    monkeypatch.setattr(pool, '_registered_operation', operation)
+    diagnostics = tmp_path / 'diagnostics'
+    diagnostics.mkdir()
+    runtime = {'root': tmp_path, '_diagnostic_directory': diagnostics,
+               '_pip_byte_progress': pool._NativePipByteProgress(1), 'env': {
+        **os.environ, 'PIP_CONFIG_FILE': '/dev/null', 'PIP_DISABLE_PIP_VERSION_CHECK': '1',
+        'PIP_NO_INDEX': '1', 'PIP_NO_INPUT': '1'}}
+    wheels = []
+    for name in ('fixture_observed_a', 'fixture_observed_b'):
+        path = tmp_path / (name + '-1-py3-none-any.whl')
+        write_fixture_wheel(path, name, '1', payload=b'VALUE = 1\n')
+        wheels.append(str(path))
+    command = [sys.executable, '-m', 'pip', 'install', '--no-index', '--no-deps',
+               '--ignore-installed', '--no-compile', '--target', str(tmp_path / 'target'), *wheels]
+    return command, runtime, diagnostics, observed
+
+
+def test_pip_main_process_has_independent_distribution_deadlines(tmp_path, monkeypatch):
+    import time
+    command, runtime, diagnostics, observed = _observed_pip_fixture(tmp_path, monkeypatch, limit=3, delay=1.8)
+    started = time.monotonic()
+    pool._native_run(command, runtime)
+    assert time.monotonic() - started > 3
+    trace, = diagnostics.glob('pip-trace-*')
+    ledger = [json.loads(line) for line in (trace / 'operations.jsonl').read_text().splitlines()]
+    names = {event['name'] for event in ledger if event['event'] == 'begin'}
+    assert len(names) == 2
+    for name in names:
+        assert any(label.startswith('Pip install ' + name + ' ') and status == 'end'
+                   for label, status, _ in observed)
+        assert any(event['event'] == 'end' and event['name'] == name for event in ledger)
+    assert (tmp_path / 'target' / 'fixture_observed_a' / '__init__.py').is_file()
+    assert (tmp_path / 'target' / 'fixture_observed_b' / '__init__.py').is_file()
+
+
+def test_pip_main_timeout_identifies_distribution_and_retains_stack(tmp_path, monkeypatch):
+    command, runtime, diagnostics, observed = _observed_pip_fixture(tmp_path, monkeypatch, limit=2, delay=10)
+    with pytest.raises(TimeoutError, match=r'Pip install fixture[-_]observed[-_][ab] .*exceeded elementary deadline'):
+        pool._native_run(command, runtime)
+    trace, = diagnostics.glob('pip-trace-*')
+    timeout = json.loads((trace / 'timeout.json').read_bytes())
+    assert timeout['timeout'] == 'pip-main'
+    assert timeout['pip_operation']['method'] == 'install'
+    assert timeout['pip_operation']['name'].replace('-', '_') in {'fixture_observed_a', 'fixture_observed_b'}
+    assert 'fixture installer working' in (trace / 'output.log').read_text()
+    assert '_slow_fixture_install' in (trace / 'stacks.log').read_text()
+    assert any(label.startswith('Pip install ') and status == 'failed' for label, status, _ in observed)
+    ledger = [json.loads(line) for line in (trace / 'operations.jsonl').read_text().splitlines()]
+    assert ledger[-1]['event'] == 'begin'

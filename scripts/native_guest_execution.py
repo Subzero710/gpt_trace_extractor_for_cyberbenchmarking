@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import importlib.util
 import json
 import os
@@ -188,6 +189,7 @@ class NativeGuestClient:
             archive_sequence = 0
             pid = None
             reaped = False
+            succeeded = False
             result_path = job / 'result.json'
             event_path = job / 'events.jsonl'
 
@@ -207,7 +209,11 @@ class NativeGuestClient:
                     if event['event'] == 'begin':
                         if identity in active or not 1 <= event['limit'] <= self.limit:
                             raise RuntimeError('invalid target metadata operation')
-                        scope = self.operation('guest: ' + event['label'], limit=event['limit'])
+                        # The guest owns the elapsed budget of supervised children.
+                        # Give the broker its existing cleanup allowance, without
+                        # extending the elementary operation or accepting late success.
+                        scope = self.operation('guest: ' + event['label'], limit=event['limit'],
+                                               supervised=event['supervised'])
                         scope.__enter__()
                         active[identity] = scope
                     elif event['event'] in {'end', 'failed'} and identity in active:
@@ -255,6 +261,7 @@ class NativeGuestClient:
                                 raise RuntimeError('target metadata command has incomplete operation evidence: ' + repr(status))
                             result = json.loads(result_path.read_bytes())
                             if result.get('ok') is True:
+                                succeeded = True
                                 if 'git_clone_evidence' in result:
                                     runtime['_native_git_clone_evidence'] = result['git_clone_evidence']
                                 if capture_build_requirements:
@@ -297,9 +304,53 @@ class NativeGuestClient:
                                     time.sleep(self.cadence)
                 finally:
                     _log_git_failure(job / 'git-failure.json')
+                    _log_pip_evidence(job, succeeded=succeeded, request=request)
                     for scope in active.values():
                         error = RuntimeError('target metadata command aborted')
                         scope.__exit__(type(error), error, None)
+
+
+def _log_pip_evidence(job, *, succeeded, request):
+    """Export evidence before the exchange directory is removed, including failures."""
+    def read(path, *, ledger=False):
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('unsafe Pip trace file')
+            # Bound data crossing the unprivileged guest exchange, just as
+            # Git evidence is bounded. An oversized trace is explicitly marked.
+            limit = 8 * 1024 * 1024 if ledger else 65536
+            if info.st_size > limit:
+                print('[pool] diagnostic tail only: ' + str(path.name), file=sys.stderr, flush=True)
+                stream.seek(info.st_size - limit)
+            raw = stream.read(limit)
+        return raw.decode(errors='replace')
+
+    try:
+        directories = sorted(job.glob('pip-trace-*'))
+        if directories or not succeeded:
+            print('[pool] target command evidence: ' + json.dumps({
+                'job': job.name, 'context': request['context'], 'argv': request['argv'],
+                'succeeded': succeeded}, sort_keys=True), file=sys.stderr, flush=True)
+        if not succeeded:
+            stack = read(job / 'guest-stack.log')
+            if stack:
+                print('[pool] guest Python stack:\n' + stack, file=sys.stderr, flush=True)
+        files = ('operations.jsonl',) if succeeded else ('operations.jsonl', 'output.log', 'stacks.log', 'timeout.json')
+        for directory in directories:
+            if directory.is_symlink() or not directory.is_dir():
+                raise ValueError('unsafe Pip trace directory')
+            for name in files:
+                value = read(directory / name, ledger=name == 'operations.jsonl')
+                if value:
+                    print('[pool] Pip evidence ' + job.name + '/' + directory.name + '/' + name + ':\n'
+                          + value, file=sys.stderr, flush=True)
+    except (OSError, ValueError) as exc:
+        print('[pool] Pip evidence could not be exported: ' + str(exc), file=sys.stderr, flush=True)
 
 
 def _log_git_failure(path):
@@ -345,7 +396,8 @@ def execute(job):
     runtime = {'root': Path(request['root']), 'env': request['env'], 'guest_local': local,
                '_native_source_context': request['context'], '_guest_execution': True,
                '_native_git_clone_evidence': request.get('git_clone_evidence'),
-               '_native_git_failure_sink': lambda value: atomic_json(job / 'git-failure.json', value)}
+               '_native_git_failure_sink': lambda value: atomic_json(job / 'git-failure.json', value),
+               '_diagnostic_directory': job}
     sequence = 0
     def resolve(requirements):
         nonlocal sequence
@@ -375,7 +427,15 @@ def execute(job):
             return result
         runtime['_conda_archive_resolver'] = resolve_archives
     result = {'ok': False}
+    # This file is on the shared exchange, not in the disposable QCOW2.
+    # Sample before the outer watchdog can destroy the VM even if the host
+    # worker is killed before it can request guest cancellation. Diagnostic
+    # samples never enter the operation or progress channels.
+    stack_stream = (job / 'guest-stack.log').open('xb', buffering=0)
+    warning = min(pool._operation_timeout(), pool._unregistered_work_timeout()) * 0.8
+    faulthandler.dump_traceback_later(warning, repeat=True, file=stack_stream)
     def canceled(_signum, _frame):
+        faulthandler.dump_traceback(file=stack_stream, all_threads=True)
         raise InterruptedError('target metadata command canceled')
     signal.signal(signal.SIGTERM, canceled)
     runtime_module = _load(adapter / 'guest_runtime.py', 'native_guest_runtime')
@@ -505,6 +565,8 @@ def execute(job):
                     result.pop('native_pip_exit_code', None)
                     result['error'] += '; native diagnostics: ' + str(diagnostic)
     finally:
+        faulthandler.cancel_dump_traceback_later()
+        stack_stream.close()
         os.close(events)
         atomic_json(job / 'result.json', result)
 

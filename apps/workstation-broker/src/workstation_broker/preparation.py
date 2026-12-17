@@ -2873,7 +2873,23 @@ def _run_fetch_worker(manager, state, root, account, interpreter, source_root, p
                 descendants = {stamp['pid'] for stamp in JobScope.members(state)}
                 watch.inspect(idle_limit=idle_limit, descendants=descendants)
                 next_check = time.monotonic() + cadence
-        except BaseException:
+        except BaseException as failure:
+            if child.poll() is None and isinstance(failure, TimeoutError):
+                # The worker's signal handler dumps all Python threads to the
+                # existing durable attempt log. Check it is installed before
+                # signaling; the cleanup window is not a new work deadline.
+                try:
+                    status = (PROC / str(child.pid) / 'status').read_text()
+                    caught = next(line.split(':', 1)[1] for line in status.splitlines()
+                                  if line.startswith('SigCgt:'))
+                    if int(caught, 16) & (1 << (signal.SIGUSR1 - 1)):
+                        child.send_signal(signal.SIGUSR1)
+                        try:
+                            child.wait(timeout=min(cadence, cleanup_timeout))
+                        except subprocess.TimeoutExpired:
+                            pass
+                except (OSError, StopIteration, ValueError) as diagnostic:
+                    print('[pool] acquisition stack request failed: ' + str(diagnostic), file=sys.stderr, flush=True)
             if child.poll() is None:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)

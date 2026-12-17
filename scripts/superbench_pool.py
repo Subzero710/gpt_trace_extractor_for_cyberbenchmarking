@@ -7688,6 +7688,130 @@ def _source_compilation_error(line):
     ))
 
 
+# Observe the real target Pip API without changing its resolution, install order,
+# build flags or wheel contents. The trace is private to the launcher process.
+_NATIVE_PIP_OPERATION_LAUNCHER = r"""
+import faulthandler
+import functools
+import json
+import os
+import signal
+import sys
+import time
+
+trace_fd, stack_fd = map(int, sys.argv[1:3])
+sys.argv = [sys.argv[0], *sys.argv[3:]]
+for fd in (trace_fd, stack_fd):
+    os.set_inheritable(fd, False)
+stack_stream = os.fdopen(stack_fd, 'wb', buffering=0)
+faulthandler.register(signal.SIGUSR1, file=stack_stream, all_threads=True)
+if sys.path and sys.path[0] in ('', os.getcwd()):
+    sys.path.pop(0)
+
+def emit(event, **fields):
+    data = json.dumps(dict(event=event, at=time.monotonic(), **fields),
+                      separators=(',', ':')).encode() + b'\n'
+    if os.write(trace_fd, data) != len(data):
+        raise RuntimeError('incomplete Pip operation trace')
+    os.fsync(trace_fd)
+
+emit('ready')
+from pip._internal.req.req_install import InstallRequirement
+
+def observe(method):
+    original = getattr(InstallRequirement, method)
+    @functools.wraps(original)
+    def run(self, *args, **kwargs):
+        name = self.name
+        if not isinstance(name, str) or not name:
+            raise RuntimeError('Pip distribution operation lacks its name')
+        archive = getattr(self, 'local_file_path', None)
+        emit('begin', method=method, name=name,
+             archive=os.path.basename(archive) if archive else None)
+        try:
+            result = original(self, *args, **kwargs)
+        except BaseException:
+            emit('failed', method=method, name=name)
+            raise
+        emit('end', method=method, name=name)
+        return result
+    setattr(InstallRequirement, method, run)
+
+for method in ('install', 'uninstall'):
+    observe(method)
+"""
+
+_NATIVE_PIP_MAIN = r"""
+from pip._internal.cli.main import main
+sys.argv = ['pip', *sys.argv[1:]]
+raise SystemExit(main())
+"""
+
+
+class _PipMainTrace:
+    """Consume actual distribution boundaries, not stdout or timer heartbeats."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.offset = 0
+        self.pending = b''
+        self.ready = False
+        self.current = None
+        self.changed = None
+
+    def drain(self):
+        first = None
+        with self.path.open('rb') as stream:
+            stream.seek(self.offset)
+            self.pending += stream.read()
+            self.offset = stream.tell()
+        while b'\n' in self.pending:
+            line, self.pending = self.pending.split(b'\n', 1)
+            event = json.loads(line)
+            at = event['at']
+            if (type(at) not in (int, float) or not 0 <= at <= time.monotonic()
+                    or (self.changed is not None and at < self.changed)):
+                raise RuntimeError('invalid Pip operation trace clock')
+            kind = event['event']
+            if kind == 'ready' and not self.ready and self.current is None:
+                self.ready = True
+            elif kind == 'begin' and self.ready and self.current is None:
+                if (event['method'] not in ('install', 'uninstall')
+                        or not isinstance(event['name'], str) or not event['name']):
+                    raise RuntimeError('invalid Pip distribution operation')
+                self.current = event
+            elif (kind in ('end', 'failed') and self.current is not None
+                    and all(event[key] == self.current[key] for key in ('method', 'name'))):
+                self.current = None
+            else:
+                raise RuntimeError('unbalanced Pip distribution operation trace')
+            if first is None:
+                first = at
+            self.changed = at
+        return first
+
+    def label(self):
+        if self.current is None:
+            return 'Pip main process (outside distribution operation)'
+        row = self.current
+        return ('Pip ' + row['method'] + ' ' + row['name']
+                + (' archive=' + row['archive'] if row['archive'] else ''))[:350]
+
+
+def _dump_pip_stack(process, trace, path, *, wait=0):
+    # Only signal the exact child that has acknowledged handler installation.
+    if not trace.ready or process.poll() is not None:
+        return
+    before = path.stat().st_size
+    try:
+        process.send_signal(signal.SIGUSR1)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + wait
+    while (process.poll() is None and path.stat().st_size == before
+           and time.monotonic() < deadline):
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+
 def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=False):
     cadence = _conda_progress_interval()
     limit = _operation_timeout()
@@ -7716,24 +7840,40 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
     source_build = (metadata_build and command[1:4] == ['-m', 'pip', 'wheel']
                     and isinstance(source_context, dict) and source_context.get('kind') == 'pypi-build-sdist')
     compiler_rejection = None
+    trace_directory = tempfile.TemporaryDirectory(prefix='pip-trace-', dir=runtime['root']) if '_diagnostic_directory' not in runtime else None
+    trace_root = (Path(trace_directory.name) if trace_directory is not None else
+                  Path(tempfile.mkdtemp(prefix='pip-trace-', dir=runtime['_diagnostic_directory'])))
+    trace_path, stack_path, output_path = (trace_root / name for name in ('operations.jsonl', 'stacks.log', 'output.log'))
+    trace = _PipMainTrace(trace_path)
+    root_scope = None
+    root_started = None
+    root_consumed = 0.0
+    root_warned = False
     wheel_observations = set()
     header_failures = set()
     building_wheel = False
     wheel_failed = False
     try:
         environment = {**environment, 'PIP_DEFAULT_TIMEOUT': str(limit)}
-        launch = command
-        options = {}
+        launcher = _NATIVE_PIP_MAIN
+        position = next(index for index in range(len(command) - 2)
+                        if command[index:index + 2] == ['-m', 'pip'])
+        arguments = command[position + 2:]
+        fds = []
         if resolver is not None:
             if not metadata_build or command[1:3] != ['-m', 'pip']:
                 raise RuntimeError('build dependency producer attached to non-metadata Pip command')
             channel, child_channel = socket.socketpair()
-            launch = [command[0], '-c', _NATIVE_PIP_BUILD_LAUNCHER,
-                      str(child_channel.fileno()), *command[3:]]
-            options['pass_fds'] = (child_channel.fileno(),)
-        process = subprocess.Popen(launch, cwd=runtime['root'], env=environment,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   start_new_session=True, **options)
+            launcher = _NATIVE_PIP_BUILD_LAUNCHER
+            arguments = [str(child_channel.fileno()), *arguments]
+            fds.append(child_channel.fileno())
+        with trace_path.open('xb', buffering=0) as trace_file, stack_path.open('xb', buffering=0) as stack_file:
+            fds.extend((trace_file.fileno(), stack_file.fileno()))
+            launch = [*command[:position], '-c', _NATIVE_PIP_OPERATION_LAUNCHER + launcher,
+                      str(trace_file.fileno()), str(stack_file.fileno()), *arguments]
+            process = subprocess.Popen(launch, cwd=runtime['root'], env=environment,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       start_new_session=True, pass_fds=tuple(fds))
         if child_channel is not None:
             child_channel.close()
             child_channel = None
@@ -7779,7 +7919,7 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
         ticks_per_second = os.sysconf('SC_CLK_TCK')
         started = time.monotonic()
 
-        def expired(kind, seconds, message, snapshot):
+        def expired(kind, seconds, message, snapshot, operation=None):
             diagnostic = {
                 'timeout': kind, 'limit_seconds': seconds, 'metadata_build': metadata_build,
                 'elapsed_seconds': time.monotonic() - started,
@@ -7788,8 +7928,9 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                                ('pid', 'ppid', 'state', 'start_ticks', 'cpu_ticks',
                                 'reaped_cpu_ticks', 'wait_channel') if key in row}
                               for row in snapshot],
-                'command': command,
+                'command': command, 'pip_operation': operation if operation is not None else trace.current,
             }
+            write_new(trace_root / 'timeout.json', _planned_json(diagnostic))
             print('[pool] native pip timeout diagnostic: '
                   + json.dumps(diagnostic, sort_keys=True), file=sys.stderr, flush=True)
             suffix = tail[-5000:].decode(errors='replace')
@@ -7804,6 +7945,35 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
             live = {(row['pid'], row['start_ticks']): row for row in snapshot if row['state'] != 'Z'}
             parents = {row['ppid'] for row in live.values()}
             leaves = {marker for marker in live if marker[0] != process.pid and marker[0] not in parents}
+            previous_label = trace.label()
+            previous_operation = trace.current
+            first_transition = trace.drain()
+            if first_transition is not None:
+                last_output = max(last_output, trace.changed)
+            # Charge root work to the real distribution or orchestration interval.
+            # Waiting for a supervised subprocess does not replenish that budget.
+            if root_scope is not None:
+                boundary = now if first_transition is None else min(now, first_transition)
+                if boundary - root_started >= limit:
+                    expired('pip-main', limit, previous_label + ' exceeded elementary deadline', snapshot, previous_operation)
+                if leaves or status is not None or first_transition is not None:
+                    root_consumed = max(0.0, boundary - root_started)
+                    root_scope.__exit__(None, None, None)
+                    root_scope = None
+            if first_transition is not None:
+                root_consumed = 0.0
+                root_warned = False
+            if status is None and not leaves:
+                if root_scope is None:
+                    root_started = now - root_consumed
+                    root_scope = _registered_operation(trace.label(), limit=limit,
+                        process=process.pid, started=root_started, supervised=True)
+                    root_scope.__enter__()
+                if now - root_started >= limit * 0.8 and not root_warned:
+                    _dump_pip_stack(process, trace, stack_path)
+                    root_warned = True
+                if now - root_started >= limit:
+                    expired('pip-main', limit, trace.label() + ' exceeded elementary deadline', snapshot)
             observed_parents.update(marker for marker in live if marker[0] in parents)
             observed_parents.intersection_update(live)
             for marker in tuple(leaf_since):
@@ -7858,11 +8028,15 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
             idle = now - last_output
             # Without an active operation, Pip's own stall deadline catches a
             # backend that is neither producing output nor spawning work.
-            if status is None and not leaves and idle >= stall:
+            if status is None and not leaves and trace.current is None and idle >= stall:
                 expired('stall', stall, 'Pip emitted no output and started no elementary '
                         + 'subprocess for ' + str(stall) + ' seconds', snapshot)
-            next_check = min((born + limit for born in leaf_since.values()),
-                             default=last_output + stall)
+            deadlines = [born + limit for born in leaf_since.values()]
+            if root_scope is not None:
+                deadlines.append(root_started + limit)
+                if trace.current is None:
+                    deadlines.append(last_output + stall)
+            next_check = min(deadlines, default=now + cadence)
             delay = min(cadence, max(0, next_check - time.monotonic())) if status is None else 0
             readers = ([descriptor] if pipe_open else []) + ([channel] if channel is not None else [])
             if readers:
@@ -7870,6 +8044,8 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                 if pipe_open and descriptor in readable:
                     block = os.read(descriptor, 65536)
                     if block:
+                        with output_path.open('ab', buffering=0) as output:
+                            output.write(block)
                         buffered.extend(block)
                         while b'\n' in buffered:
                             line, _, rest = buffered.partition(b'\n')
@@ -7914,6 +8090,10 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                             # The outer Pip process is blocked on the socket.
                             # Only the real producer's individually supervised
                             # resolver, download and package operations run here.
+                            if root_scope is not None:
+                                root_consumed = time.monotonic() - root_started
+                                root_scope.__exit__(None, None, None)
+                                root_scope = None
                             paths = resolver(request['requirements'])
                             reply = json.dumps(paths).encode() + b'\n'
                             if len(reply) > MAX_SOURCE:
@@ -7929,6 +8109,9 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
                     process.wait(timeout=delay)
                 except subprocess.TimeoutExpired:
                     pass
+        trace.drain()
+        if process.returncode == 0 and (not trace.ready or trace.current is not None or trace.pending):
+            raise RuntimeError('successful Pip invocation lacks complete distribution trace')
         if any(row['pid'] != process.pid and row['state'] != 'Z'
                for row in _native_process_tree_snapshot(process.pid)):
             raise RuntimeError('Pip exited while its process group still has live descendants')
@@ -7953,10 +8136,22 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
             raise error
         return bytes(tail)
     except BaseException:
+        failure = sys.exc_info()
+        if root_scope is not None:
+            root_scope.__exit__(*failure)
+            root_scope = None
+        for marker in tuple(leaf_scopes):
+            leaf_scopes.pop(marker).__exit__(*failure)
         if process is not None:
-            _stop_native_process_group(process, cleanup_limit=_operation_timeout(), cadence=cadence)
+            with _registered_operation('Pip failure evidence and process cleanup'):
+                try:
+                    _dump_pip_stack(process, trace, stack_path, wait=cadence)
+                finally:
+                    _stop_native_process_group(process, cleanup_limit=_operation_timeout(), cadence=cadence)
         raise
     finally:
+        if root_scope is not None:
+            root_scope.__exit__(None, None, None)
         if process is not None:
             process.stdout.close()
         if channel is not None:
@@ -7966,6 +8161,8 @@ def _native_run_pip_elementary(command, runtime, environment, *, metadata_build=
         for scope in leaf_scopes.values():
             scope.__exit__(None, None, None)
         meter.end(identity)
+        if trace_directory is not None:
+            trace_directory.cleanup()
 
 
 def _native_run(argv, runtime, *, timeout=None, interpreter=None, metadata_build=False, input=None):
@@ -8014,10 +8211,11 @@ def _native_run(argv, runtime, *, timeout=None, interpreter=None, metadata_build
     # A global task percentage is intentionally never inferred from group counts.
     for index in range(len(command) - 2):
         if (command[index:index + 2] == ['-m', 'pip']
-                and command[index + 2] in {'install', 'wheel'}):
+                and command[index + 2] in {'install', 'wheel', 'uninstall'}):
             if input is not None:
                 raise RuntimeError('Pip metadata command cannot accept stdin')
-            command.insert(index + 3, '--progress-bar=raw')
+            if command[index + 2] in {'install', 'wheel'}:
+                command.insert(index + 3, '--progress-bar=raw')
             return _native_run_pip_elementary(
                 command, runtime, environment, metadata_build=metadata_build)
     if (len(command) >= 4 and command[1:4] == ['-m', 'conda', 'create']
@@ -13106,6 +13304,8 @@ def main(argv=None):
     if not SHA.fullmatch(args.operation_id):raise RuntimeError('invalid operation ID')
     if args.operation_events_fd <= 2 or not stat.S_ISFIFO(os.fstat(args.operation_events_fd).st_mode):
         raise RuntimeError('acquisition requires a private operation event channel')
+    import faulthandler
+    faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     _OPERATION_EVENT_FD = args.operation_events_fd
     os.set_inheritable(_OPERATION_EVENT_FD, False)
     os.set_blocking(_OPERATION_EVENT_FD, False)
