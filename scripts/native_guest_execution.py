@@ -427,13 +427,9 @@ def execute(job):
             return result
         runtime['_conda_archive_resolver'] = resolve_archives
     result = {'ok': False}
-    # This file is on the shared exchange, not in the disposable QCOW2.
-    # Sample before the outer watchdog can destroy the VM even if the host
-    # worker is killed before it can request guest cancellation. Diagnostic
-    # samples never enter the operation or progress channels.
+    # Capture on Python's main thread with the GIL held. The native
+    # faulthandler watchdog can race with the destruction of live frames.
     stack_stream = (job / 'guest-stack.log').open('xb', buffering=0)
-    warning = min(pool._operation_timeout(), pool._unregistered_work_timeout()) * 0.8
-    faulthandler.dump_traceback_later(warning, repeat=True, file=stack_stream)
     def canceled(_signum, _frame):
         faulthandler.dump_traceback(file=stack_stream, all_threads=True)
         raise InterruptedError('target metadata command canceled')
@@ -565,7 +561,6 @@ def execute(job):
                     result.pop('native_pip_exit_code', None)
                     result['error'] += '; native diagnostics: ' + str(diagnostic)
     finally:
-        faulthandler.cancel_dump_traceback_later()
         stack_stream.close()
         os.close(events)
         atomic_json(job / 'result.json', result)
