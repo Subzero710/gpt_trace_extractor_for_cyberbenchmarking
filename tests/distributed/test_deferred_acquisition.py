@@ -37,7 +37,7 @@ def test_sri_discovery_and_resumable_acquisition(tmp_path, monkeypatch):
     def length(url):
         measured.append(url)
         return len(body)
-    monkeypatch.setattr(pool, '_archive_content_length', length)
+    monkeypatch.setattr(pool, '_registry_archive_content_length', length)
     pool.plan_sri_closure(candidate, {url: sri(body) for url in urls}, 'npm', 'owner')
     plan = pool.seal_sri_discovery(candidate)
     identity, = plan

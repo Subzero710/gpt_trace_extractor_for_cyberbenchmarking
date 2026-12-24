@@ -27,6 +27,8 @@ TEMPLATE_ABI = 1
 TASK_RUNTIME_SCHEMA = 10
 FETCH_SOURCE_FILES = (
     "scripts/superbench_pool.py",
+    "scripts/checkpoint_identity.py",
+    "scripts/pip_checkpoint_identity.py",
     "scripts/apt_metadata.py",
     "scripts/conda_abi_lock.py",
     "scripts/native_requirements.py",

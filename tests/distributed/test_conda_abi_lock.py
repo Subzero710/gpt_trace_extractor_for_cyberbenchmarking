@@ -637,7 +637,7 @@ def test_conda_exploration_acquires_only_demanded_archives(tmp_path, monkeypatch
     runtime['root'].mkdir()
     identities = {tx['key']: hashlib.sha256(json.dumps(tx, sort_keys=True).encode()).hexdigest()
                   for env in lock['environments'].values() for tx in env['transactions']}
-    monkeypatch.setattr(pool, '_conda_abi_context', lambda *args: ({'budget': 3}, identities))
+    monkeypatch.setattr(pool, '_conda_abi_checkpoint_context', lambda *args: ({'budget': 3}, identities))
     monkeypatch.setattr(pool, '_native_bootstrap', lambda *args: None)
     monkeypatch.setattr(pool, '_ensure_metadata_apt', lambda *args: None)
     candidate.checkpoint_sources = ()
@@ -692,7 +692,7 @@ def test_complete_abi_receipts_do_not_acquire_historical_archives(tmp_path, monk
     candidate.checkpoint_sources = (retained,)
     runtime = {'root': tmp_path / 'native', 'prefixes': {}}
     runtime['root'].mkdir()
-    monkeypatch.setattr(pool, '_conda_abi_context', lambda *args: ({'budget': 3}, identities))
+    monkeypatch.setattr(pool, '_conda_abi_checkpoint_context', lambda *args: ({'budget': 3}, identities))
     monkeypatch.setattr(pool, '_native_bootstrap', lambda *args: None)
     monkeypatch.setattr(pool, '_ensure_metadata_apt', lambda *args: None)
     monkeypatch.setattr(pool, '_locked_conda_volume', lambda *args: pytest.fail('historical archive acquisition with complete receipts'))

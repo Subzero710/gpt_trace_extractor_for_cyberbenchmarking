@@ -44,3 +44,22 @@ class ResultStore:
         if canonical is None or not canonical.samefile(entry):
             raise ValueError('result has no matching immutable content object: ' + identity)
         return canonical
+
+    def entries(self, kind):
+        """Enumerate sealed identities without trusting mutable directory hints."""
+        if not isinstance(kind, str) or not re.fullmatch('[a-z][a-z-]*', kind):
+            raise ValueError('invalid result kind')
+        directory = self.objects._directory('results', kind, create=False)
+        if directory is None:
+            return
+        for shard in sorted(directory.iterdir()):
+            if not re.fullmatch('[a-f0-9]{2}', shard.name):
+                raise ValueError('invalid result shard identity')
+            safe(shard, directory=True, owner=self.objects.owner)
+            for path in sorted(shard.iterdir()):
+                if not SHA.fullmatch(path.name) or path.name[:2] != shard.name:
+                    raise ValueError('invalid stored result identity')
+                source = self.find(kind, path.name)
+                if source is None:
+                    raise ValueError('sealed result disappeared during enumeration')
+                yield path.name, source

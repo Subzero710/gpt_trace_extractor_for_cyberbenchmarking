@@ -1503,18 +1503,10 @@ def _static_task_completions(ordered_tasks, workers, analyze, *, stage='Static t
 def _explore_static_task(pool, item, analyze, *, targets):
     """Reuse analysis at the same admitted commit, recipe, targets and resolver policy."""
     logical, task = item
-    identity = hashlib.sha256(json.dumps(
-        [pool.operation_id, logical, task, [target.as_dict() for target in targets], _resolver_runtime_identity()],
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    relative = Path('metadata/static-recipes') / (identity + '.json')
-    for origin in pool.checkpoint_sources:
-        checkpoint = origin / relative
-        if checkpoint.is_symlink() or not checkpoint.resolve().is_relative_to(origin.resolve()):
-            raise RuntimeError('unsafe static recipe checkpoint')
-        if not checkpoint.is_file():
-            continue
-        raw = checkpoint.read_bytes()
-        row = json.loads(raw)
+    inputs = [logical, task, [target.as_dict() for target in targets], _resolver_runtime_identity()]
+    identity, relative, row = _recipe_checkpoint(pool, inputs)
+    if row is not None:
+        raw = _planned_json(row)
         if row['identity'] != identity or row['task'] != logical:
             raise RuntimeError('static recipe checkpoint identity changed')
         native = row['native']
@@ -1523,7 +1515,8 @@ def _explore_static_task(pool, item, analyze, *, targets):
             if mirror.is_absolute() or '..' in mirror.parts or mirror.parts[:1] != ('git',):
                 raise RuntimeError('unsafe static recipe mirror checkpoint')
             native = (_coerce_target(native[0]), pool.stage / mirror, native[2], native[3], native[4])
-        write_new(pool.stage / relative, raw)
+        if not (pool.stage / relative).is_file():
+            write_new(pool.stage / relative, raw)
         return (logical, row['plan'], row['groups'], row['apt'], row['upgrades'],
                 row['vcs'], row['issues'], native)
     result = analyze(item)
@@ -4469,6 +4462,27 @@ def _archive_content_length(url):
             exc.close()
             return None
     return _network_retry('archive size '+url, measure)
+
+
+def _registry_archive_content_length(url):
+    """Measure the registry representation from a single-byte range header."""
+    host = _validate_https_endpoint(url, 'registry.npmjs.org').hostname
+    def measure():
+        request = urllib.request.Request(url, method='GET', headers={
+            'Accept-Encoding': 'identity', 'Range': 'bytes=0-0'})
+        with _open_https(request, timeout=_operation_timeout(), expected_host=host) as response:
+            _validate_https_endpoint(response.url, host)
+            if response.status != 206:
+                raise RuntimeError('registry archive did not honor size probe range: ' + url)
+            match = re.fullmatch(r'bytes 0-0/([0-9]+)', response.headers.get('Content-Range', ''))
+            length = response.headers.get('Content-Length')
+            if (match is None or int(match.group(1)) < 1
+                    or (length is not None and (not length.isascii() or not length.isdecimal()
+                                                or int(length) != 1))
+                    or response.headers.get('Content-Encoding', 'identity').lower() != 'identity'):
+                raise RuntimeError('registry archive lacks exact length: ' + url)
+            return int(match.group(1))
+    return _network_retry('registry archive size ' + url, measure)
 
 
 def _sha_archive_plan(pool, entries, phase, *, measured=None):
@@ -7535,6 +7549,41 @@ def _native_source_build_context(target, record):
             'target_fingerprint': _target_fingerprint(target)}
 
 
+def _retain_exploratory_wheel(pool, wheel, sha):
+    """Keep the verified build output without selecting it for acquisition."""
+    wheel = Path(wheel)
+    if wheel.is_symlink() or not wheel.is_file() or not SHA.fullmatch(sha):
+        raise RuntimeError('invalid exploratory wheel content')
+    target = pool.objects / sha[:2] / sha
+    if not pool.available(sha):
+        with _registered_operation('retain compiled wheel bytes'):
+            target.parent.mkdir(exist_ok=True, parents=True)
+            with tempfile.NamedTemporaryFile(prefix='.incoming-', dir=target.parent, delete=False) as output:
+                temporary = Path(output.name)
+                try:
+                    with wheel.open('rb') as source:
+                        shutil.copyfileobj(source, output)
+                    output.flush()
+                    if digest(temporary) != sha:
+                        raise RuntimeError('compiled wheel changed before retention')
+                    os.fchmod(output.fileno(), 0o444)
+                    os.fsync(output.fileno())
+                    with _bounded_lock(pool._state_lock):
+                        try:
+                            os.link(temporary, target, follow_symlinks=False)
+                        except FileExistsError:
+                            pass  # The competing publication must verify below.
+                        _sync_directory(target.parent)
+                        _sync_directory(target.parent.parent)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    with _bounded_lock(pool._state_lock):
+        if pool.verify_object(sha) != wheel.stat().st_size:
+            raise RuntimeError('retained compiled wheel size differs')
+        pool._remember_object(sha)
+    return target
+
+
 def _native_source_wheel(pool, target, runtime, record):
     sha, filename = record['sha256'], record['filename']
     if Path(filename).name != filename or not SHA.fullmatch(sha):
@@ -7570,7 +7619,9 @@ def _native_source_wheel(pool, target, runtime, record):
                 != sorted(set(record['requirements']))
                 or sorted(set(extras)) != sorted(set(record['provides_extra']))):
             raise RuntimeError('built wheel dependencies differ from verified source metadata')
-        return wheel, digest(wheel)
+        expected = digest(wheel)
+        _retain_exploratory_wheel(pool, wheel, expected)
+        return wheel, expected
     path, expected = _memo_get_or_compute(built_wheels, (fingerprint, sha), build_wheel)
     if digest(path) != expected:
         raise RuntimeError('private build wheel changed after construction')
@@ -7581,6 +7632,18 @@ def _native_source_wheel(pool, target, runtime, record):
         record = {'path': path, 'sha256': expected, 'filename': path.name}
         if built.setdefault((fingerprint, sha), record) != record:
             raise RuntimeError('conflicting exploratory wheel identity')
+    if getattr(pool, 'operation_id', None) is not None:
+        inputs = {'source_sha256': sha, 'target': target.as_dict(),
+                  'filename': path.name, 'wheel_sha256': expected,
+                  'size': path.stat().st_size}
+        receipt = pool.stage / 'metadata/compiled-wheels' / (_scoped_checkpoint_key(inputs) + '.json')
+        encoded = _planned_json({'inputs': inputs})
+        with _bounded_lock(pool._state_lock):
+            if receipt.exists():
+                if receipt.is_symlink() or receipt.read_bytes() != encoded:
+                    raise RuntimeError('compiled wheel evidence differs')
+            else:
+                write_new(receipt, encoded)
     return path, expected
 
 
@@ -7604,9 +7667,7 @@ def _prove_pip_source_compilation(pool, target, record):
     operation = getattr(pool, 'operation_id', None)
     identity = {'operation_id': operation, 'target': target.as_dict(), 'source': record,
                 'runtime': _pip_runtime((record,), getattr(pool, 'native_inputs', None), target)}
-    key = hashlib.sha256(_planned_json(identity)).hexdigest()
-    checkpoint = Path('metadata/source-compilations') / (key + '.json')
-    previous = _native_checkpoint(pool, checkpoint)
+    identity, checkpoint, previous = _compilation_checkpoint(pool, identity)
     if previous is not None:
         valid = (previous['inputs'] == identity and (
             (set(previous) == {'inputs', 'wheel_sha256'} and SHA.fullmatch(previous['wheel_sha256']))
@@ -7622,7 +7683,7 @@ def _prove_pip_source_compilation(pool, target, record):
     # has completed. Preserve it even across native exploration rounds.
     unavailable = getattr(pool, 'native_unavailable', {})
     native_path = checkpoint.with_name(checkpoint.stem + '-native.json')
-    previous = _native_checkpoint(pool, native_path)
+    previous = _compilation_native_checkpoint(pool, identity, native_path)
     if previous is not None:
         failed = previous['native_failure']
         if (previous['inputs'] != identity or set(previous) != {'inputs', 'native_failure'}
@@ -8729,6 +8790,85 @@ def _conda_abi_context(pool, lock_sha, closure):
     return common, contexts
 
 
+def _checkpoint_identity_module():
+    path = Path(__file__).with_name('checkpoint_identity.py')
+    spec = importlib.util.spec_from_file_location('pool_checkpoint_identity', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _scoped_checkpoint_identity(pool, kind):
+    module = _checkpoint_identity_module()
+    root = Path(__file__).resolve().parents[1]
+    with _registered_operation('checkpoint computation identity ' + kind):
+        identity, historical = module.component_identity(root, kind, pool.checkpoint_sources)
+    golden = _golden_dependency()
+    return {**identity, 'golden': golden}, [(origin, sources) for origin, sources, target in historical if target == golden]
+
+
+def _checkpoint_from_origin(origin, relative):
+    path = origin / relative
+    if path.is_symlink() or not path.resolve().is_relative_to(origin.resolve()):
+        raise RuntimeError('unsafe retained computation checkpoint')
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise RuntimeError('retained computation checkpoint is not a regular file')
+    return json.loads(path.read_bytes())
+
+
+def _agree_checkpoint(previous, candidate):
+    if previous is not None and previous != candidate:
+        raise RuntimeError('conflicting completed results for one computation identity')
+    return candidate
+
+
+def _conda_abi_context_keys(pool, closure, common):
+    source = Path(__file__).resolve().parents[1]
+    adapter = source / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
+    native_scope = __import__('runpy').run_path(str(adapter / 'os_packages.py'))['native_scope']
+    return {tx['key']: hashlib.sha256(json.dumps(
+        [common, env, tx, _scoped_metadata_apt_identity(closure, native_scope('environment', env))],
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        for env, row in pool.conda_lock['environments'].items() for tx in row['transactions']}
+
+
+def _conda_abi_checkpoint_context(pool, lock_sha, closure):
+    legacy_common, _ = _conda_abi_context(pool, lock_sha, closure)
+    scoped, historical = _scoped_checkpoint_identity(pool, 'conda-abi')
+    common = {**legacy_common, 'sources': scoped}
+    identities = _conda_abi_context_keys(pool, closure, common)
+    if historical:
+        abi = _conda_abi_module()
+        transactions = {tx['key']: tx for env in pool.conda_lock['environments'].values()
+                        for tx in env['transactions']}
+        migrated = {}
+        for origin, sources in historical:
+            if not legacy_common['sources'].keys() <= sources.keys():
+                continue
+            old_common = {**legacy_common, 'sources': {name: sources[name] for name in legacy_common['sources']}}
+            old_keys = _conda_abi_context_keys(pool, closure, old_common)
+            for key, old_identity in old_keys.items():
+                relative = Path('metadata/conda-abi-checkpoints') / (old_identity + '.json')
+                value = _checkpoint_from_origin(origin, relative)
+                if value is None:
+                    continue
+                if set(value) != {'identity', 'receipt'} or value['identity'] != old_identity:
+                    raise RuntimeError('historical Conda ABI checkpoint identity differs')
+                receipt = abi.validate_receipt(pool.conda_lock, transactions[key], value['receipt'])
+                migrated[key] = _agree_checkpoint(migrated.get(key), receipt)
+        if migrated:
+            # Migration publishes new records; it never renames or alters an old receipt.
+            destination = pool.pip_cache / 'checkpoint-migration'
+            for key, receipt in sorted(migrated.items()):
+                relative = Path('metadata/conda-abi-checkpoints') / (identities[key] + '.json')
+                write_new(destination / relative, json.dumps({'identity': identities[key], 'receipt': receipt}, sort_keys=True))
+            pool.checkpoint_sources = (*pool.checkpoint_sources, destination)
+            print('[pool] migrated verified Conda ABI checkpoint identities: ' + str(len(migrated)), flush=True)
+    return common, identities
+
+
 def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
     abi = _conda_abi_module()
     original = pool.conda_lock
@@ -8737,7 +8877,7 @@ def _explore_conda_abi(pool, lock_sha, closure, environments, runtime):
         if (record.get('sha256') != sha or not SHA.fullmatch(sha)
                 or _validate_conda_lock_url(record['url'], record['name'], record['version'], record['build']) != record['url']):
             raise RuntimeError('invalid historical Conda archive identity')
-    context, identities = _conda_abi_context(pool, lock_sha, closure)
+    context, identities = _conda_abi_checkpoint_context(pool, lock_sha, closure)
     budget = context['budget']
     if type(budget) is not int or budget < 1:
         raise RuntimeError('invalid Conda ABI search budget')
@@ -9184,9 +9324,7 @@ def _native_source_candidate_metadata(pool, candidate, key, target):
     if getattr(pool, 'operation_id', None) is not None:
         evidence = {'archive': sha, 'filename': filename, 'target': target.as_dict(),
                     'runtime': _pip_runtime(({'kind': 'sdist'},), getattr(pool, 'native_inputs', None), target)}
-        identity = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        checkpoint = Path('metadata/source-builds') / (identity + '.json')
-        previous = _native_checkpoint(pool, checkpoint)
+        evidence, checkpoint, previous = _source_metadata_checkpoint(pool, evidence)
         if previous is not None:
             result = previous['metadata']
             Version = _packaging_symbols()[2]
@@ -9431,6 +9569,185 @@ def _native_checkpoint(pool, relative):
     return None
 
 
+def _pip_checkpoint_scope(pool, kind):
+    # Sources are sealed for the duration of a worker. Share one comparison
+    # across all its tasks, without binding the result to that worker's ID.
+    with _bounded_lock(_NATIVE_POOL_LOCK):
+        scopes = getattr(pool, '_pip_checkpoint_scopes', None)
+        if scopes is None:
+            scopes = pool._pip_checkpoint_scopes = {}
+        if kind not in scopes:
+            with _registered_operation('checkpoint computation identity ' + kind):
+                path = Path(__file__).with_name('pip_checkpoint_identity.py')
+                spec = importlib.util.spec_from_file_location('pool_pip_checkpoint_identity', path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                scopes[kind] = module.scoped_identity(
+                    path.resolve().parents[1], kind, getattr(pool, 'checkpoint_sources', ()),
+                    _checkpoint_identity_module())
+        return scopes[kind]
+
+
+def _legacy_checkpoint_key(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _scoped_checkpoint_key(value):
+    return hashlib.sha256(_planned_json(value)).hexdigest()
+
+
+def _persistent_computation_result(kind, identity):
+    root = Path(__file__).resolve().parents[1]
+    directory = root / 'checkpoint-results'
+    if not directory.exists() and not directory.is_symlink():
+        if (root / 'checkpoint-history.json').exists():
+            raise RuntimeError('missing broker-admitted computation results')
+        return None
+    folder = directory / kind
+    for path in (directory, folder):
+        if path.is_symlink() or not path.is_dir() or path.stat().st_uid != 0 or path.stat().st_mode & 0o222:
+            raise RuntimeError('unsealed computation result directory')
+    path = folder / (identity + '.json')
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file() or path.stat().st_uid != 0 or path.stat().st_mode & 0o222:
+        raise RuntimeError('unsealed computation result receipt')
+    return json.loads(path.read_bytes())
+
+
+def _recipe_checkpoint(pool, inputs):
+    computation, historical = _pip_checkpoint_scope(pool, 'static-recipes')
+    identity = _scoped_checkpoint_key([computation, inputs])
+    relative = Path('metadata/static-recipes') / (identity + '.json')
+    row = _native_checkpoint(pool, relative)
+    stored = _persistent_computation_result('static-recipes', identity)
+    if stored is not None:
+        row = _agree_checkpoint(row, stored)
+    if row is None:
+        for origin, operation in historical:
+            old = _legacy_checkpoint_key([operation, *inputs])
+            previous = _checkpoint_from_origin(origin, relative.with_name(old + '.json'))
+            if previous is None:
+                continue
+            if previous['identity'] != old or previous['task'] != inputs[0] or previous['issues']:
+                raise RuntimeError('historical static recipe differs from its admitted inputs')
+            row = _agree_checkpoint(row, {**previous, 'identity': identity})
+    return identity, relative, row
+
+
+def _solution_checkpoint(pool, inputs):
+    computation, historical = _pip_checkpoint_scope(pool, 'pip-solutions')
+    identity = _scoped_checkpoint_key([computation, inputs])
+    relative = Path('metadata/pip-solutions') / (identity + '.json')
+    # Different signed OS closures can legitimately produce different source
+    # metadata. Preserve the existing refresh path, but prefer an exact
+    # runtime and reject conflicting outcomes for the same runtime.
+    records = []
+    for origin in (pool.stage, *getattr(pool, 'checkpoint_sources', ())):
+        value = _checkpoint_from_origin(origin, relative)
+        if value is not None:
+            if value['identity'] != identity:
+                raise RuntimeError('retained Pip solution identity differs')
+            records.append(value)
+    for origin, operation in historical:
+        old = _legacy_checkpoint_key([operation, *inputs])
+        value = _checkpoint_from_origin(origin, relative.with_name(old + '.json'))
+        if value is not None:
+            if value['identity'] != old:
+                raise RuntimeError('historical Pip solution identity differs')
+            records.append({**value, 'identity': identity})
+    exact, by_runtime = None, {}
+    target = _coerce_target(inputs[1])
+    native_inputs = getattr(pool, 'native_inputs', None)
+    runtimes = [_resolver_runtime_identity()]
+    dynamic = _pip_runtime(({'kind': 'sdist'},), native_inputs, target)
+    if dynamic != runtimes[0]:
+        runtimes.append(dynamic)
+    for runtime in runtimes:
+        value = _persistent_computation_result('pip-solutions', _scoped_checkpoint_key([identity, runtime]))
+        if value is not None:
+            if value['identity'] != identity or value['runtime'] != runtime:
+                raise RuntimeError('persistent Pip solution identity differs')
+            records.append(value)
+    refreshable = []
+    for value in records:
+        if set(value) != {'identity', 'packages', 'runtime'}:
+            raise RuntimeError('invalid retained Pip solution receipt')
+        key = _scoped_checkpoint_key(value['runtime'])
+        by_runtime[key] = _agree_checkpoint(by_runtime.get(key), value)
+        native = _pip_graph_inputs(value['packages'], getattr(pool, 'native_inputs', None))
+        runtime = _pip_runtime(value['packages'], native, target)
+        recorded = value['runtime']
+        if recorded == runtime:
+            exact = _agree_checkpoint(exact, value)
+        elif ('target_metadata_os_sha256' in recorded
+              and recorded == {**runtime, 'target_metadata_os_sha256': recorded['target_metadata_os_sha256']}):
+            if value not in refreshable:
+                refreshable.append(value)
+    # When no exact proof exists, a single earlier OS-specific observation can
+    # be revalidated by the existing metadata refresh. Ambiguous observations
+    # are not a proof of the current solve.
+    if exact is None and len(refreshable) == 1:
+        exact = refreshable[0]
+    return identity, relative, exact
+
+
+def _compilation_checkpoint(pool, legacy):
+    computation, _historical = _pip_checkpoint_scope(pool, 'source-compilations')
+    identity = {key: value for key, value in legacy.items() if key != 'operation_id'}
+    identity['computation'] = computation
+    relative = Path('metadata/source-compilations') / (_scoped_checkpoint_key(identity) + '.json')
+    return identity, relative, _compilation_receipt(pool, identity, relative)
+
+
+def _compilation_receipt(pool, identity, relative):
+    computation, historical = _pip_checkpoint_scope(pool, 'source-compilations')
+    if identity['computation'] != computation:
+        raise RuntimeError('source compilation computation identity differs')
+    previous = _native_checkpoint(pool, relative)
+    native = relative.name.endswith('-native.json')
+    kind = 'source-compilation-native' if native else 'source-compilations'
+    stored = _persistent_computation_result(kind, _scoped_checkpoint_key(identity))
+    if stored is not None:
+        previous = _agree_checkpoint(previous, stored)
+    if previous is None:
+        for origin, operation in historical:
+            old = {key: value for key, value in identity.items() if key != 'computation'}
+            old['operation_id'] = operation
+            suffix = '-native.json' if relative.name.endswith('-native.json') else '.json'
+            value = _checkpoint_from_origin(origin, relative.with_name(_scoped_checkpoint_key(old) + suffix))
+            if value is None:
+                continue
+            if value['inputs'] != old:
+                raise RuntimeError('historical source compilation inputs differ')
+            previous = _agree_checkpoint(previous, {**value, 'inputs': identity})
+    return previous
+
+
+def _compilation_native_checkpoint(pool, identity, native_path):
+    return _compilation_receipt(pool, identity, native_path)
+
+
+def _source_metadata_checkpoint(pool, legacy):
+    computation, historical = _pip_checkpoint_scope(pool, 'source-builds')
+    evidence = {**legacy, 'computation': computation}
+    relative = Path('metadata/source-builds') / (_scoped_checkpoint_key(evidence) + '.json')
+    previous = _native_checkpoint(pool, relative)
+    stored = _persistent_computation_result('source-builds', relative.stem)
+    if stored is not None:
+        previous = _agree_checkpoint(previous, stored)
+    if previous is None:
+        old = relative.with_name(_legacy_checkpoint_key(legacy) + '.json')
+        for origin, _operation in historical:
+            value = _checkpoint_from_origin(origin, old)
+            if value is None:
+                continue
+            if value['inputs'] != legacy:
+                raise RuntimeError('historical source metadata inputs differ')
+            previous = _agree_checkpoint(previous, {**value, 'inputs': evidence})
+    return evidence, relative, previous
+
+
 def _persist_native_observation(pool, operation, demand, aggregate, required):
     observed = _native_requirement_paths(demand.requirements)
     if not observed:
@@ -9450,6 +9767,88 @@ def _persist_native_observation(pool, operation, demand, aggregate, required):
     aggregate.update(observed)
 
 
+def _local_project_computation(pool):
+    with _bounded_lock(_NATIVE_POOL_LOCK):
+        current = getattr(pool, '_local_project_computation', None)
+        if current is None:
+            with _registered_operation('local project computation identity'):
+                root = Path(__file__).resolve().parents[1]
+                base = _checkpoint_identity_module()
+                path = Path(__file__).with_name('pip_checkpoint_identity.py')
+                spec = importlib.util.spec_from_file_location('pool_local_checkpoint_identity', path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                contract, _, _ = module._source_contract(root, base)
+                external = {relative: base._read(root, relative) for relative in
+                            (*base._COMMON, base.ADAPTER + 'conda-lock.json')}
+                graph = base.component_graph(base._read(root, base.WORKER), external,
+                                             ('_native_local_metadata',))
+                golden = root / 'golden-dependency.json'
+                current = {'schema': 1, 'component': 'local-projects',
+                           'graph': base._digest(base._canonical(graph)),
+                           'sources': {relative: base._digest(base._read(root, relative))
+                                       for relative in contract if relative != base.WORKER},
+                           'golden': json.loads(base._read(root, 'golden-dependency.json'))
+                                     if golden.exists() else None}
+                if (root / 'checkpoint-history.json').exists() and current['golden'] is None:
+                    raise RuntimeError('missing admitted local project target')
+                pool._local_project_computation = current
+        return current
+
+
+def _local_project_git_inputs(pool, runtime, mirror, commit):
+    """Bind the pinned source plus the Git ref population visible to build hooks."""
+    cache = runtime.setdefault('pinned_submodule_mirrors', {})
+
+    def collect(mirror, commit, ancestry):
+        mirror = Path(mirror)
+        if (not mirror.is_relative_to(pool.stage) or mirror.is_symlink()
+                or not mirror.is_dir() or not COMMIT.fullmatch(commit)):
+            raise RuntimeError('invalid pinned local project source')
+        actual = invoke(['git', '--git-dir', mirror, 'rev-parse', '--verify', commit + '^{commit}'], capture=True).strip()
+        if actual != commit:
+            raise RuntimeError('local project commit differs from pinned input')
+        children = []
+        for name, path, repo, sha in _git_submodule_entries(mirror, commit):
+            node = (repo, sha)
+            if node in ancestry or len(ancestry) >= MAX_VCS_CLOSURE:
+                raise RuntimeError('cyclic or unbounded local project Git inputs')
+            if node not in cache:
+                cache[node] = mirror_commits(pool.stage, repo, {sha}, label='git-extra')
+            children.append((name, path, repo, collect(cache[node], sha, (*ancestry, node))))
+        return mirror, commit, children
+
+    def snapshot(node):
+        mirror, commit, children = node
+        refs = invoke(['git', '--git-dir', mirror, 'for-each-ref',
+                       '--format=%(objectname) %(refname)'], capture=True).splitlines()
+        if any(not re.fullmatch(r'[0-9a-f]{40} refs/[^\s]+', row) for row in refs):
+            raise RuntimeError('invalid local project Git ref population')
+        head = (mirror / 'HEAD').read_text().strip()
+        if not re.fullmatch(r'(?:ref: refs/[^\s]+|[0-9a-f]{40})', head):
+            raise RuntimeError('invalid local project Git HEAD')
+        return {'mirror': mirror.relative_to(pool.stage).as_posix(), 'commit': commit,
+                'refs': sorted(refs), 'head': head, 'submodules': [
+                    {'name': name, 'path': path, 'repo': repo, 'source': snapshot(child)}
+                    for name, path, repo, child in children]}
+
+    # Complete the recursive population before reading any refs. Two gitlinks
+    # into the same repository must see the same frozen ref population.
+    return snapshot(collect(mirror, commit, ()))
+
+
+def _local_project_receipt(pool, inputs, identity, checkpoint):
+    saved = _native_checkpoint(pool, checkpoint)
+    stored = _persistent_computation_result('local-projects', identity)
+    if stored is not None:
+        saved = _agree_checkpoint(saved, stored)
+    if saved is not None:
+        if set(saved) != {'inputs', 'metadata'} or saved['inputs'] != inputs:
+            raise RuntimeError('local project checkpoint inputs differ')
+        return saved['metadata']
+    return None
+
+
 def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, task_id=None,
                            defer_build_closures=False, build_roots=None):
     """Evaluate exact pinned local build metadata, concurrently per source identity.
@@ -9462,52 +9861,62 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
     mirror_path = Path(mirror)
     source_identity = (mirror_path.relative_to(pool.stage).as_posix()
                        if mirror_path.is_relative_to(pool.stage) else str(mirror_path))
-    identity = hashlib.sha256(json.dumps({
-        'mirror': source_identity, 'commit': commit, 'target': target.as_dict(),
-        'commands': commands, 'extras': sorted(extras),
-        'runtime': _pip_runtime(({'kind': 'sdist'},), getattr(pool, 'native_inputs', None), target),
-    }, sort_keys=True).encode()).hexdigest()
-    checkpoint = Path('metadata/local-projects') / (identity + '.json')
     runtime = _native_pool_runtime(pool)
+    inputs = {'mirror': source_identity, 'commit': commit, 'target': target.as_dict(),
+              'commands': commands, 'extras': sorted(extras),
+              'runtime': _pip_runtime(({'kind': 'sdist'},), getattr(pool, 'native_inputs', None), target)}
+    persistent = getattr(pool, 'operation_id', None) is not None
+    if persistent:
+        inputs['computation'] = _local_project_computation(pool)
 
     def result(record):
         if build_roots is not None:
             build_roots.update(record[2])
         return set(record[0]), set(record[1])
 
-    with _bounded_lock(_NATIVE_POOL_LOCK):
-        completed = runtime.setdefault('local_metadata', {})
-        cached = completed.get(identity)
-        if cached is not None:
-            return result(cached)
-        inflight = runtime.setdefault('local_metadata_inflight', {})
-        pending = inflight.get(identity)
-        owner = pending is None
+    # Keep the admitted refs and the private checkout consistent. Release the
+    # source lock before interpreter preparation or executing a build backend.
+    with runtime['submodule_lock']:
+        if persistent:
+            inputs['git'] = _local_project_git_inputs(pool, runtime, mirror, commit)
+        identity = _scoped_checkpoint_key(inputs)
+        checkpoint = Path('metadata/local-projects') / (identity + '.json')
+        with _bounded_lock(_NATIVE_POOL_LOCK):
+            completed = runtime.setdefault('local_metadata', {})
+            cached = completed.get(identity)
+            if cached is not None:
+                return result(cached)
+            inflight = runtime.setdefault('local_metadata_inflight', {})
+            pending = inflight.get(identity)
+            owner = pending is None
+            if owner:
+                pending = _OwnedFuture()
+                inflight[identity] = pending
         if owner:
-            pending = _OwnedFuture()
-            inflight[identity] = pending
+            try:
+                evidence = _local_project_receipt(pool, inputs, identity, checkpoint) if persistent else None
+                if evidence is None:
+                    checkout = runtime['root'] / 'local-sources' / identity
+                    checkout.parent.mkdir(exist_ok=True)
+                    source_context = {
+                        'kind': 'pinned-git-checkout', 'mirror': str(mirror), 'commit': commit,
+                        'checkout': str(checkout), 'source_identity': identity, 'initiating_task': task_id}
+                    git_runtime = {**runtime, '_native_source_context': source_context}
+                    _native_run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(mirror), str(checkout)], git_runtime)
+                    _native_run(['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', commit], git_runtime)
+                    _native_populate_submodules(pool, runtime, mirror, commit, checkout)
+                    if persistent and _local_project_git_inputs(pool, runtime, mirror, commit) != inputs['git']:
+                        raise RuntimeError('local project Git refs changed during checkout')
+            except BaseException as error:
+                pending.set_exception(error)
+                raise
     if not owner:
         return result(_shared_future_result(pending))
     try:
-        evidence = _native_checkpoint(pool, checkpoint)
         if evidence is None:
-            # The locked interpreter may be prepared by another task. Its Conda
-            # package-cache mutations remain serialized by conda_install_lock.
             python = _native_locked_python(pool, target)
             if python is None:
                 raise RuntimeError('local project metadata requires a locked target interpreter')
-            checkout = runtime['root'] / 'local-sources' / identity
-            checkout.parent.mkdir(exist_ok=True)
-            source_context = {
-                'kind': 'pinned-git-checkout', 'mirror': str(mirror), 'commit': commit,
-                'checkout': str(checkout), 'source_identity': identity, 'initiating_task': task_id}
-            git_runtime = {**runtime, '_native_source_context': source_context}
-            _native_run(['git', 'clone', '--quiet', '--shared', '--no-checkout', str(mirror), str(checkout)], git_runtime)
-            _native_run(['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', commit], git_runtime)
-            # Submodule discovery mutates shared mirror and per-runtime indices.
-            # Serialize only that mutation, never unrelated pip metadata builds.
-            with runtime['submodule_lock']:
-                _native_populate_submodules(pool, runtime, mirror, commit, checkout)
             for entry in checkout.rglob('*'):
                 if (not entry.is_file() or entry.is_symlink() or entry.stat().st_size > MAX_SOURCE
                         or entry.name not in {'setup.py', 'setup.cfg', 'pyproject.toml'}):
@@ -9560,8 +9969,8 @@ def _native_local_metadata(pool, target, mirror, commit, commands, extras, *, ta
         _native_acquire_build_dependencies(pool, target, [
             {'kind': 'sdist', 'build_requirements': evidence['build_requirements']}],
             defer=defer_build_closures, build_roots=observed_roots)
-        if getattr(pool, 'operation_id', None) is not None and not (pool.stage / checkpoint).is_file():
-            write_new(pool.stage / checkpoint, json.dumps(evidence, sort_keys=True))
+        if persistent and not (pool.stage / checkpoint).is_file():
+            write_new(pool.stage / checkpoint, _planned_json({'inputs': inputs, 'metadata': evidence}))
         frozen = (frozenset(evidence['dependencies']), frozenset(evidence['vcs']), frozenset(observed_roots))
     except BaseException as error:
         # Preserve the failing Future for the rest of this acquisition attempt.
@@ -10390,7 +10799,31 @@ def _resolve_registry_plan(pool,target,reqs,constraints,key,*,no_deps=False,reso
         raise RuntimeError('cannot load mandatory native resolver bridge')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.solve(globals(),pool,target,reqs,constraints,key,no_deps=no_deps,
+    host = {
+        '_IncompatibleSourceCandidate': _IncompatibleSourceCandidate,
+        '_POOL_PROGRESS': _POOL_PROGRESS,
+        '_SingleFlightCache': _SingleFlightCache,
+        '__file__': __file__,
+        '_candidate_artifact_identity': _candidate_artifact_identity,
+        '_candidate_probe_identity_from_fingerprint': _candidate_probe_identity_from_fingerprint,
+        '_candidate_release_metadata': _candidate_release_metadata,
+        '_candidate_satisfies': _candidate_satisfies,
+        '_candidate_versions': _candidate_versions,
+        '_canonical_pip_preferences': _canonical_pip_preferences,
+        '_coerce_target': _coerce_target,
+        '_constraint_map': _constraint_map,
+        '_marker_active': _marker_active,
+        '_materialize_solution': _materialize_solution,
+        '_memo_get_or_compute': _memo_get_or_compute,
+        '_native_sdist_graph_metadata': _native_sdist_graph_metadata,
+        '_normalized_package_name': _normalized_package_name,
+        '_packaging_symbols': _packaging_symbols,
+        '_parse_registry_requirement': _parse_registry_requirement,
+        '_registered_operation': _registered_operation,
+        '_shared_future_result': _shared_future_result,
+        '_target_fingerprint': _target_fingerprint,
+    }
+    return module.solve(host,pool,target,reqs,constraints,key,no_deps=no_deps,
                         resolver_cache=resolver_cache,materialize=materialize,
                         preferred_versions=preferred_versions)
 
@@ -10686,13 +11119,9 @@ def _refresh_dynamic_pip_metadata(pool, target, key, packages):
 
 def _explore_pip_selection(pool, target, key, group, preferences):
     """Checkpoint a solved graph before unrelated closures can suspend the batch."""
-    identity = hashlib.sha256(json.dumps(
-        [getattr(pool, 'operation_id', None), key, group['target'], group['requirements'],
-         group['constraints'], group['no_deps'], preferences],
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    relative = Path('metadata/pip-solutions') / (identity + '.json')
+    inputs = [key, group['target'], group['requirements'], group['constraints'], group['no_deps'], preferences]
+    identity, relative, saved = _solution_checkpoint(pool, inputs)
     native_inputs = getattr(pool, 'native_inputs', None)
-    saved = _native_checkpoint(pool, relative)
     if saved is not None:
         if saved['identity'] != identity:
             raise RuntimeError('retained Pip solution identity differs')
@@ -11594,10 +12023,11 @@ def _collect_native_loading_options(pool, task_plan):
     if type(budget) is not int or budget < 1:
         raise RuntimeError('invalid native loading exploration budget')
     adapter = root / 'apps/runner/src/gpt_trace_runner/superbench/adapters/swe_gym'
-    validator = {path.relative_to(root).as_posix(): digest(path) for path in
-                 (Path(__file__).resolve(), root / 'scripts/native_guest_execution.py',
-                  root / 'scripts/native_requirements.py', adapter / 'guest_runtime.py',
-                  adapter / 'os_packages.py')}
+    legacy_paths = tuple(path.relative_to(root).as_posix() for path in
+                         (Path(__file__).resolve(), root / 'scripts/native_guest_execution.py',
+                          root / 'scripts/native_requirements.py', adapter / 'guest_runtime.py',
+                          adapter / 'os_packages.py'))
+    validator, historical = _scoped_checkpoint_identity(pool, 'native-loading')
     options, memo, graphs = {}, {}, {}
     total = sum(len(rows) for rows in contexts.values())
     completed = 0
@@ -11619,12 +12049,28 @@ def _collect_native_loading_options(pool, task_plan):
                 row.update(status='unproved-population', certificates=[])
             else:
                 context, = populations.values()
-                identity = {'schema': 2, 'context': context, 'validator': validator,
+                identity = {'schema': 3, 'context': context, 'validator': validator,
                             'native_inputs': pool.native_inputs, 'budget': budget}
                 key = pip_assignment_identity(identity)
                 if key not in memo:
                     checkpoint = Path('metadata/native-loading-probes') / (key + '.json')
                     previous = _native_checkpoint(pool, checkpoint)
+                    stored = _persistent_computation_result('native-loading-probes', key)
+                    if stored is not None:
+                        previous = _agree_checkpoint(previous, stored)
+                    for origin, sources in historical:
+                        if not set(legacy_paths) <= sources.keys():
+                            continue
+                        old_identity = {**identity, 'schema': 2,
+                                        'validator': {name: sources[name] for name in legacy_paths}}
+                        old_key = pip_assignment_identity(old_identity)
+                        old_path = checkpoint.with_name(old_key + '.json')
+                        value = _checkpoint_from_origin(origin, old_path)
+                        if value is None:
+                            continue
+                        if set(value) != {'identity', 'probe'} or value['identity'] != old_identity:
+                            raise RuntimeError('historical native loading checkpoint differs from its inputs')
+                        previous = _agree_checkpoint(previous, {'identity': identity, 'probe': value['probe']})
                     if previous is None:
                         previous = {'identity': identity, 'probe': _probe_native_loading_population(pool, context, budget=budget)}
                     if previous['identity'] != identity:
@@ -12650,7 +13096,7 @@ def _sri_archive_plan(pool, ordered, phase, category, owner):
                             raise RuntimeError('conflicting retained SRI identity')
                 return identity, {'size':raw.stat().st_size,'cached':True,'retained_bytes':0}
         url, _ = rows[0]
-        size = _archive_content_length(url)
+        size = _registry_archive_content_length(url)
         raw = pool.stage/'downloads'/hashlib.sha256(url.encode()).hexdigest()
         retained = raw.stat().st_size if raw.is_file() else 0
         if retained<0 or size is not None and retained>size:
@@ -12752,7 +13198,7 @@ def validate_sri_plan(plan):
 
 
 def seal_sri_discovery(pool):
-    """Bind cached bytes and measure only missing registry blobs by HEAD."""
+    """Bind cached bytes and measure only missing registry blobs by range."""
     requests = getattr(pool, '_sri_requests', {})
     groups = {}
     for url, row in sorted(requests.items()):
@@ -12776,7 +13222,7 @@ def seal_sri_discovery(pool):
                         pool.reference(sha, category, owner, size)
         else:
             url = min(row['sources'])
-            size = _archive_content_length(url)
+            size = _registry_archive_content_length(url)
             if type(size) is not int or size < 0:
                 raise RuntimeError('registry archive lacks exact length: ' + url)
             pending[identity] = {**row, 'size': size}

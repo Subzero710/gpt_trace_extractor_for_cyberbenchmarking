@@ -218,8 +218,10 @@ def remove_fetch_sources(snapshot):
         if item.is_symlink():
             raise RuntimeError("unsafe symlink in fetch source snapshot")
     for item in sorted(snapshot.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if item.is_dir(): item.chmod(0o700)
-        else: item.chmod(0o600)
+        # Unlinking a file only requires a writable parent directory. Source
+        # files can share an immutable inode with the historical source CAS.
+        if item.is_dir():
+            item.chmod(0o700)
     snapshot.chmod(0o700)
     shutil.rmtree(snapshot)
 
@@ -1281,6 +1283,8 @@ def _retain_acquisition_corpus(manager, root, account, stages):
         rejected = store.retain_completed(corpus, producer_uid=account.pw_uid)
         for sha in sorted(rejected):
             print('[pool] retained unverified object, not admitted: ' + sha, flush=True)
+    for stage in stages:
+        _retain_stopped_computations(manager, root, account, stage, store)
 
 
 def verify_published_inventory(folder, state, proof):
@@ -1297,6 +1301,247 @@ def verify_published_inventory(folder, state, proof):
                 for key in ('kind', 'tasks', 'repos', 'conda_recipes', 'python_versions'))):
         raise RuntimeError('published pool identity differs from its publication proof')
     return inventory
+
+
+def _computation_result_address(relative, value):
+    """Map a sealed inventory member to its typed computation identity."""
+    kind = relative.parent.name
+    identity = relative.stem
+    if kind == 'source-compilations' and identity.endswith('-native'):
+        kind = 'source-compilation-native'
+        identity = identity.removesuffix('-native')
+    if (relative.suffix != '.json' or not SHA.fullmatch(identity)
+            or not isinstance(value, dict)):
+        raise ValueError('invalid computation result path or receipt')
+    if kind == 'compiled-wheels':
+        inputs = value.get('inputs')
+        if (set(value) != {'inputs'} or not isinstance(inputs, dict)
+                or set(inputs) != {'source_sha256', 'target', 'filename', 'wheel_sha256', 'size'}
+                or not all(isinstance(inputs[field], str) and SHA.fullmatch(inputs[field])
+                           for field in ('source_sha256', 'wheel_sha256'))
+                or not isinstance(inputs['target'], dict)
+                or not isinstance(inputs['filename'], str) or Path(inputs['filename']).name != inputs['filename']
+                or not inputs['filename'].endswith('.whl')
+                or type(inputs['size']) is not int or inputs['size'] <= 0
+                or hashlib.sha256(canonical(inputs) + b'\n').hexdigest() != identity):
+            raise ValueError('invalid compiled wheel evidence')
+    elif kind == 'local-projects':
+        if set(value) == {'dependencies', 'vcs', 'build_requirements'}:
+            return None  # The legacy format never bound the Git ref population.
+        inputs, metadata = value.get('inputs'), value.get('metadata')
+        if (set(value) != {'inputs', 'metadata'} or not isinstance(inputs, dict)
+                or not isinstance(inputs.get('computation'), dict) or not isinstance(inputs.get('git'), dict)
+                or not isinstance(metadata, dict) or set(metadata) != {'dependencies', 'vcs', 'build_requirements'}
+                or any(not isinstance(metadata[key], list) or not all(isinstance(row, str) for row in metadata[key])
+                       for key in ('dependencies', 'vcs'))
+                or not isinstance(metadata['build_requirements'], list)
+                or any(not isinstance(group, list) or not all(isinstance(row, str) for row in group)
+                       for group in metadata['build_requirements'])
+                or hashlib.sha256(canonical(inputs) + b'\n').hexdigest() != identity):
+            raise ValueError('invalid local project result identity')
+    elif kind == 'conda-abi-checkpoints':
+        if (set(value) != {'identity', 'receipt'} or value['identity'] != identity
+                or not isinstance(value['receipt'], dict)
+                or set(value['receipt']) != {'original', 'validated', 'conflicts'}
+                or not all(isinstance(value['receipt'][key], dict) for key in ('original', 'validated'))
+                or not isinstance(value['receipt']['conflicts'], list)):
+            raise ValueError('invalid ABI result checkpoint identity')
+        kind = 'conda-abi'
+    elif kind in {'static-recipes', 'pip-solutions'}:
+        if value.get('identity') != identity:
+            raise ValueError('computation result identity differs')
+        if kind == 'pip-solutions':
+            if (set(value) != {'identity', 'packages', 'runtime'}
+                    or not isinstance(value['runtime'], dict) or not isinstance(value['packages'], list)
+                    or not all(isinstance(row, dict) for row in value['packages'])):
+                raise ValueError('invalid Pip solution result')
+            identity = hashlib.sha256(canonical([identity, value['runtime']]) + b'\n').hexdigest()
+        elif (set(value) != {'identity', 'task', 'plan', 'groups', 'apt', 'upgrades', 'vcs', 'issues', 'native'}
+              or not isinstance(value['task'], str) or not isinstance(value['plan'], dict)
+              or not isinstance(value['groups'], dict) or value['issues'] != []
+              or any(not isinstance(value[field], list) for field in ('apt', 'upgrades', 'vcs'))
+              or value['native'] is not None and (not isinstance(value['native'], list) or len(value['native']) != 5)):
+            raise ValueError('incomplete static recipe result')
+    elif kind == 'native-loading-probes':
+        if (set(value) != {'identity', 'probe'} or not isinstance(value['identity'], dict)
+                or not isinstance(value['probe'], dict)
+                or hashlib.sha256(canonical(value['identity']) + b'\n').hexdigest() != identity):
+            raise ValueError('invalid native loading result identity')
+    else:
+        inputs = value.get('inputs')
+        if not isinstance(inputs, dict):
+            raise ValueError('invalid source result inputs')
+        # Only the new source receipt schema has a scoped computation proof.
+        if 'computation' not in inputs:
+            return None
+        if hashlib.sha256(canonical(inputs) + b'\n').hexdigest() != identity:
+            raise ValueError('source result identity differs')
+        if kind == 'source-builds':
+            if (set(value) != {'inputs', 'metadata', 'compilation_probe'}
+                    or type(value['compilation_probe']) is not bool
+                    or not isinstance(value['metadata'], dict)
+                    or value['metadata'].get('sha256') != inputs.get('archive')
+                    or not isinstance(inputs.get('archive'), str) or not SHA.fullmatch(inputs['archive'])):
+                raise ValueError('incomplete source metadata result')
+        elif kind == 'source-compilations':
+            success = (set(value) == {'inputs', 'wheel_sha256'} and isinstance(value['wheel_sha256'], str)
+                       and SHA.fullmatch(value['wheel_sha256']))
+            rejected = (set(value) == {'inputs', 'compiler_rejection'}
+                        and isinstance(value['compiler_rejection'], str) and value['compiler_rejection'])
+            if not (success or rejected):
+                raise ValueError('incomplete source compilation result')
+        elif kind == 'source-compilation-native':
+            failure = value.get('native_failure')
+            if (set(value) != {'inputs', 'native_failure'} or not isinstance(failure, dict)
+                    or set(failure) != {'requirements', 'diagnostics'}
+                    or not isinstance(failure['requirements'], dict) or not failure['requirements']
+                    or not isinstance(failure['diagnostics'], list) or not failure['diagnostics']):
+                raise ValueError('incomplete native compilation observation')
+        else:
+            raise ValueError('unknown source computation result kind')
+    return kind, identity
+
+
+def _computation_result_kinds():
+    return ('static-recipes', 'pip-solutions', 'source-compilations',
+            'source-compilation-native', 'source-builds', 'native-loading-probes',
+            'local-projects', 'compiled-wheels')
+
+
+def _publish_computation_receipt(results, relative, raw, *, sealed_path=None):
+    value = json.loads(raw)
+    address = _computation_result_address(relative, value)
+    if address is None:
+        return
+    kind, identity = address
+    if kind == 'compiled-wheels':
+        inputs = value['inputs']
+        if (results.objects.find(inputs['wheel_sha256'], size=inputs['size']) is None
+                or results.objects.find(inputs['source_sha256']) is None):
+            raise ValueError('compiled wheel receipt has no retained content')
+    previous = results.find(kind, identity)
+    if previous is not None:
+        if json.loads(previous.read_bytes()) != value:
+            raise ValueError('conflicting results for one semantic identity: ' + identity)
+        return
+    encoded = canonical(value) + b'\n'
+    sha = hashlib.sha256(encoded).hexdigest()
+    if sealed_path is not None and raw == encoded:
+        results.publish(kind, identity, sealed_path, sha, size=len(encoded))
+    else:
+        with tempfile.TemporaryDirectory(dir=results.objects.storage) as folder:
+            source = Path(folder) / 'receipt.json'
+            source.write_bytes(encoded)
+            source.chmod(0o444)
+            results.publish(kind, identity, source, sha, size=len(encoded))
+
+
+def _stopped_computation_contract(manager, root, stage, store):
+    """An interrupted stage must have an authenticated historical producer."""
+    if stage.parent != root or stage.name == 'incoming':
+        return None
+    prefix, separator, suffix = stage.name.partition('incoming-')
+    operation, dash, attempt = suffix.partition('-')
+    number, round_separator, round_number = attempt.partition('-round-')
+    if (prefix or not separator or not dash or not SHA.fullmatch(operation)
+            or not number.isascii() or not number.isdecimal() or int(number) < 1
+            or (round_separator and (not round_number.isascii() or not round_number.isdecimal()
+                                     or int(round_number) < 1))):
+        raise ValueError('invalid stopped computation stage identity')
+    latest = manager._read(operation)
+    if latest is None or int(number) > latest['attempt']:
+        raise ValueError('stopped computation stage has no admitted attempt')
+    previous = latest if int(number) == latest['attempt'] else json.loads(
+        safe(manager.root / operation / f'attempt-{int(number):04d}.json').read_bytes())
+    compatibility = previous['compatibility']
+    if (previous['operation_id'] != operation or previous['attempt'] != int(number)
+            or hashlib.sha256(canonical(compatibility)).hexdigest() != operation):
+        raise ValueError('stopped computation source contract differs')
+    if any(member['pid'] != os.getpid() for member in JobScope.members(previous)) or manager._containers(previous):
+        raise RuntimeError('cannot retain computation receipts with active writers')
+    sources = compatibility['fetch_sources']
+    # The source snapshot is admitted into the root CAS before starting the
+    # worker. Older stages lacking that provenance remain historical, not
+    # promoted merely because they contain a JSON file with a plausible name.
+    if not sources or any(store.find(sha) is None for sha in sources.values()):
+        return None
+    return compatibility
+
+
+def _retain_stopped_computations(manager, root, account, stage, store):
+    from gpt_trace_transport.result_store import ResultStore
+    stage = Path(stage)
+    if stage.name == 'incoming' or not stage.exists() and not stage.is_symlink():
+        return
+    if (stage.is_symlink() or not stage.is_dir() or stage.stat().st_uid != account.pw_uid
+            or stage.stat().st_mode & 0o077):
+        raise ValueError('unsafe stopped computation stage')
+    metadata = stage / 'metadata'
+    if not metadata.exists() and not metadata.is_symlink():
+        return
+    safe(metadata, directory=True, owner=account.pw_uid)
+    marker = safe(stage / 'STAGING', owner=account.pw_uid)
+    if marker.read_bytes() != b'Uncommitted, verified-resumable dependency acquisition.\n':
+        raise ValueError('invalid stopped computation staging marker')
+    if _stopped_computation_contract(manager, root, stage, store) is None:
+        return
+    results = ResultStore(store.storage)
+    for kind in (*_computation_result_kinds(), 'conda-abi-checkpoints'):
+        directory = metadata / kind
+        if not directory.exists() and not directory.is_symlink():
+            continue
+        safe(directory, directory=True, owner=account.pw_uid)
+        for path in sorted(directory.iterdir()):
+            if path.name.startswith('.'):
+                continue  # write_new has not committed a named result.
+            relative = path.relative_to(stage)
+            if path.suffix != '.json':
+                raise ValueError('unexpected stopped computation receipt path')
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, account.pw_uid)
+                    or info.st_mode & 0o022):
+                raise ValueError('unsafe stopped computation receipt')
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            with os.fdopen(descriptor, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                signature = lambda row: (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns,
+                                         row.st_ctime_ns, row.st_uid, row.st_mode)
+                if signature(info) != signature(before):
+                    raise ValueError('stopped computation receipt changed before opening')
+                raw = stream.read()
+                if len(raw) != before.st_size or signature(before) != signature(os.fstat(stream.fileno())):
+                    raise ValueError('stopped computation receipt changed while reading')
+            _publish_computation_receipt(results, relative, raw)
+
+
+def _retain_computation_results(results, stage, inventory):
+    kinds = set(_computation_result_kinds())
+    for row in inventory['files']:
+        relative = pool_relative(row['path'])
+        if relative.parent.parent != Path('metadata') or relative.parent.name not in kinds:
+            continue
+        path = safe(stage / relative, immutable=True)
+        raw = path.read_bytes()
+        if len(raw) != row['size'] or hashlib.sha256(raw).hexdigest() != row['sha256']:
+            raise ValueError('computation result differs from its sealed inventory')
+        _publish_computation_receipt(results, relative, raw, sealed_path=path)
+
+
+def _stage_computation_results(manager, snapshot):
+    from gpt_trace_transport.result_store import ResultStore
+    results = ResultStore(manager.base.parent)
+    directory = snapshot / 'checkpoint-results'
+    directory.mkdir(mode=0o755)
+    for kind in _computation_result_kinds():
+        target = directory / kind
+        target.mkdir(mode=0o755)
+        for identity, source in results.entries(kind):
+            os.link(source, target / (identity + '.json'), follow_symlinks=False)
+        target.chmod(0o555)
+        sync_directory(target)
+    directory.chmod(0o555)
+    sync_directory(directory)
+    sync_directory(snapshot)
 
 
 def _retain_authenticated_objects(storage, stage, inventory):
@@ -1328,7 +1573,11 @@ def _retain_authenticated_objects(storage, stage, inventory):
         evidence = json.loads(path.read_bytes())
         if set(evidence) != {'identity', 'receipt'} or evidence['identity'] != identity:
             raise RuntimeError('invalid ABI result checkpoint identity')
-        results.publish('conda-abi', identity, path, row['sha256'], size=row['size'])
+        raw = path.read_bytes()
+        if len(raw) != row['size'] or hashlib.sha256(raw).hexdigest() != row['sha256']:
+            raise ValueError('ABI computation result differs from its sealed inventory')
+        _publish_computation_receipt(results, relative, raw, sealed_path=path)
+    _retain_computation_results(results, stage, inventory)
 
 
 def _retain_predecessor_objects(storage, stage, inventory):
@@ -2612,6 +2861,65 @@ def _explore_preparation(manager, state, root, account, migration):
             state = _record_native_exploration(manager, state, demand, retained=previous)
 
 
+def _stage_checkpoint_history(manager, root, snapshot, current, retained, donor):
+    """Admit historical source bytes by their durable preparation contracts."""
+    store = ObjectStore(manager.base.parent)
+    worker = 'scripts/superbench_pool.py'
+    # Successful attempts remove their source snapshots. Keep the authenticated
+    # source content independently of that disposable directory.
+    for relative, sha in current['fetch_sources'].items():
+        path = safe(snapshot / pool_relative(relative), immutable=True)
+        store.publish(path, sha, size=path.stat().st_size)
+    origins = {}
+    for stage in retained:
+        prefix, separator, suffix = stage.name.partition('incoming-')
+        operation, dash, attempt = suffix.partition('-')
+        if prefix or not separator or not dash or not SHA.fullmatch(operation):
+            # Unidentified legacy directories have no source provenance.
+            continue
+        previous = manager._read(operation)
+        if previous is None:
+            raise RuntimeError('missing retained checkpoint source contract')
+        number, separator, round_number = attempt.partition('-round-')
+        if (not number.isascii() or not number.isdecimal() or not 1 <= int(number) <= previous['attempt']
+                or (separator and (not round_number.isascii() or not round_number.isdecimal() or int(round_number) < 1))):
+            raise RuntimeError('invalid retained checkpoint source attempt')
+        if previous['phase'] not in TERMINAL and operation != hashlib.sha256(canonical(current)).hexdigest():
+            raise RuntimeError('checkpoint source belongs to an active preparation')
+        origins[stage] = (previous['compatibility'], root / ('source-' + suffix))
+    if donor is not None:
+        stage, previous, _inventory = donor
+        origins[stage] = (previous['compatibility'], None)
+    history = []
+    source_directory = snapshot / 'checkpoint-sources'
+    source_directory.mkdir(mode=0o755)
+    for stage, (compatibility, previous_snapshot) in sorted(origins.items()):
+        sources = compatibility['fetch_sources']
+        sha = sources[worker]
+        canonical_source = store.find(sha)
+        if canonical_source is None and previous_snapshot is not None:
+            old = previous_snapshot / worker
+            if old.exists() or old.is_symlink():
+                safe(old, immutable=True)
+                canonical_source = store.publish(old, sha, size=old.stat().st_size)
+        if canonical_source is None:
+            print('[pool] historical checkpoint source unavailable: ' + stage.name, flush=True)
+            continue
+        destination = source_directory / sha
+        if destination.exists():
+            if not destination.samefile(canonical_source):
+                raise RuntimeError('historical checkpoint source inode differs')
+        else:
+            os.link(canonical_source, destination, follow_symlinks=False)
+        history.append({'stage': str(stage), 'worker': destination.relative_to(snapshot).as_posix(),
+                        'sources': sources, 'golden': compatibility['golden_dependency'],
+                        'operation_id': hashlib.sha256(canonical(compatibility)).hexdigest()})
+    source_directory.chmod(0o555)
+    sync_directory(source_directory)
+    atomic_json(snapshot / 'checkpoint-history.json', history)
+    sync_directory(snapshot)
+
+
 def _acquire_exploration_candidate(manager, state, root, account, migration):
     stage = root / _incoming_name(state)
     if stage.exists() or stage.is_symlink():
@@ -2650,6 +2958,8 @@ def _acquire_exploration_candidate(manager, state, root, account, migration):
             native_requests=_native_requirements(manager, state.get('native_requests', {})),
             native_optional=state.get('native_optional', ()),
             exploration_round=state.get('exploration_round', 0))
+        _stage_checkpoint_history(manager, root, source_root, current, retained, donor)
+        _stage_computation_results(manager, source_root)
     except BaseException:
         controls = tomllib.loads((manager.source_root / 'config/preparation.toml').read_text())['acquisition']
         _kill_verified_fetch_descendants(state, _broker_cleanup_timeout(manager.source_root),
